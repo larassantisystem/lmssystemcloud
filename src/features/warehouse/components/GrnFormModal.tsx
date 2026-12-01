@@ -29,10 +29,10 @@ import {
   googleDriveSignIn,
   googleDriveSignOut,
   uploadCoaFileToDrive,
-  getDriveAccessToken,
   getDriveUser,
   initDriveAuth,
-} from '../../../core/googleDrive/googleDriveService';
+  isDriveConnected as checkDriveConnected,
+} from '../../../core/google/googleDriveService';
 import { useEscapeKey } from '../../../core/utils/useEscapeKey';
 
 interface GrnFormModalProps {
@@ -90,17 +90,18 @@ export const GrnFormModal: React.FC<GrnFormModalProps> = ({
   // Google Drive CoA State
   const [coaDriveFileId, setCoaDriveFileId] = useState<string | null>(null);
   const [coaDriveViewLink, setCoaDriveViewLink] = useState<string | null>(null);
-  const [isDriveConnected, setIsDriveConnected] = useState<boolean>(false);
+  const [isDriveConnected, setIsDriveConnected] = useState<boolean>(checkDriveConnected());
   const [driveUserEmail, setDriveUserEmail] = useState<string | null>(null);
   const [isUploadingCoa, setIsUploadingCoa] = useState<boolean>(false);
   const [driveUploadError, setDriveUploadError] = useState<string | null>(null);
   const [coaFileDataUrl, setCoaFileDataUrl] = useState<string | null>(null);
+  const pendingCoaFileRef = useRef<File | null>(null);
 
   useEffect(() => {
     const unsub = initDriveAuth(
       (u) => {
         setIsDriveConnected(true);
-        setDriveUserEmail(u?.email || null);
+        setDriveUserEmail(u?.email || u?.emailAddress || null);
       },
       () => {
         setIsDriveConnected(false);
@@ -110,7 +111,7 @@ export const GrnFormModal: React.FC<GrnFormModalProps> = ({
     const currentUser = getDriveUser();
     if (currentUser) {
       setIsDriveConnected(true);
-      setDriveUserEmail(currentUser.email || null);
+      setDriveUserEmail(currentUser.email || currentUser.emailAddress || null);
     }
     return () => {
       if (typeof unsub === 'function') unsub();
@@ -118,6 +119,7 @@ export const GrnFormModal: React.FC<GrnFormModalProps> = ({
   }, []);
 
   const handleCoaFileSelected = async (file: File) => {
+    pendingCoaFileRef.current = file;
     setCoaFileName(file.name);
     setDriveUploadError(null);
 
@@ -131,29 +133,32 @@ export const GrnFormModal: React.FC<GrnFormModalProps> = ({
     };
     reader.readAsDataURL(file);
 
-    // 2. Upload ke Google Drive jika token tersedia
-    const token = await getDriveAccessToken();
-    if (token) {
-      setIsUploadingCoa(true);
-      try {
-        const result = await uploadCoaFileToDrive(file, {
+    // 2. Upload ke Google Drive (otomatis meminta login / re-auth jika token belum ada atau kedaluwarsa 401)
+    setIsUploadingCoa(true);
+    try {
+      const result = await uploadCoaFileToDrive(
+        file,
+        {
           grnNumber: deliveryNoteNumber || poNumber || 'Incoming',
           materialName: selectedMaterial?.name,
           batchNumber,
-        });
-        setCoaDriveFileId(result.fileId);
-        setCoaDriveViewLink(result.webViewLink);
-      } catch (err: any) {
-        if (err.isCancelled || err.code === 'auth/popup-closed-by-user') {
-          console.log('Drive upload auth cancelled');
-          setDriveUploadError('Login Google dibatalkan. File tetap tersimpan sebagai lampiran lokal.');
-        } else {
-          console.warn('Drive upload failed, saved as local attachment:', err);
-          setDriveUploadError('Gagal sinkron ke Google Drive: ' + (err.message || 'Error'));
-        }
-      } finally {
-        setIsUploadingCoa(false);
+        },
+        { interactiveAuth: true }
+      );
+      setCoaDriveFileId(result.fileId);
+      setCoaDriveViewLink(result.webViewLink);
+      setIsDriveConnected(true);
+      const u = getDriveUser();
+      setDriveUserEmail(u?.email || u?.emailAddress || null);
+    } catch (err: any) {
+      if (err?.isCancelled || err?.code === 'AUTH_CANCELLED' || err?.code === 'auth/popup-closed-by-user') {
+        setDriveUploadError('Login Google dibatalkan. File tetap tersimpan sebagai lampiran lokal.');
+      } else {
+        console.warn('Drive upload failed, saved as local attachment:', err);
+        setDriveUploadError('Gagal sinkron ke Google Drive: ' + (err?.message || 'Error'));
       }
+    } finally {
+      setIsUploadingCoa(false);
     }
   };
 
@@ -161,20 +166,24 @@ export const GrnFormModal: React.FC<GrnFormModalProps> = ({
     try {
       setDriveUploadError(null);
       const res = await googleDriveSignIn();
+      if (!res) {
+        setDriveUploadError('Autentikasi Google Drive dibatalkan.');
+        setTimeout(() => setDriveUploadError(null), 3000);
+        return;
+      }
       setIsDriveConnected(true);
-      setDriveUserEmail(res.user?.email || null);
-      if (coaInputRef.current?.files?.[0]) {
-        await handleCoaFileSelected(coaInputRef.current.files[0]);
-      } else if (coaCameraRef.current?.files?.[0]) {
-        await handleCoaFileSelected(coaCameraRef.current.files[0]);
+      setDriveUserEmail(res.user?.email || res.user?.emailAddress || null);
+      const fileToUpload =
+        pendingCoaFileRef.current || coaInputRef.current?.files?.[0] || coaCameraRef.current?.files?.[0];
+      if (fileToUpload) {
+        await handleCoaFileSelected(fileToUpload);
       }
     } catch (err: any) {
-      if (err.isCancelled || err.code === 'auth/popup-closed-by-user') {
-        // User closed popup without signing in
+      if (err?.isCancelled || err?.code === 'AUTH_CANCELLED' || err?.code === 'auth/popup-closed-by-user') {
         setDriveUploadError('Autentikasi Google Drive dibatalkan.');
         setTimeout(() => setDriveUploadError(null), 3000);
       } else {
-        setDriveUploadError(err.message || 'Gagal login Google Drive');
+        setDriveUploadError(err?.message || 'Gagal login Google Drive');
       }
     }
   };
@@ -831,19 +840,39 @@ export const GrnFormModal: React.FC<GrnFormModalProps> = ({
 
                     {/* Google Drive Status Banner */}
                     <div className="mt-2 mb-1 flex items-center justify-between gap-1 text-[11px] flex-wrap">
-                      <span className="inline-flex items-center gap-1 font-bold text-blue-700 bg-blue-50 px-2 py-0.5 rounded-md border border-blue-200">
-                        <Cloud className="w-3 h-3 text-blue-600" />
-                        <span>Google Drive Perusahaan: Aktif</span>
-                      </span>
-                      {(user?.role === 'admin' || user?.department === 'management') && (
-                        <button
-                          type="button"
-                          onClick={handleSwitchDriveAccount}
-                          className="text-[10px] font-semibold text-slate-500 hover:text-blue-700 underline cursor-pointer"
-                          title="Ganti atau hubungkan dengan akun Google lain (Admin)"
-                        >
-                          Ganti Akun
-                        </button>
+                      {isDriveConnected ? (
+                        <>
+                          <span className="inline-flex items-center gap-1 font-bold text-blue-700 bg-blue-50 px-2 py-0.5 rounded-md border border-blue-200 max-w-full truncate">
+                            <Cloud className="w-3 h-3 text-blue-600 shrink-0" />
+                            <span className="truncate">
+                              Google Drive: {driveUserEmail || 'Aktif'}
+                            </span>
+                          </span>
+                          <button
+                            type="button"
+                            onClick={handleSwitchDriveAccount}
+                            className="text-[10px] font-semibold text-slate-500 hover:text-blue-700 underline cursor-pointer"
+                            title="Ganti atau login ulang dengan akun Google lain"
+                          >
+                            Ganti Akun
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <span className="inline-flex items-center gap-1 font-bold text-amber-800 bg-amber-50 px-2 py-0.5 rounded-md border border-amber-200">
+                            <Cloud className="w-3 h-3 text-amber-600 shrink-0" />
+                            <span>Google Drive: Perlu Login</span>
+                          </span>
+                          <button
+                            type="button"
+                            onClick={handleConnectDrive}
+                            disabled={isUploadingCoa}
+                            className="text-[10px] font-bold text-blue-700 hover:text-blue-900 underline cursor-pointer disabled:opacity-50"
+                            title="Login akun Google untuk sinkronisasi otomatis ke Drive"
+                          >
+                            Sign in with Google
+                          </button>
+                        </>
                       )}
                     </div>
 

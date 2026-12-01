@@ -13,11 +13,10 @@ import {
   Search,
 } from 'lucide-react';
 import {
-  googleDriveSignIn,
   uploadCoaFileToDrive,
-  getDriveAccessToken,
+  isDriveConnected,
   searchCoaFileInDrive,
-} from '../../../core/googleDrive/googleDriveService';
+} from '../../../core/google/googleDriveService';
 import { warehouseService } from '../warehouseService';
 import { useEscapeKey } from '../../../core/utils/useEscapeKey';
 
@@ -66,11 +65,10 @@ export const CoaViewerModal: React.FC<CoaViewerModalProps> = ({
     setUploadError(null);
     setUploadSuccess(null);
 
-    if (isOpen && !driveFileId && fileName && !fileName.startsWith('data:')) {
-      getDriveAccessToken().then(async (token) => {
-        if (token) {
-          setIsSearchingDrive(true);
-          const found = await searchCoaFileInDrive(fileName);
+    if (isOpen && !driveFileId && fileName && !fileName.startsWith('data:') && isDriveConnected()) {
+      setIsSearchingDrive(true);
+      searchCoaFileInDrive(fileName, { interactiveAuth: false })
+        .then((found) => {
           if (found) {
             setCurrentDriveFileId(found.fileId);
             setCurrentDriveViewLink(found.webViewLink);
@@ -83,9 +81,13 @@ export const CoaViewerModal: React.FC<CoaViewerModalProps> = ({
               coaDriveViewLink: found.webViewLink,
             }).catch(() => {});
           }
+        })
+        .catch(() => {
+          // Silently ignore expired/missing session on passive modal open
+        })
+        .finally(() => {
           setIsSearchingDrive(false);
-        }
-      }).catch(() => {});
+        });
     }
   }, [fileName, driveFileId, driveViewLink, isOpen]);
 
@@ -97,14 +99,8 @@ export const CoaViewerModal: React.FC<CoaViewerModalProps> = ({
     setUploadSuccess(null);
 
     try {
-      let token = await getDriveAccessToken();
-      if (!token) {
-        const authRes = await googleDriveSignIn();
-        token = authRes.accessToken;
-      }
-
-      if (token && currentFileName) {
-        const found = await searchCoaFileInDrive(currentFileName);
+      if (currentFileName) {
+        const found = await searchCoaFileInDrive(currentFileName, { interactiveAuth: true });
         if (found) {
           setCurrentDriveFileId(found.fileId);
           setCurrentDriveViewLink(found.webViewLink);
@@ -124,10 +120,10 @@ export const CoaViewerModal: React.FC<CoaViewerModalProps> = ({
       setUploadError('File belum ditemukan di Google Drive. Silakan pilih berkas fisik untuk diunggah langsung.');
       fileInputRef.current?.click();
     } catch (err: any) {
-      if (err.isCancelled || err.code === 'auth/popup-closed-by-user') {
+      if (err?.isCancelled || err?.code === 'AUTH_CANCELLED' || err?.code === 'auth/popup-closed-by-user') {
         setUploadError('Autentikasi Google Drive dibatalkan.');
       } else {
-        setUploadError(err.message || 'Gagal terhubung ke Google Drive.');
+        setUploadError(err?.message || 'Gagal terhubung ke Google Drive.');
       }
     } finally {
       setIsSearchingDrive(false);
@@ -186,38 +182,40 @@ export const CoaViewerModal: React.FC<CoaViewerModalProps> = ({
     };
     reader.readAsDataURL(file);
 
-    // 2. Jika Google Drive tersedia atau berhasil sign in, upload ke Drive
+    // 2. Upload ke Google Drive (otomatis meminta login / re-auth jika token belum ada atau kedaluwarsa 401)
     try {
-      const token = await getDriveAccessToken();
-      if (token) {
-        const result = await uploadCoaFileToDrive(file, {
+      const result = await uploadCoaFileToDrive(
+        file,
+        {
           grnNumber,
           materialName,
           batchNumber,
-        });
+        },
+        { interactiveAuth: true }
+      );
 
-        setCurrentDriveFileId(result.fileId);
-        setCurrentDriveViewLink(result.webViewLink);
-        setUploadSuccess('Dokumen berhasil disimpan dan disinkronkan ke Google Drive!');
+      setCurrentDriveFileId(result.fileId);
+      setCurrentDriveViewLink(result.webViewLink);
+      setUploadSuccess('Dokumen berhasil disimpan dan disinkronkan ke Google Drive!');
 
-        if (onDriveUploaded) {
-          onDriveUploaded({
-            fileId: result.fileId,
-            viewLink: result.webViewLink,
-          });
-        }
-
-        await warehouseService.updateGrnCoa(grnNumber, {
-          coaAttachment: file.name,
-          coaDriveFileId: result.fileId,
-          coaDriveViewLink: result.webViewLink,
+      if (onDriveUploaded) {
+        onDriveUploaded({
+          fileId: result.fileId,
+          viewLink: result.webViewLink,
         });
       }
+
+      await warehouseService.updateGrnCoa(grnNumber, {
+        coaAttachment: file.name,
+        coaDriveFileId: result.fileId,
+        coaDriveViewLink: result.webViewLink,
+      });
     } catch (err: any) {
-      if (err.isCancelled || err.code === 'auth/popup-closed-by-user') {
+      if (err?.isCancelled || err?.code === 'AUTH_CANCELLED' || err?.code === 'auth/popup-closed-by-user') {
         setUploadSuccess('Pratinjau lokal siap dan tersimpan ke database.');
       } else {
         console.warn('Notice uploading CoA to Drive:', err?.message || err);
+        setUploadError('Tersimpan lokal, namun gagal sinkron ke Google Drive: ' + (err?.message || 'Error'));
       }
     } finally {
       setIsUploading(false);
