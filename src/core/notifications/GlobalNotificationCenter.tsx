@@ -132,6 +132,7 @@ export const GlobalNotificationCenter: React.FC<GlobalNotificationCenterProps> =
     sales: allowedNotifications.filter((n) => n.department === 'sales' && !n.isRead).length,
     rnd: allowedNotifications.filter((n) => n.department === 'rnd' && !n.isRead).length,
     admin: allowedNotifications.filter((n) => n.department === 'admin' && !n.isRead).length,
+    complaints: allowedNotifications.filter((n) => n.department === 'complaints' && !n.isRead).length,
   };
 
   const handleMarkAllRead = () => {
@@ -148,7 +149,11 @@ export const GlobalNotificationCenter: React.FC<GlobalNotificationCenterProps> =
     departmentNotificationService.markAsRead(item.id);
     refreshData();
     setIsOpen(false);
-    onNavigate(item.department, item.subTab);
+    if (item.linkTo && typeof item.linkTo === 'object' && item.linkTo.tab) {
+      onNavigate(item.linkTo.tab as Department, item.linkTo.subTab || item.subTab);
+    } else {
+      onNavigate(item.department, item.subTab);
+    }
   };
 
   // Filter items in list based on filter pill selection
@@ -278,6 +283,25 @@ export const GlobalNotificationCenter: React.FC<GlobalNotificationCenterProps> =
                 {dynamicCounts.quality > 0 && (
                   <span className="w-4 h-4 rounded-full bg-amber-500 text-white flex items-center justify-center text-[9px] font-bold">
                     {dynamicCounts.quality}
+                  </span>
+                )}
+              </button>
+            )}
+
+            {canSeeNotification(user, 'complaints') && (
+              <button
+                type="button"
+                onClick={() => setSelectedFilter('complaints')}
+                className={`px-2 py-1 rounded-lg font-bold transition-all shrink-0 cursor-pointer flex items-center gap-1 ${
+                  selectedFilter === 'complaints'
+                    ? 'bg-rose-700 text-white shadow-2xs'
+                    : 'text-slate-600 hover:bg-rose-100'
+                }`}
+              >
+                <span>Komplain</span>
+                {dynamicCounts.complaints > 0 && (
+                  <span className="w-4 h-4 rounded-full bg-rose-500 text-white flex items-center justify-center text-[9px] font-bold">
+                    {dynamicCounts.complaints}
                   </span>
                 )}
               </button>

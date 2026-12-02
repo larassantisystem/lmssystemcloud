@@ -40,11 +40,13 @@ import {
   Cloud,
   Settings,
   Database,
+  MessageSquareWarning,
 } from 'lucide-react';
 import { Logo } from '../../components/Logo';
 import { GlobalNotificationCenter } from '../notifications/GlobalNotificationCenter';
 import { UniversalQrScannerModal } from '../../components/UniversalQrScannerModal';
 import { GoogleDriveModal } from '../google/GoogleDriveModal';
+import { DriveAutoUploadToast } from '../google/DriveAutoUploadToast';
 import { CloudflareConfigModal } from '../../components/CloudflareConfigModal';
 import {
   departmentNotificationService,
@@ -88,6 +90,7 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({
   const [showProfileMenu, setShowProfileMenu] = useState(false);
   const [showQrScanner, setShowQrScanner] = useState(false);
   const [showGoogleDrive, setShowGoogleDrive] = useState(false);
+  const [initialDriveFolder, setInitialDriveFolder] = useState<{ id: string; name: string } | null>(null);
   const [showCloudflareModal, setShowCloudflareModal] = useState(false);
   const [showSupabaseMigration, setShowSupabaseMigration] = useState(false);
   const [isRemoteDb, setIsRemoteDb] = useState(false);
@@ -102,6 +105,20 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({
     rnd: 0,
     admin: 0,
   });
+
+  useEffect(() => {
+    const handleOpenDrive = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      if (detail?.folderId) {
+        setInitialDriveFolder({ id: detail.folderId, name: detail.folderName || 'Folder CPKB' });
+      } else {
+        setInitialDriveFolder(null);
+      }
+      setShowGoogleDrive(true);
+    };
+    window.addEventListener('open-google-drive-explorer', handleOpenDrive);
+    return () => window.removeEventListener('open-google-drive-explorer', handleOpenDrive);
+  }, []);
 
   const refreshNotificationCounts = async () => {
     try {
@@ -177,7 +194,8 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({
     procurement: false,
     sales: false,
     admin: false,
-    deviations: false
+    deviations: false,
+    complaints: false,
   });
 
   // Track which layer-1 sub-groups are expanded (only active group open by default)
@@ -290,6 +308,13 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({
       shortName: 'Deviasi',
       description: 'Penyimpangan Mutu & CAPA Lintas Departemen',
       icon: <ShieldCheck className="w-4 h-4 text-rose-700" />,
+    },
+    {
+      id: 'complaints',
+      name: 'Complaint Handling',
+      shortName: 'Komplain',
+      description: 'Keluhan B2B, Retail & Investigasi KTD CPKB',
+      icon: <MessageSquareWarning className="w-4 h-4 text-rose-700" />,
     },
     {
       id: 'warehouse',
@@ -846,8 +871,15 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({
       {/* Google Drive Integration Modal */}
       <GoogleDriveModal
         isOpen={showGoogleDrive}
-        onClose={() => setShowGoogleDrive(false)}
+        initialFolder={initialDriveFolder}
+        onClose={() => {
+          setShowGoogleDrive(false);
+          setInitialDriveFolder(null);
+        }}
       />
+
+      {/* Global Background Auto-Upload PDF Toast */}
+      <DriveAutoUploadToast />
 
       {/* Cloudflare D1 Remote Connection Settings Modal (Opsi A) */}
       <CloudflareConfigModal

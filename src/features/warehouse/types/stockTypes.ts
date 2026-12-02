@@ -52,7 +52,8 @@ export type StockMovementType =
   | 'LOCATION_RELOCATION'
   | 'OUT_PRODUCTION_SPK'
   | 'OPNAME_ADJUSTMENT'
-  | 'RETURN_VENDOR';
+  | 'RETURN_VENDOR'
+  | 'BATCH_HOLD_QUARANTINE';
 
 export interface StockMovementLedger {
   id: string;

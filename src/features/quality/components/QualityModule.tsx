@@ -31,6 +31,8 @@ import {
   QrCode,
   RotateCcw,
   ShieldAlert,
+  Cloud,
+  Loader2,
 } from 'lucide-react';
 import { QcInspectionReport } from '../types/qcTypes';
 import { qualityService } from '../qualityService';
@@ -46,6 +48,7 @@ import { IpcAnalysisModal } from './IpcAnalysisModal';
 import { IpcInspectionReportPdfModal } from './IpcInspectionReportPdfModal';
 import { IpcStatusLabelModal } from './IpcStatusLabelModal';
 import { DeviationModule } from './deviations/DeviationModule';
+import { ComplaintModule } from './complaints/ComplaintModule';
 import { ipcBulkService, IpcAuditResult } from '../services/ipcBulkService';
 import { warehouseService } from '../../warehouse/warehouseService';
 import { GrnDetailModal } from '../../warehouse/components/GrnDetailModal';
@@ -54,6 +57,12 @@ import { Pagination } from '../../../core/ui-components/Pagination';
 import { useAuth } from '../../../core/auth/AuthContext';
 import { isQualityManager } from '../../../core/auth/permissionGuard';
 import { formatDateDDMMMYYYY } from '../../../utils/dateUtils';
+import {
+  autoArchiveQcReportPdf,
+  BatchArchiveSyncState,
+  subscribeBatchSyncState,
+  startBatchSyncApprovedReports,
+} from '../../../core/google/officialReportPdfService';
 import {
   IpcBulkTest,
   IpcFinishedTest,
@@ -113,6 +122,7 @@ export const QualityModule: React.FC<QualityModuleProps> = ({ subTab = 'queue' }
 
   // Extended Quality states
   const [ipcBulkTests, setIpcBulkTests] = useState<IpcBulkTest[]>(initialIpcBulkTests);
+  const [batchSyncState, setBatchSyncState] = useState<BatchArchiveSyncState | null>(null);
   const [ipcFinishedTests, setIpcFinishedTests] = useState<IpcFinishedTest[]>(initialIpcFinishedTests);
   const [ipcReworkTests, setIpcReworkTests] = useState<IpcReworkTest[]>(initialIpcReworkTests);
   const [retainedSamples, setRetainedSamples] = useState<RetainedSample[]>(initialRetainedSamples);
@@ -254,6 +264,10 @@ export const QualityModule: React.FC<QualityModuleProps> = ({ subTab = 'queue' }
       window.removeEventListener('qc_sampling_updated', handleUpdate);
       window.removeEventListener('warehouse_grn_updated', handleUpdate);
     };
+  }, []);
+
+  useEffect(() => {
+    return subscribeBatchSyncState(setBatchSyncState);
   }, []);
 
   useEffect(() => {
@@ -417,6 +431,7 @@ export const QualityModule: React.FC<QualityModuleProps> = ({ subTab = 'queue' }
     );
     setReports((prev) => prev.map((r) => (r.id === updated.id || r.grnNumber === updated.grnNumber ? updated : r)));
     setPdfReport(updated);
+    void autoArchiveQcReportPdf(updated);
   };
 
   const handleConfirmRevert = async (
@@ -1681,8 +1696,40 @@ export const QualityModule: React.FC<QualityModuleProps> = ({ subTab = 'queue' }
                 </button>
               </div>
 
-              {/* Info Format Dokumen */}
-              <div className="flex items-center gap-2">
+              {/* Info Format Dokumen & Batch Upload PDF ke Google Drive */}
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    void startBatchSyncApprovedReports({
+                      reports,
+                      ipcBatches: ipcBulkTests,
+                    });
+                  }}
+                  disabled={batchSyncState?.status === 'running' || batchSyncState?.status === 'scanning' || stats.archiveTotal === 0}
+                  className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center gap-1.5 shadow-xs transition-all cursor-pointer disabled:opacity-50"
+                  title="Unggah semua laporan resmi yang sudah disetujui ke folder 02 Google Drive dalam bentuk PDF (otomatis melewati file yang sudah ada)"
+                >
+                  {batchSyncState?.status === 'running' || batchSyncState?.status === 'scanning' ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>
+                        {batchSyncState.status === 'scanning'
+                          ? 'Memindai Drive...'
+                          : `Mengunggah ${batchSyncState.uploadedCount + batchSyncState.failedCount}/${batchSyncState.pendingUpload} PDF...`}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <Cloud className="w-3.5 h-3.5" />
+                      <span>
+                        {batchSyncState?.status === 'prompt' && batchSyncState.pendingUpload > 0
+                          ? `Upload ${batchSyncState.pendingUpload} Laporan ke Drive`
+                          : `Upload Semua Disetujui ke Drive (${stats.archiveTotal})`}
+                      </span>
+                    </>
+                  )}
+                </button>
                 <span className="hidden sm:inline-block text-[11px] font-semibold text-slate-600 bg-slate-50 border border-slate-200/80 px-2.5 py-1.5 rounded-lg">
                   {archiveCategory === 'raw'
                     ? 'Format Penomoran: LBBYYMMxxx'
@@ -3264,164 +3311,22 @@ export const QualityModule: React.FC<QualityModuleProps> = ({ subTab = 'queue' }
           </div>
         )}
 
-        {/* TAB 4.3: Complaint Handling */}
+        {/* TAB 4.3: Complaint Handling (Terpadu dengan Modul Utama Complaint Handling) */}
         {currentTab === 'complaints' && (
-          <div className="p-4 space-y-4">
-            <div className="flex items-center justify-between">
-              <div>
-                <h4 className="font-bold text-slate-800 text-sm">Registrasi Penanganan Keluhan Konsumen</h4>
-                <p className="text-[10px] text-slate-500">Investigasi klaim mutu pelanggan, pengujian retained sample penelusuran balik.</p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowComplaintForm(!showComplaintForm)}
-                className="bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-bold px-3 py-1.5 rounded-xl transition-all flex items-center gap-1.5 cursor-pointer shadow-xs"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Registrasi Keluhan Baru</span>
-              </button>
-            </div>
-
-            {/* Form Complaint */}
-            {showComplaintForm && (
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  const added: QualityComplaint = {
-                    id: `COM-${Date.now().toString().slice(-3)}`,
-                    comNumber: newComplaint.comNumber || `COMP/2609-0${qualityComplaints.length + 1}`,
-                    customer: newComplaint.customer || 'Customer Retail',
-                    productName: newComplaint.productName || 'Matte Lip Cream',
-                    batchNo: newComplaint.batchNo || 'B260901A',
-                    complaintText: newComplaint.complaintText || '',
-                    investigationText: 'Pengujian ulang sampel pertinggal sedang dikerjakan.',
-                    retestResult: 'Menunggu re-test laboratorium.',
-                    status: 'OPEN',
-                    date: new Date().toISOString().split('T')[0],
-                  };
-                  setQualityComplaints([added, ...qualityComplaints]);
-                  setShowComplaintForm(false);
-                  setNewComplaint({ customer: '', productName: '', batchNo: '', complaintText: '', investigationText: 'Investigasi sampel pertinggal sedang dikerjakan.', retestResult: 'Menunggu hasil lab.', status: 'OPEN' });
-                }}
-                className="bg-slate-50 p-4 rounded-xl border border-slate-200 grid grid-cols-1 sm:grid-cols-2 gap-3 animate-in fade-in duration-150"
-              >
-                <div className="space-y-1">
-                  <label className="text-[10px] font-bold text-slate-600 block">Nama Distributor / Konsumen</label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="Contoh: PT Cantik Jelita Retail"
-                    value={newComplaint.customer}
-                    onChange={(e) => setNewComplaint({ ...newComplaint, customer: e.target.value })}
-                    className="w-full bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs text-slate-800 focus:ring-1 focus:ring-blue-500"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-[10px] font-bold text-slate-600 block">Nama Produk</label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="Contoh: Brightening Cream SPF30"
-                    value={newComplaint.productName}
-                    onChange={(e) => setNewComplaint({ ...newComplaint, productName: e.target.value })}
-                    className="w-full bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs text-slate-800 focus:ring-1 focus:ring-blue-500"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-[10px] font-bold text-slate-600 block">Nomor Bets Terimbas</label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="Contoh: B260710C"
-                    value={newComplaint.batchNo}
-                    onChange={(e) => setNewComplaint({ ...newComplaint, batchNo: e.target.value })}
-                    className="w-full bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs text-slate-800 focus:ring-1 focus:ring-blue-500"
-                  />
-                </div>
-                <div className="sm:col-span-2 space-y-1">
-                  <label className="text-[10px] font-bold text-slate-600 block">Rincian Keluhan Konsumen</label>
-                  <textarea
-                    required
-                    placeholder="Deskripsikan komplain atau cacat fisik produk..."
-                    value={newComplaint.complaintText}
-                    onChange={(e) => setNewComplaint({ ...newComplaint, complaintText: e.target.value })}
-                    className="w-full bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs text-slate-800 focus:ring-1 focus:ring-blue-500 h-16 resize-none"
-                  />
-                </div>
-                <div className="sm:col-span-2 flex justify-end gap-2 pt-2">
-                  <button
-                    type="button"
-                    onClick={() => setShowComplaintForm(false)}
-                    className="border border-slate-200 text-slate-600 hover:bg-slate-100 text-xs font-bold px-3 py-1.5 rounded-lg"
-                  >
-                    Batal
-                  </button>
-                  <button
-                    type="submit"
-                    className="bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold px-4 py-1.5 rounded-lg"
-                  >
-                    Daftarkan Keluhan
-                  </button>
-                </div>
-              </form>
-            )}
-
-            {/* List Complaints */}
-            <div className="space-y-4">
-              {qualityComplaints
-                .filter(cp => searchQuery === '' || cp.comNumber.toLowerCase().includes(searchQuery.toLowerCase()) || cp.productName.toLowerCase().includes(searchQuery.toLowerCase()) || cp.customer.toLowerCase().includes(searchQuery.toLowerCase()))
-                .map((cp) => (
-                  <div key={cp.id} className="bg-white p-4 rounded-xl border border-slate-200 shadow-3xs space-y-3">
-                    <div className="flex items-center justify-between flex-wrap gap-2">
-                      <div className="flex items-center gap-2">
-                        <span className="bg-blue-100 text-blue-800 text-[9px] font-extrabold px-1.5 py-0.5 rounded-md">{cp.comNumber}</span>
-                        <span className="bg-teal-50 text-teal-800 text-[10px] font-bold border border-teal-200 px-1.5 py-0.5 rounded-md">Bets: {cp.batchNo}</span>
-                        <span className="font-bold text-slate-800 text-xs">{cp.productName}</span>
-                      </div>
-                      <span className="text-[10px] text-slate-400 font-semibold">{cp.date}</span>
-                    </div>
-
-                    <div className="space-y-1">
-                      <div className="text-[9px] font-extrabold text-blue-800 uppercase tracking-wider block">Klaim Konsumen ({cp.customer}):</div>
-                      <p className="text-xs text-slate-700 leading-relaxed font-semibold bg-blue-50/30 p-2.5 rounded-lg border border-blue-100/50">{cp.complaintText}</p>
-                    </div>
-
-                    <div className="bg-slate-50/50 p-3 rounded-lg border border-slate-100/80 space-y-2">
-                      <div className="text-[9px] font-extrabold text-teal-800 uppercase tracking-wider block">Hasil Analisis & Investigasi Sampel Pertinggal:</div>
-                      <p className="text-[11px] text-slate-600 leading-relaxed font-medium"><strong>Investigasi:</strong> {cp.investigationText}</p>
-                      <p className="text-[11px] text-slate-700 leading-relaxed font-bold bg-white p-2 rounded-md border border-slate-200 flex items-center gap-1.5">
-                        <span className="inline-block w-2 h-2 rounded-full bg-teal-500"></span>
-                        <span>Hasil Re-Test: {cp.retestResult}</span>
-                      </p>
-                    </div>
-
-                    <div className="flex items-center justify-between pt-1 border-t border-slate-100">
-                      <span
-                        className={`px-2.5 py-0.5 rounded-full text-[9px] font-extrabold tracking-wider ${
-                          cp.status === 'CLOSED'
-                            ? 'bg-emerald-100 text-emerald-800'
-                            : cp.status === 'UNDER_INVESTIGATION'
-                            ? 'bg-amber-100 text-amber-800 animate-pulse'
-                            : 'bg-rose-100 text-rose-800'
-                        }`}
-                      >
-                        {cp.status === 'CLOSED' ? 'INVESTIGASI SELESAI (CLOSED)' : 'SEDANG DI-RETEST (QC PROCESS)'}
-                      </span>
-                      {cp.status !== 'CLOSED' && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setQualityComplaints(prev => prev.map(item => item.id === cp.id ? { ...item, status: 'CLOSED', retestResult: 'Selesai diinvestigasi. Laporan analisis disimpan di arsip.', investigationText: 'Retained sample dinyatakan lulus pengujian organoleptik ulang. Klaim komplain tidak valid/tidak disebabkan proses produksi.' } : item));
-                          }}
-                          className="bg-blue-600 hover:bg-blue-700 text-white text-[9px] font-black px-2.5 py-1 rounded-md transition-all cursor-pointer"
-                        >
-                          Selesaikan Investigasi
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                ))}
-            </div>
+          <div className="p-4">
+            <ComplaintModule
+              embeddedInQuality={true}
+              currentUser={
+                user || {
+                  id: 'qc-default',
+                  nik: 'QC-STAFF',
+                  name: 'Staff QA/QC',
+                  role: 'staff',
+                  department: 'quality',
+                  email: '',
+                }
+              }
+            />
           </div>
         )}
 

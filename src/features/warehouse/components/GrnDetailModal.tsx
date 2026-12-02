@@ -17,11 +17,18 @@ import {
   Eye,
   ExternalLink,
   Cloud,
+  Download,
+  Loader2,
 } from 'lucide-react';
 import { GrnRecord, GrnQcStatus } from '../types/grnTypes';
 import { CoaViewerModal } from './CoaViewerModal';
 import { useEscapeKey } from '../../../core/utils/useEscapeKey';
 import { warehouseService } from '../warehouseService';
+import {
+  generateGrnReportPdf,
+  uploadOfficialPdfPayload,
+  downloadPdfBlob,
+} from '../../../core/google/officialReportPdfService';
 
 interface GrnDetailModalProps {
   isOpen?: boolean;
@@ -39,6 +46,8 @@ export const GrnDetailModal: React.FC<GrnDetailModalProps> = ({
   const [showCoaViewer, setShowCoaViewer] = useState(false);
   const [detailedRecord, setDetailedRecord] = useState<GrnRecord | null>(initialRecord);
   const [isLoadingFull, setIsLoadingFull] = useState(false);
+  const [isExportingPdf, setIsExportingPdf] = useState(false);
+  const [isUploadingDrive, setIsUploadingDrive] = useState(false);
 
   useEffect(() => {
     if (initialRecord) {
@@ -67,6 +76,26 @@ export const GrnDetailModal: React.FC<GrnDetailModalProps> = ({
   if (!isOpen || !initialRecord) return null;
 
   const record = detailedRecord || initialRecord;
+
+  const handleDownloadGrnPdf = async () => {
+    setIsExportingPdf(true);
+    try {
+      const payload = await generateGrnReportPdf(record);
+      downloadPdfBlob(payload.blob, payload.fileName);
+    } finally {
+      setIsExportingPdf(false);
+    }
+  };
+
+  const handleUploadGrnPdf = async () => {
+    setIsUploadingDrive(true);
+    try {
+      const payload = await generateGrnReportPdf(record);
+      await uploadOfficialPdfPayload(payload, { interactiveAuth: true });
+    } finally {
+      setIsUploadingDrive(false);
+    }
+  };
 
   const renderStatusBadge = (status: GrnQcStatus) => {
     switch (status) {
@@ -409,8 +438,8 @@ export const GrnDetailModal: React.FC<GrnDetailModalProps> = ({
         </div>
 
         {/* Footer Actions */}
-        <div className="px-6 py-3.5 border-t border-slate-100 bg-slate-50 flex items-center justify-between">
-          <div>
+        <div className="px-6 py-3.5 border-t border-slate-100 bg-slate-50 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {onPrintLabel && (
               <button
                 type="button"
@@ -423,6 +452,24 @@ export const GrnDetailModal: React.FC<GrnDetailModalProps> = ({
                 <span>Print Label Karantina</span>
               </button>
             )}
+            <button
+              type="button"
+              onClick={handleDownloadGrnPdf}
+              disabled={isExportingPdf}
+              className="px-3.5 py-2 rounded-xl bg-white text-slate-700 border border-slate-200 text-xs font-bold hover:bg-slate-100 transition-colors flex items-center gap-1.5 cursor-pointer shadow-2xs disabled:opacity-50"
+            >
+              {isExportingPdf ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5 text-sky-600" />}
+              <span>Unduh PDF GRN</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleUploadGrnPdf}
+              disabled={isUploadingDrive}
+              className="px-3.5 py-2 rounded-xl bg-blue-600 text-white border border-blue-500 text-xs font-bold hover:bg-blue-700 transition-colors flex items-center gap-1.5 cursor-pointer shadow-2xs disabled:opacity-50"
+            >
+              {isUploadingDrive ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Cloud className="w-3.5 h-3.5" />}
+              <span>{isUploadingDrive ? 'Mengunggah...' : 'Upload PDF ke Drive'}</span>
+            </button>
           </div>
           <button
             type="button"

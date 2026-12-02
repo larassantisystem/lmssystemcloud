@@ -8,7 +8,8 @@ export type Department =
   | 'management' 
   | 'admin'
   | 'production'
-  | 'deviations';
+  | 'deviations'
+  | 'complaints';
 
 export type Role = 
   | 'admin' 

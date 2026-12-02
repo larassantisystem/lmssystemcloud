@@ -8,12 +8,25 @@ import {
   FileText,
   Info,
   Minimize2,
-  Maximize2
+  Maximize2,
+  Download,
+  Cloud,
+  Loader2,
+  CheckCircle2,
+  ExternalLink,
 } from 'lucide-react';
 import { QcInspectionReport } from '../types/qcTypes';
 import { normalizeLotNumber, getUserJabatan } from '../utils/qcNumbering';
 import { useAuth } from '../../../core/auth/AuthContext';
 import { useEscapeKey } from '../../../core/utils/useEscapeKey';
+import {
+  AutoUploadJobEvent,
+  getQcPdfFileName,
+  generateQcReportPdf,
+  uploadOfficialPdfPayload,
+  downloadPdfBlob,
+  subscribeAutoUploadJobs,
+} from '../../../core/google/officialReportPdfService';
 
 interface QcInspectionReportPdfModalProps {
   isOpen: boolean;
@@ -33,8 +46,18 @@ export const QcInspectionReportPdfModal: React.FC<QcInspectionReportPdfModalProp
   
   const parameters = report?.parameters || [];
   const [isCompactMode, setIsCompactMode] = useState<boolean>(parameters.length <= 8);
+  const [isExportingPdf, setIsExportingPdf] = useState(false);
+  const [isUploadingDrive, setIsUploadingDrive] = useState(false);
+  const [autoJobs, setAutoJobs] = useState<AutoUploadJobEvent[]>([]);
+
+  React.useEffect(() => {
+    return subscribeAutoUploadJobs(setAutoJobs);
+  }, []);
 
   if (!isOpen || !report) return null;
+
+  const expectedFileName = getQcPdfFileName(report);
+  const activeAutoJob = autoJobs.find((j) => j.fileName === expectedFileName);
 
   // Staf Analis QC: sesuai nama analis yg login dan mengerjakan
   const analystName =
@@ -154,6 +177,26 @@ export const QcInspectionReportPdfModal: React.FC<QcInspectionReportPdfModalProp
     setTimeout(cleanup, 60000);
   };
 
+  const handleDownloadPdfFile = async () => {
+    setIsExportingPdf(true);
+    try {
+      const payload = await generateQcReportPdf(report);
+      downloadPdfBlob(payload.blob, payload.fileName);
+    } finally {
+      setIsExportingPdf(false);
+    }
+  };
+
+  const handleUploadPdfDrive = async () => {
+    setIsUploadingDrive(true);
+    try {
+      const payload = await generateQcReportPdf(report);
+      await uploadOfficialPdfPayload(payload, { interactiveAuth: true });
+    } finally {
+      setIsUploadingDrive(false);
+    }
+  };
+
   const isPassed = report.status === 'PASSED' || report.status === 'PASSED_WITH_DEVIATION';
   const isRejected = report.status === 'REJECTED';
   const hasDeviation = report.status === 'PASSED_WITH_DEVIATION';
@@ -209,6 +252,62 @@ export const QcInspectionReportPdfModal: React.FC<QcInspectionReportPdfModalProp
               {isCompactMode ? <Minimize2 className="w-3.5 h-3.5 text-purple-400" /> : <Maximize2 className="w-3.5 h-3.5 text-blue-400" />}
               <span>{isCompactMode ? 'Mode: Auto-Fit (1 Halaman)' : 'Mode: Standar (Aliran Penuh)'}</span>
             </button>
+
+            <button
+              type="button"
+              onClick={handleDownloadPdfFile}
+              disabled={isExportingPdf}
+              className="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-800 hover:bg-slate-700 text-white rounded-xl text-xs font-bold border border-slate-600 transition-all cursor-pointer disabled:opacity-50"
+              title="Unduh file PDF langsung (tanpa dialog print)"
+            >
+              {isExportingPdf ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5 text-sky-400" />}
+              <span>Unduh PDF</span>
+            </button>
+
+            {activeAutoJob?.status === 'uploading' ? (
+              <span className="inline-flex items-center gap-1.5 px-3 py-2 bg-blue-900/60 text-blue-200 rounded-xl text-xs font-bold border border-blue-500/40">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-300" />
+                <span>Mengunggah Otomatis ke Drive...</span>
+              </span>
+            ) : activeAutoJob?.status === 'success' ? (
+              activeAutoJob.webViewLink ? (
+                <a
+                  href={activeAutoJob.webViewLink}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3 py-2 bg-emerald-900/60 hover:bg-emerald-800/80 text-emerald-200 rounded-xl text-xs font-bold border border-emerald-500/40 transition-colors"
+                  title="PDF resmi ini sudah tersimpan otomatis di Google Drive"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>Tersimpan di Drive</span>
+                  <ExternalLink className="w-3 h-3 opacity-80" />
+                </a>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    window.dispatchEvent(new CustomEvent('open-google-drive-explorer'));
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 bg-emerald-900/60 hover:bg-emerald-800/80 text-emerald-200 rounded-xl text-xs font-bold border border-emerald-500/40 transition-colors cursor-pointer"
+                  title="PDF resmi ini sudah tersimpan otomatis di Google Drive"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>Tersimpan di Drive</span>
+                  <ExternalLink className="w-3 h-3 opacity-80" />
+                </button>
+              )
+            ) : (
+              <button
+                type="button"
+                onClick={handleUploadPdfDrive}
+                disabled={isUploadingDrive}
+                className="inline-flex items-center gap-1.5 px-3 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-bold border border-blue-400/40 shadow-lg shadow-blue-900/30 transition-all cursor-pointer disabled:opacity-50"
+                title="Upload dokumen PDF resmi ini ke Google Drive CPKB"
+              >
+                {isUploadingDrive ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Cloud className="w-3.5 h-3.5" />}
+                <span>{isUploadingDrive ? 'Mengunggah...' : 'Upload PDF ke Drive'}</span>
+              </button>
+            )}
 
             <button
               onClick={handlePrintPdf}

@@ -12,6 +12,14 @@ export function canAccessModule(user: UserProfile | null, targetModule: Departme
   // 1b. Modul Deviasi & CAPA terbuka untuk seluruh departemen/user (pelaporan & penanganan deviasi)
   if (targetModule === 'deviations') return true;
 
+  // 1c. Modul Complaint Handling terbuka untuk Sales, Quality, Management, Admin, serta Produksi/Warehouse/RnD (untuk Review Lintas Divisi)
+  if (
+    targetModule === 'complaints' &&
+    ['sales', 'quality', 'management', 'admin', 'production', 'warehouse', 'rnd'].includes(user.department)
+  ) {
+    return true;
+  }
+
   // 2. Modul Admin & Otoritas hanya boleh dibuka oleh Super Admin
   if (targetModule === 'admin') {
     return false;
@@ -51,6 +59,16 @@ export function getModuleAccessLevel(
 
   // Modul Deviasi & CAPA: seluruh user dapat menulis / membuat deviasi
   if (targetModule === 'deviations') return 'write';
+
+  // Modul Complaint Handling: Sales, Quality, serta Produksi/Warehouse/RnD dapat berkolaborasi sesuai peran
+  if (targetModule === 'complaints') {
+    if (['sales', 'quality', 'production', 'warehouse', 'rnd'].includes(user.department)) {
+      return 'write';
+    }
+    if (user.department === 'management') {
+      return 'read';
+    }
+  }
 
   // 1. Tier 2: Pengecekan Kondisi Khusus (Specific Access Override selalu diprioritaskan)
   if (user.specificAccess && user.specificAccess.length > 0) {

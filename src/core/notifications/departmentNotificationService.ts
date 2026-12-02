@@ -3,6 +3,8 @@ import { qualityService } from '../../features/quality/qualityService';
 import { warehouseService } from '../../features/warehouse/warehouseService';
 import { stockService } from '../../features/warehouse/stockService';
 import { formulaService } from '../../features/rnd/formula/formulaService';
+import { complaintService } from '../../features/quality/services/complaintService';
+import { isComplaintOverdue } from '../../features/quality/types/complaintTypes';
 
 export interface DepartmentNotificationItem {
   id: string;
@@ -27,6 +29,7 @@ export interface DepartmentNotificationCounts {
   sales: number;
   rnd: number;
   admin: number;
+  complaints?: number;
 }
 
 let inMemoryReadNotificationIds: string[] = [];
@@ -53,11 +56,12 @@ export const departmentNotificationService = {
 
     try {
       // 1. Fetch system state in parallel (hemat egress: tidak perlu query stockLots lengkap)
-      const [qcReports, grnRecords, qcEventNotifs, formulations] = await Promise.all([
+      const [qcReports, grnRecords, qcEventNotifs, formulations, complaintsList] = await Promise.all([
         qualityService.getReports().catch(() => []),
         warehouseService.getGrnRecords().catch(() => []),
         Promise.resolve(qualityService.getNotifications()),
         formulaService.getFormulations().catch(() => []),
+        complaintService.getComplaints().catch(() => []),
       ]);
 
       // --- 1. QC Broadcast & Event Notifications (e.g. QM Revert to Lab, Release, Reject) ---
@@ -316,6 +320,47 @@ export const departmentNotificationService = {
         isRead: readIds.includes('admin-audit-01'),
         actionLabel: 'Buka Log Audit',
       });
+      // --- 9. Complaint Handling & Cross-Dept Review Notifications ---
+      const activeComplaints = (complaintsList || []).filter(
+        (c) => c.status !== 'CLOSED' && c.status !== 'REJECTED'
+      );
+      if (activeComplaints.length > 0) {
+        const criticalOrOverdue = activeComplaints.filter(
+          (c) => c.severity === 'CRITICAL' || c.sourceType === 'ADVERSE_EVENT' || isComplaintOverdue(c)
+        );
+        items.push({
+          id: `cmp-active-summary-${activeComplaints.length}`,
+          department: 'complaints',
+          title:
+            criticalOrOverdue.length > 0
+              ? `PERHATIAN KELUHAN: ${criticalOrOverdue.length} Kasus Kritis / Lewat SLA`
+              : `${activeComplaints.length} Tiket Keluhan Pelanggan Sedang Berjalan`,
+          message: `Terdapat ${activeComplaints.length} tiket keluhan aktif yang memerlukan investigasi QC, review departemen, atau otorisasi Quality Manager.`,
+          urgency: criticalOrOverdue.length > 0 ? 'critical' : 'warning',
+          timestamp: new Date().toISOString(),
+          isRead: readIds.includes(`cmp-active-summary-${activeComplaints.length}`),
+          actionLabel: 'Buka Complaint Handling',
+        });
+
+        activeComplaints.forEach((cp) => {
+          (cp.investigation.departmentReviews || [])
+            .filter((r) => r.status === 'PENDING')
+            .forEach((rev) => {
+              const revNotifId = `cmp-rev-${cp.id}-${rev.id}`;
+              items.push({
+                id: revNotifId,
+                department: rev.department as Department,
+                title: `REVIEW INVESTIGASI (${cp.complaintNumber}): ${cp.productName}`,
+                message: `QA meminta verifikasi ${rev.departmentLabel} untuk Batch ${cp.batchNumber}: "${rev.questionPrompt}"`,
+                urgency: cp.severity === 'CRITICAL' ? 'critical' : 'warning',
+                timestamp: rev.requestedAt,
+                isRead: readIds.includes(revNotifId),
+                actionLabel: 'Isi Review di Complaint Handling',
+                linkTo: { tab: 'complaints' },
+              });
+            });
+        });
+      }
     } catch (err) {
       console.error('Error computing departmental notifications:', err);
     }
@@ -363,6 +408,7 @@ export const departmentNotificationService = {
       sales: unread.filter((n) => n.department === 'sales').length,
       rnd: unread.filter((n) => n.department === 'rnd').length,
       admin: unread.filter((n) => n.department === 'admin').length,
+      complaints: unread.filter((n) => n.department === 'complaints').length,
     };
 
     return counts;

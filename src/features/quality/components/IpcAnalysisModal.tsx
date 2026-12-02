@@ -30,6 +30,7 @@ import { formatDateDDMMMYYYY } from '../../../utils/dateUtils';
 import { getUserPositionTitle } from '../../../utils/userPositionUtils';
 import { generateDigitalSignatureHash } from '../utils/qcNumbering';
 import { useEscapeKey } from '../../../core/utils/useEscapeKey';
+import { autoArchiveIpcReportPdf } from '../../../core/google/officialReportPdfService';
 
 interface IpcAnalysisModalProps {
   isOpen: boolean;
@@ -393,6 +394,13 @@ export const IpcAnalysisModal: React.FC<IpcAnalysisModalProps> = ({
 
       setShowSignatureModal(false);
       onSuccess(updatedList, auditRes);
+      if (
+        actionType === 'RELEASE_QM' ||
+        actionType === 'RELEASE_DEVIATION' ||
+        actionType === 'REJECT_QM'
+      ) {
+        void autoArchiveIpcReportPdf(updatedBatchItem, productSpec);
+      }
       onClose();
     } catch (err: any) {
       setErrorMessage(err.message || 'Gagal menyimpan hasil analisa ke Supabase');

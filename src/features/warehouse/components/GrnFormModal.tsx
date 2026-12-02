@@ -26,12 +26,12 @@ import { MaterialSearchDropdown } from './MaterialSearchDropdown';
 import { useAuth } from '../../../core/auth/AuthContext';
 import { authService } from '../../../core/auth/authService';
 import {
-  googleDriveSignIn,
-  googleDriveSignOut,
+  googleDriveService,
   uploadCoaFileToDrive,
   getDriveUser,
   initDriveAuth,
   isDriveConnected as checkDriveConnected,
+  DEFAULT_DRIVE_ACCOUNT_EMAIL,
 } from '../../../core/google/googleDriveService';
 import { useEscapeKey } from '../../../core/utils/useEscapeKey';
 
@@ -162,40 +162,27 @@ export const GrnFormModal: React.FC<GrnFormModalProps> = ({
     }
   };
 
-  const handleConnectDrive = async () => {
+  const handleRefreshDriveConnection = async () => {
     try {
       setDriveUploadError(null);
-      const res = await googleDriveSignIn();
-      if (!res) {
-        setDriveUploadError('Autentikasi Google Drive dibatalkan.');
-        setTimeout(() => setDriveUploadError(null), 3000);
+      const status = await googleDriveService.refreshServerStatus();
+      if (!status.connected) {
+        setIsDriveConnected(false);
+        setDriveUserEmail(null);
+        setDriveUploadError(
+          status.message || `Koneksi server Google Drive (${DEFAULT_DRIVE_ACCOUNT_EMAIL}) belum aktif.`
+        );
         return;
       }
       setIsDriveConnected(true);
-      setDriveUserEmail(res.user?.email || res.user?.emailAddress || null);
+      setDriveUserEmail(status.accountEmail || DEFAULT_DRIVE_ACCOUNT_EMAIL);
       const fileToUpload =
         pendingCoaFileRef.current || coaInputRef.current?.files?.[0] || coaCameraRef.current?.files?.[0];
       if (fileToUpload) {
         await handleCoaFileSelected(fileToUpload);
       }
     } catch (err: any) {
-      if (err?.isCancelled || err?.code === 'AUTH_CANCELLED' || err?.code === 'auth/popup-closed-by-user') {
-        setDriveUploadError('Autentikasi Google Drive dibatalkan.');
-        setTimeout(() => setDriveUploadError(null), 3000);
-      } else {
-        setDriveUploadError(err?.message || 'Gagal login Google Drive');
-      }
-    }
-  };
-
-  const handleSwitchDriveAccount = async () => {
-    try {
-      await googleDriveSignOut();
-      setIsDriveConnected(false);
-      setDriveUserEmail(null);
-      await handleConnectDrive();
-    } catch (err: any) {
-      console.warn('Switch account error:', err);
+      setDriveUploadError(err?.message || 'Gagal memeriksa koneksi Google Drive server.');
     }
   };
 
@@ -838,39 +825,29 @@ export const GrnFormModal: React.FC<GrnFormModalProps> = ({
                       </span>
                     </div>
 
-                    {/* Google Drive Status Banner */}
+                    {/* Google Drive Status Banner (Server-Side Tanpa Popup) */}
                     <div className="mt-2 mb-1 flex items-center justify-between gap-1 text-[11px] flex-wrap">
                       {isDriveConnected ? (
-                        <>
-                          <span className="inline-flex items-center gap-1 font-bold text-blue-700 bg-blue-50 px-2 py-0.5 rounded-md border border-blue-200 max-w-full truncate">
-                            <Cloud className="w-3 h-3 text-blue-600 shrink-0" />
-                            <span className="truncate">
-                              Google Drive: {driveUserEmail || 'Aktif'}
-                            </span>
+                        <span className="inline-flex items-center gap-1 font-bold text-blue-700 bg-blue-50 px-2 py-0.5 rounded-md border border-blue-200 max-w-full truncate">
+                          <Cloud className="w-3 h-3 text-blue-600 shrink-0" />
+                          <span className="truncate">
+                            Drive Otomatis: {driveUserEmail || DEFAULT_DRIVE_ACCOUNT_EMAIL}
                           </span>
-                          <button
-                            type="button"
-                            onClick={handleSwitchDriveAccount}
-                            className="text-[10px] font-semibold text-slate-500 hover:text-blue-700 underline cursor-pointer"
-                            title="Ganti atau login ulang dengan akun Google lain"
-                          >
-                            Ganti Akun
-                          </button>
-                        </>
+                        </span>
                       ) : (
                         <>
                           <span className="inline-flex items-center gap-1 font-bold text-amber-800 bg-amber-50 px-2 py-0.5 rounded-md border border-amber-200">
                             <Cloud className="w-3 h-3 text-amber-600 shrink-0" />
-                            <span>Google Drive: Perlu Login</span>
+                            <span>Drive Server: Belum Aktif</span>
                           </span>
                           <button
                             type="button"
-                            onClick={handleConnectDrive}
+                            onClick={handleRefreshDriveConnection}
                             disabled={isUploadingCoa}
                             className="text-[10px] font-bold text-blue-700 hover:text-blue-900 underline cursor-pointer disabled:opacity-50"
-                            title="Login akun Google untuk sinkronisasi otomatis ke Drive"
+                            title="Periksa ulang koneksi server Google Drive tanpa popup"
                           >
-                            Sign in with Google
+                            Cek Koneksi
                           </button>
                         </>
                       )}

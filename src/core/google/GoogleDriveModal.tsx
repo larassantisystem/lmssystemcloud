@@ -13,10 +13,11 @@ import {
   Folder,
   Upload,
   AlertTriangle,
-  LogOut,
   ShieldCheck,
   Database,
   Info,
+  Loader2,
+  Server,
 } from 'lucide-react';
 import {
   googleDriveService,
@@ -24,70 +25,98 @@ import {
   DriveAuthError,
   CPKB_FOLDERS,
   CPKB_ROOT_FOLDER_NAME,
+  DEFAULT_DRIVE_ACCOUNT_EMAIL,
 } from './googleDriveService';
 import { warehouseService } from '../../features/warehouse/warehouseService';
 import { qualityService } from '../../features/quality/qualityService';
 import { useEscapeKey } from '../utils/useEscapeKey';
+import {
+  BatchArchiveSyncState,
+  generateConsolidatedGrnArchivePdf,
+  generateConsolidatedQcArchivePdf,
+  subscribeBatchSyncState,
+  startBatchSyncApprovedReports,
+} from './officialReportPdfService';
 
 interface GoogleDriveModalProps {
   isOpen: boolean;
   onClose: () => void;
+  initialFolder?: { id: string; name: string } | null;
 }
 
-export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({ isOpen, onClose }) => {
+function formatBytes(bytesStr?: string): string {
+  const num = Number(bytesStr);
+  if (!num || isNaN(num)) return '-';
+  if (num >= 1024 ** 3) return `${(num / 1024 ** 3).toFixed(2)} GB`;
+  if (num >= 1024 ** 2) return `${(num / 1024 ** 2).toFixed(1)} MB`;
+  if (num >= 1024) return `${(num / 1024).toFixed(1)} KB`;
+  return `${num} B`;
+}
+
+export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({
+  isOpen,
+  onClose,
+  initialFolder = null,
+}) => {
   useEscapeKey(onClose, isOpen);
 
   const [isConnected, setIsConnected] = useState<boolean>(googleDriveService.isConnected());
+  const [accountEmail, setAccountEmail] = useState<string>(DEFAULT_DRIVE_ACCOUNT_EMAIL);
+  const [statusErrorMessage, setStatusErrorMessage] = useState<string | null>(null);
   const [currentUser, setCurrentUser] = useState<any>(googleDriveService.getCurrentUser());
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [actionMessage, setActionMessage] = useState<{ text: string; type: 'success' | 'error' | 'info' } | null>(null);
-  
-  // Files list
+
+  // Files list & in-app folder trail
   const [files, setFiles] = useState<DriveFileItem[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
+  const [folderTrail, setFolderTrail] = useState<Array<{ id: string; name: string }>>([]);
   const [storageInfo, setStorageInfo] = useState<any>(null);
 
   // Folder creation state
   const [isCreatingFolder, setIsCreatingFolder] = useState(false);
   const [newFolderName, setNewFolderName] = useState('');
 
-  // Confirmation Modal for Destructive Deletion (Mandatory per Skill)
+  // Confirmation Modal for Destructive Deletion
   const [fileToDelete, setFileToDelete] = useState<DriveFileItem | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
+  const [batchSyncState, setBatchSyncState] = useState<BatchArchiveSyncState | null>(null);
 
-  // Subscribe to in-memory auth state & load data silently when already connected
+  const activeFolderId =
+    folderTrail.length > 0 ? folderTrail[folderTrail.length - 1].id : undefined;
+
+  useEffect(() => {
+    return subscribeBatchSyncState(setBatchSyncState);
+  }, []);
+
   useEffect(() => {
     if (!isOpen) return;
 
+    const initialTrail = initialFolder?.id ? [initialFolder] : [];
+    setFolderTrail(initialTrail);
+
     const unsubscribe = googleDriveService.subscribeAuthState((state) => {
       setIsConnected(state.isConnected);
+      setAccountEmail(state.accountEmail || DEFAULT_DRIVE_ACCOUNT_EMAIL);
       setCurrentUser(state.user);
+      setStatusErrorMessage(state.statusMessage || null);
       if (!state.isConnected) {
         setFiles([]);
         setStorageInfo(null);
       }
     });
 
-    if (googleDriveService.isConnected()) {
-      void fetchDriveData(false);
-    }
+    void handleCheckServerAndLoad(initialFolder?.id);
 
     return () => {
       unsubscribe();
     };
-  }, [isOpen]);
+  }, [isOpen, initialFolder?.id]);
 
   const handleDriveError = (err: any, fallbackMessage: string) => {
-    if (err instanceof DriveAuthError && (err.code === 'TOKEN_EXPIRED' || err.code === 'AUTH_REQUIRED')) {
+    if (err instanceof DriveAuthError) {
       setActionMessage({
-        text: 'Sesi Google Drive Anda telah kedaluwarsa. Klik "Sign in with Google" untuk menghubungkan ulang.',
-        type: 'info',
-      });
-      return;
-    }
-    if (err?.isCancelled || err?.code === 'AUTH_CANCELLED') {
-      setActionMessage({
-        text: 'Login ulang Google Drive dibatalkan.',
+        text: err.message,
         type: 'info',
       });
       return;
@@ -95,19 +124,24 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({ isOpen, onCl
     setActionMessage({ text: err?.message || fallbackMessage, type: 'error' });
   };
 
-  const fetchDriveData = async (interactiveAuth = true) => {
+  const fetchDriveData = async (targetFolderId = activeFolderId, queryOverride = searchQuery) => {
     setIsLoading(true);
-    setActionMessage(null);
     try {
       const [driveFiles, about] = await Promise.all([
-        googleDriveService.listFiles({ query: searchQuery, interactiveAuth }),
-        googleDriveService.getAbout({ interactiveAuth }).catch(() => null),
+        googleDriveService.listFiles({
+          folderId: queryOverride.trim() ? undefined : targetFolderId,
+          query: queryOverride,
+        }),
+        googleDriveService.getAbout().catch(() => null),
       ]);
       setFiles(driveFiles);
       if (about) {
         setStorageInfo(about.storageQuota);
         if (about.user) {
           setCurrentUser(about.user);
+          if (about.user.emailAddress) {
+            setAccountEmail(about.user.emailAddress);
+          }
         }
       }
     } catch (err: any) {
@@ -118,44 +152,47 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({ isOpen, onCl
     }
   };
 
-  const handleSignIn = async () => {
+  const handleCheckServerAndLoad = async (targetFolderId = activeFolderId) => {
     setIsLoading(true);
     setActionMessage(null);
     try {
-      const res = await googleDriveService.signInWithGoogleDrive();
-      if (!res) {
-        setActionMessage({
-          text: 'Jendela popup Google ditutup. Silakan klik tombol "Sign in with Google" kembali jika Anda ingin menghubungkan akun.',
-          type: 'info',
+      const status = await googleDriveService.refreshServerStatus();
+      setIsConnected(status.connected);
+      setAccountEmail(status.accountEmail || DEFAULT_DRIVE_ACCOUNT_EMAIL);
+      setStatusErrorMessage(status.connected ? null : status.message || null);
+      if (status.user) setCurrentUser(status.user);
+      if (status.storageQuota) setStorageInfo(status.storageQuota);
+
+      if (status.connected) {
+        const driveFiles = await googleDriveService.listFiles({
+          folderId: searchQuery.trim() ? undefined : targetFolderId,
+          query: searchQuery,
         });
-        return;
+        setFiles(driveFiles);
       }
-      setIsConnected(true);
-      setCurrentUser(res.user);
-      await googleDriveService.ensureCpkbFolders({ interactiveAuth: true });
-      await fetchDriveData(true);
-      setActionMessage({
-        text: `Berhasil tersambung ke Google Drive (${res.user.email || 'Akun Google'})! Struktur 5 folder CPKB resmi telah disiapkan.`,
-        type: 'success',
-      });
     } catch (err: any) {
-      handleDriveError(err, 'Login Google Drive gagal.');
+      handleDriveError(err, 'Gagal memeriksa koneksi Google Drive server.');
     } finally {
       setIsLoading(false);
     }
   };
 
-  const handleSignOut = async () => {
-    try {
-      await googleDriveService.signOutGoogleDrive();
-      setIsConnected(false);
-      setCurrentUser(null);
-      setFiles([]);
-      setStorageInfo(null);
-      setActionMessage({ text: 'Koneksi Google Drive sesi ini telah ditutup.', type: 'success' });
-    } catch (err: any) {
-      setActionMessage({ text: err.message || 'Gagal logout.', type: 'error' });
+  const handleOpenFolder = async (folder: { id: string; name: string }) => {
+    setSearchQuery('');
+    setFolderTrail((prev) => [...prev, folder]);
+    await fetchDriveData(folder.id, '');
+  };
+
+  const handleNavigateBreadcrumb = async (index: number) => {
+    setSearchQuery('');
+    if (index < 0) {
+      setFolderTrail([]);
+      await fetchDriveData(undefined, '');
+      return;
     }
+    const nextTrail = folderTrail.slice(0, index + 1);
+    setFolderTrail(nextTrail);
+    await fetchDriveData(nextTrail[nextTrail.length - 1]?.id, '');
   };
 
   const handleCreateFolder = async (e: React.FormEvent) => {
@@ -165,10 +202,10 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({ isOpen, onCl
     const folderLabel = newFolderName.trim();
     setIsLoading(true);
     try {
-      await googleDriveService.createFolder(folderLabel, undefined, { interactiveAuth: true });
+      await googleDriveService.createFolder(folderLabel, activeFolderId);
       setNewFolderName('');
       setIsCreatingFolder(false);
-      await fetchDriveData(true);
+      await fetchDriveData(activeFolderId);
       setActionMessage({ text: `Folder "${folderLabel}" berhasil dibuat di Drive.`, type: 'success' });
     } catch (err: any) {
       handleDriveError(err, 'Gagal membuat folder.');
@@ -182,10 +219,10 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({ isOpen, onCl
     if (!fileToDelete) return;
     setIsDeleting(true);
     try {
-      await googleDriveService.deleteFile(fileToDelete.id, { interactiveAuth: true });
+      await googleDriveService.deleteFile(fileToDelete.id);
       setActionMessage({ text: `File "${fileToDelete.name}" berhasil dihapus dari Drive.`, type: 'success' });
       setFileToDelete(null);
-      await fetchDriveData(true);
+      await fetchDriveData();
     } catch (err: any) {
       handleDriveError(err, 'Gagal menghapus file.');
     } finally {
@@ -198,8 +235,8 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({ isOpen, onCl
     setIsLoading(true);
     setActionMessage(null);
     try {
-      await googleDriveService.ensureCpkbFolders({ interactiveAuth: true });
-      await fetchDriveData(true);
+      await googleDriveService.ensureCpkbFolders();
+      await fetchDriveData();
       setActionMessage({
         text: `Struktur 5 Folder Standar CPKB berhasil disinkronkan ke folder "${CPKB_ROOT_FOLDER_NAME}"!`,
         type: 'success',
@@ -211,48 +248,65 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({ isOpen, onCl
     }
   };
 
-  // Quick Backup GRN to Google Drive
+  // Quick Backup GRN as PDF to Google Drive
   const handleBackupGrn = async () => {
     setIsLoading(true);
     setActionMessage(null);
     try {
       const grns = await warehouseService.getGrnRecords();
-      const csvHeader = 'No GRN,Kode Bahan,Nama Bahan,Tipe,Pemasok,No Batch,Tgl Terima,Status QC,Lokasi\n';
-      const csvRows = grns.map((g) =>
-        `"${g.grnNumber}","${g.materialCode}","${g.materialName}","${g.materialType}","${g.distributor}","${g.batchNumber || ''}","${g.receivedDate}","${g.qcStatus}","${g.storageLocation || ''}"`
-      ).join('\n');
+      if (!grns || grns.length === 0) {
+        setActionMessage({ text: 'Belum ada data GRN yang tersedia untuk diarsipkan ke PDF.', type: 'info' });
+        return;
+      }
+      const payload = await generateConsolidatedGrnArchivePdf(grns);
 
-      const csvContent = csvHeader + csvRows;
-      const fileName = `Backup_GRN_CPKB_${new Date().toISOString().slice(0, 10)}.csv`;
-
-      await googleDriveService.uploadFile(fileName, 'text/csv', csvContent, undefined, 'grn', undefined, {
-        interactiveAuth: true,
+      await googleDriveService.uploadFile(
+        payload.fileName,
+        'application/pdf',
+        payload.blob,
+        undefined,
+        'grn',
+        payload.description
+      );
+      await fetchDriveData();
+      setActionMessage({
+        text: `Arsip PDF GRN berhasil diunggah ke folder "03 - Laporan Penerimaan Gudang (GRN)": "${payload.fileName}"`,
+        type: 'success',
       });
-      await fetchDriveData(true);
-      setActionMessage({ text: `Data GRN berhasil dicadangkan ke folder "03 - Laporan Penerimaan Gudang (GRN)": "${fileName}"`, type: 'success' });
     } catch (err: any) {
-      handleDriveError(err, 'Gagal mencadangkan data GRN.');
+      handleDriveError(err, 'Gagal mengarsipkan PDF GRN.');
     } finally {
       setIsLoading(false);
     }
   };
 
-  // Quick Backup QC Reports to Google Drive
+  // Quick Backup QC Official Reports as PDF to Google Drive
   const handleBackupQc = async () => {
     setIsLoading(true);
     setActionMessage(null);
     try {
       const reports = await qualityService.getReports();
-      const jsonContent = JSON.stringify(reports, null, 2);
-      const fileName = `Backup_QC_Inspection_CPKB_${new Date().toISOString().slice(0, 10)}.json`;
+      if (!reports || reports.length === 0) {
+        setActionMessage({ text: 'Belum ada laporan QC yang tersedia untuk diarsipkan ke PDF.', type: 'info' });
+        return;
+      }
+      const payload = await generateConsolidatedQcArchivePdf(reports);
 
-      await googleDriveService.uploadFile(fileName, 'application/json', jsonContent, undefined, 'qc', undefined, {
-        interactiveAuth: true,
+      await googleDriveService.uploadFile(
+        payload.fileName,
+        'application/pdf',
+        payload.blob,
+        undefined,
+        'qc',
+        payload.description
+      );
+      await fetchDriveData();
+      setActionMessage({
+        text: `Arsip PDF Laporan Resmi QC berhasil diunggah ke folder "02 - Arsip Laporan Uji QC & Sertifikasi Mutu": "${payload.fileName}"`,
+        type: 'success',
       });
-      await fetchDriveData(true);
-      setActionMessage({ text: `Data Arsip QC berhasil dicadangkan ke folder "02 - Arsip Laporan Uji QC & Sertifikasi Mutu": "${fileName}"`, type: 'success' });
     } catch (err: any) {
-      handleDriveError(err, 'Gagal mencadangkan data QC.');
+      handleDriveError(err, 'Gagal mengarsipkan PDF QC.');
     } finally {
       setIsLoading(false);
     }
@@ -270,14 +324,14 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({ isOpen, onCl
               <Cloud className="w-5 h-5 text-white" />
             </div>
             <div>
-              <h3 className="font-black text-sm tracking-wide flex items-center gap-2">
+              <h3 className="font-black text-sm tracking-wide flex items-center gap-2 flex-wrap">
                 <span>Google Drive Integration</span>
                 <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-white/20 border border-white/30 text-white font-normal">
-                  {isConnected ? (currentUser?.emailAddress || currentUser?.email || 'Tersambung') : 'Sesi Belum Login'}
+                  {isConnected ? `${accountEmail} (Otomatis)` : 'Menunggu Konfigurasi Server'}
                 </span>
               </h3>
               <p className="text-[11px] text-blue-100">
-                Sinkronisasi data dokumen CPKB, pencadangan laporan, dan pengelolaan berkas cloud.
+                Arsip otomatis dokumen CPKB, CoA, GRN & Laporan QC via server tanpa popup login.
               </p>
             </div>
           </div>
@@ -322,107 +376,61 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({ isOpen, onCl
         {/* Content Body */}
         <div className="p-6 overflow-y-auto space-y-6 flex-1">
           {!isConnected ? (
-            /* Unconnected State: Show Official Sign in with Google Button for all active users */
-            <div className="py-8 text-center max-w-md mx-auto space-y-5">
-              <div className="w-16 h-16 rounded-2xl bg-blue-50 text-blue-600 flex items-center justify-center mx-auto border border-blue-200 shadow-sm">
-                <HardDrive className="w-8 h-8" />
+            /* Server Not Configured / Pending Refresh Token Setup */
+            <div className="py-6 text-center max-w-lg mx-auto space-y-5">
+              <div className="w-16 h-16 rounded-2xl bg-amber-50 text-amber-600 flex items-center justify-center mx-auto border border-amber-200 shadow-sm">
+                <Server className="w-8 h-8" />
               </div>
-              <div className="space-y-1">
+              <div className="space-y-1.5">
                 <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-blue-100 text-blue-800 text-[10px] font-black uppercase tracking-wider mb-1">
-                  <ShieldCheck className="w-3 h-3" /> Autentikasi Sesi Browser
+                  <ShieldCheck className="w-3 h-3" /> Mode Otomatis Server (Tanpa Popup)
                 </div>
                 <h4 className="font-black text-slate-800 text-base">
-                  Hubungkan Akun Google Drive
+                  Koneksi Server untuk {accountEmail} Belum Aktif
                 </h4>
-                <p className="text-xs text-slate-500 leading-relaxed">
-                  Masuk dengan akun Google Drive perusahaan (<strong>larassantisystem@gmail.com</strong> atau akun yang diizinkan) untuk mengunggah CoA, mencadangkan data CPKB, dan mengelola berkas di sesi browser ini.
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  {statusErrorMessage ||
+                    `Agar seluruh upload PDF, CoA, GRN, dan Drive Explorer berjalan otomatis ke ${accountEmail} tanpa popup login di browser, administrator cukup mengatur Refresh Token OAuth pada environment server.`}
                 </p>
               </div>
 
-              {/* Official Sign in with Google button styling */}
-              <div className="pt-2 flex justify-center">
+              <div className="text-left bg-slate-50 border border-slate-200 rounded-2xl p-4 space-y-3">
+                <div className="flex items-center gap-2 text-slate-900 font-bold text-xs">
+                  <ShieldCheck className="w-4 h-4 text-blue-600 shrink-0" />
+                  <span>Konfigurasi Satu Kali di Environment Server (Secrets / .env)</span>
+                </div>
+                <ol className="list-decimal pl-4 space-y-1.5 text-[11px] text-slate-600 leading-relaxed">
+                  <li>
+                    Siapkan OAuth Client (Desktop/Web) dan dapatkan <strong>Refresh Token</strong> dengan izin akses{' '}
+                    <code className="bg-slate-200/80 px-1 py-0.5 rounded font-mono text-[10px]">
+                      https://www.googleapis.com/auth/drive
+                    </code>{' '}
+                    menggunakan akun <strong>{accountEmail}</strong>.
+                  </li>
+                  <li>
+                    Tambahkan 3 variabel berikut pada pengaturan environment/Secrets server:
+                    <div className="mt-1.5 bg-white border border-slate-200 rounded-xl p-2.5 font-mono text-[10px] text-slate-800 space-y-1">
+                      <div>GOOGLE_DRIVE_CLIENT_ID=...</div>
+                      <div>GOOGLE_DRIVE_CLIENT_SECRET=...</div>
+                      <div>GOOGLE_DRIVE_REFRESH_TOKEN=...</div>
+                    </div>
+                  </li>
+                  <li>
+                    Nyalakan ulang server, lalu klik tombol <strong>Periksa Ulang Koneksi Server</strong> di bawah.
+                  </li>
+                </ol>
+              </div>
+
+              <div className="flex justify-center">
                 <button
                   type="button"
-                  onClick={handleSignIn}
+                  onClick={() => handleCheckServerAndLoad()}
                   disabled={isLoading}
-                  className="inline-flex items-center gap-3 px-5 py-2.5 rounded-full border border-[#747775] bg-white hover:bg-slate-50 active:bg-slate-100 shadow-xs hover:shadow transition-all cursor-pointer font-medium text-[#1f1f1f] text-sm disabled:opacity-50"
+                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-sm transition-all cursor-pointer disabled:opacity-50"
                 >
-                  <svg version="1.1" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" className="w-5 h-5 shrink-0">
-                    <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z" />
-                    <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z" />
-                    <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z" />
-                    <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z" />
-                    <path fill="none" d="M0 0h48v48H0z" />
-                  </svg>
-                  <span>{isLoading ? 'Menghubungkan...' : 'Sign in with Google'}</span>
+                  <RefreshCw className={`w-4 h-4 ${isLoading ? 'animate-spin' : ''}`} />
+                  <span>{isLoading ? 'Memeriksa Koneksi Server...' : 'Periksa Ulang Koneksi Server'}</span>
                 </button>
-              </div>
-
-              {/* Troubleshooting Card for Authorized Domains & OAuth Test users */}
-              <div className="text-left bg-amber-50/70 border border-amber-200/90 rounded-2xl p-4 space-y-3">
-                {/* 1. Unauthorized Domain Troubleshooting */}
-                <div className="space-y-1.5 border-b border-amber-200/60 pb-3">
-                  <div className="flex items-center gap-2 text-amber-900 font-bold text-xs">
-                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
-                    <span>Muncul Error "auth/unauthorized-domain"?</span>
-                  </div>
-                  <p className="text-[11px] text-amber-800 leading-relaxed">
-                    Firebase mewajibkan domain web tempat aplikasi berjalan didaftarkan ke daftar domain yang diizinkan:
-                  </p>
-                  <div className="bg-white/80 rounded-xl p-3 border border-amber-200/60 space-y-1.5 text-[11px] text-slate-700">
-                    <ol className="list-decimal pl-4 space-y-1 text-slate-600">
-                      <li>
-                        Buka{' '}
-                        <a
-                          href="https://console.firebase.google.com/project/gen-lang-client-0346541486/authentication/settings"
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="text-blue-700 font-bold underline hover:text-blue-900 inline-flex items-center gap-0.5"
-                        >
-                          Firebase Auth Authorized Domains <ExternalLink className="w-2.5 h-2.5" />
-                        </a>
-                      </li>
-                      <li>Pada bagian <strong>Authorized Domains</strong>, klik <strong>"Add domain"</strong>.</li>
-                      <li>
-                        Masukkan domain web ini: <code className="bg-amber-100 text-amber-900 px-1 py-0.5 rounded font-bold font-mono text-[10px] select-all">{typeof window !== 'undefined' ? window.location.hostname : 'domain web Anda'}</code>
-                      </li>
-                      <li>Klik <strong>Save</strong>, lalu coba login kembali.</li>
-                    </ol>
-                  </div>
-                </div>
-
-                {/* 2. Access Blocked / Test Users Troubleshooting */}
-                <div className="space-y-1.5">
-                  <div className="flex items-center gap-2 text-amber-900 font-bold text-xs">
-                    <ShieldCheck className="w-4 h-4 text-amber-600 shrink-0" />
-                    <span>Muncul "Access Blocked / Belum Diverifikasi Google"?</span>
-                  </div>
-                  <div className="bg-white/80 rounded-xl p-3 border border-amber-200/60 space-y-1.5 text-[11px] text-slate-700">
-                    <ol className="list-decimal pl-4 space-y-1 text-slate-600">
-                      <li>
-                        Buka{' '}
-                        <a
-                          href="https://console.cloud.google.com/auth/audience?project=gen-lang-client-0346541486"
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="text-blue-700 font-bold underline hover:text-blue-900 inline-flex items-center gap-0.5"
-                        >
-                          Google Cloud Audience (Test Users) <ExternalLink className="w-2.5 h-2.5" />
-                        </a>
-                      </li>
-                      <li>Di bagian <strong>Test users</strong>, klik <strong>+ ADD USERS</strong>.</li>
-                      <li>Masukkan <code className="bg-amber-100 text-amber-900 px-1 py-0.5 rounded font-bold">larassantisystem@gmail.com</code> lalu klik <strong>Save</strong>.</li>
-                    </ol>
-                    <div className="pt-1 border-t border-amber-100 text-[10px] text-slate-500">
-                      <em>Catatan:</em> Anda juga dapat login langsung dengan akun pemilik (<code className="font-bold">mcmikecoc@gmail.com</code>).
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              <div className="flex items-center justify-center gap-1.5 text-[11px] text-slate-400">
-                <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
-                <span>Token OAuth disimpan aman di memori sesi & otomatis login ulang saat kedaluwarsa</span>
               </div>
             </div>
           ) : (
@@ -439,21 +447,27 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({ isOpen, onCl
                     />
                   ) : (
                     <div className="w-10 h-10 rounded-full bg-blue-600 text-white font-black text-sm flex items-center justify-center">
-                      {(currentUser?.emailAddress || currentUser?.email || 'G')[0].toUpperCase()}
+                      {(accountEmail || 'L')[0].toUpperCase()}
                     </div>
                   )}
                   <div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
                       <span className="text-xs font-bold text-slate-900">
-                        {currentUser?.displayName || 'Akun Google Drive'}
+                        {currentUser?.displayName || 'Larassanti System Drive'}
                       </span>
                       <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 flex items-center gap-1">
                         <CheckCircle2 className="w-3 h-3 text-emerald-600" />
-                        Tersambung (Sesi Aktif)
+                        Tersambung Otomatis (Tanpa Popup)
                       </span>
                     </div>
-                    <div className="text-[11px] font-mono text-slate-500">
-                      {currentUser?.emailAddress || currentUser?.email || 'Google Drive Terhubung'}
+                    <div className="text-[11px] font-mono text-slate-500 flex items-center gap-2 flex-wrap">
+                      <span>{accountEmail}</span>
+                      {storageInfo?.usageInDrive && (
+                        <span className="text-[10px] text-slate-400">
+                          • Terpakai: {formatBytes(storageInfo.usageInDrive)}
+                          {storageInfo.limit ? ` / ${formatBytes(storageInfo.limit)}` : ''}
+                        </span>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -461,22 +475,13 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({ isOpen, onCl
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => fetchDriveData(true)}
+                    onClick={() => handleCheckServerAndLoad()}
                     disabled={isLoading}
-                    className="p-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                    title="Segarkan data Drive"
+                    className="p-2 px-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    title="Segarkan daftar berkas Google Drive"
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
                     <span>Refresh</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleSignOut}
-                    className="p-2 rounded-xl border border-rose-200 bg-white hover:bg-rose-50 text-rose-700 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
-                    title="Putuskan koneksi Google Drive sesi ini"
-                  >
-                    <LogOut className="w-3.5 h-3.5" />
-                    <span>Disconnect</span>
                   </button>
                 </div>
               </div>
@@ -531,9 +536,42 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({ isOpen, onCl
               {/* Quick CPKB Backup Actions */}
               <div className="space-y-2">
                 <span className="text-xs font-black uppercase text-slate-600 tracking-wider">
-                  Pencadangan Cepat Data CPKB ke Google Drive
+                  Arsip Resmi PDF CPKB ke Google Drive
                 </span>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const res = await startBatchSyncApprovedReports();
+                      if (res.status === 'completed') {
+                        await fetchDriveData();
+                      }
+                    }}
+                    disabled={isLoading || batchSyncState?.status === 'running' || batchSyncState?.status === 'scanning'}
+                    className="sm:col-span-2 p-3.5 rounded-xl border border-emerald-200 bg-emerald-50/70 hover:bg-emerald-100/80 transition-colors flex items-center justify-between text-left cursor-pointer group disabled:opacity-60"
+                  >
+                    <div className="space-y-0.5">
+                      <div className="text-xs font-bold text-emerald-950 flex items-center gap-1.5">
+                        <Cloud className="w-3.5 h-3.5 text-emerald-700" />
+                        <span>
+                          {batchSyncState?.status === 'running'
+                            ? `Mengunggah PDF Disetujui (${batchSyncState.uploadedCount + batchSyncState.failedCount}/${batchSyncState.pendingUpload})...`
+                            : batchSyncState?.status === 'prompt' && batchSyncState.pendingUpload > 0
+                            ? `Upload ${batchSyncState.pendingUpload} Laporan Disetujui yang Belum Ada di Drive (Per PDF)`
+                            : 'Upload Semua Laporan QC Disetujui ke Drive (1 PDF per Laporan)'}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-emerald-800">
+                        {batchSyncState?.message || 'Otomatis memindai seluruh laporan yang sudah di-approval & mengunggah PDF resmi yang belum ada ke Folder 02 (tanpa duplikat)'}
+                      </div>
+                    </div>
+                    {batchSyncState?.status === 'running' || batchSyncState?.status === 'scanning' ? (
+                      <Loader2 className="w-4 h-4 text-emerald-700 animate-spin shrink-0" />
+                    ) : (
+                      <Upload className="w-4 h-4 text-emerald-700 shrink-0" />
+                    )}
+                  </button>
+
                   <button
                     type="button"
                     onClick={handleBackupGrn}
@@ -543,10 +581,10 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({ isOpen, onCl
                     <div className="space-y-0.5">
                       <div className="text-xs font-bold text-blue-900 group-hover:text-blue-950 flex items-center gap-1.5">
                         <Database className="w-3.5 h-3.5 text-blue-700" />
-                        <span>Cadangkan Data GRN (.csv)</span>
+                        <span>Arsipkan Laporan GRN (.pdf)</span>
                       </div>
                       <div className="text-[11px] text-blue-700">
-                        Ekspor seluruh bukti penerimaan gudang BB & BK
+                        Kompilasi PDF resmi seluruh bukti penerimaan gudang BB & BK
                       </div>
                     </div>
                     <Upload className="w-4 h-4 text-blue-600 shrink-0" />
@@ -561,10 +599,10 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({ isOpen, onCl
                     <div className="space-y-0.5">
                       <div className="text-xs font-bold text-purple-900 group-hover:text-purple-950 flex items-center gap-1.5">
                         <FileText className="w-3.5 h-3.5 text-purple-700" />
-                        <span>Cadangkan Arsip QC (.json)</span>
+                        <span>Kompilasi Gabungan QC (.pdf)</span>
                       </div>
                       <div className="text-[11px] text-purple-700">
-                        Ekspor riwayat pengujian & otorisasi lab CPKB
+                        Gabungkan seluruh sertifikat uji & otorisasi lab dalam 1 file PDF
                       </div>
                     </div>
                     <Upload className="w-4 h-4 text-purple-600 shrink-0" />
@@ -583,7 +621,6 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({ isOpen, onCl
                   </div>
 
                   <div className="flex items-center gap-2">
-                    {/* Create Folder Toggle */}
                     <button
                       type="button"
                       onClick={() => setIsCreatingFolder(!isCreatingFolder)}
@@ -632,18 +669,47 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({ isOpen, onCl
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
                     onKeyDown={(e) => {
-                      if (e.key === 'Enter') void fetchDriveData(true);
+                      if (e.key === 'Enter') void fetchDriveData();
                     }}
                     className="w-full pl-9 pr-20 py-2 text-xs border border-slate-200 rounded-xl focus:outline-none focus:border-blue-500"
                   />
                   <button
                     type="button"
-                    onClick={() => fetchDriveData(true)}
+                    onClick={() => fetchDriveData()}
                     className="absolute right-2 top-1.5 px-2.5 py-1 text-[11px] font-bold text-blue-600 hover:bg-blue-50 rounded-lg cursor-pointer"
                   >
                     Cari
                   </button>
                 </div>
+
+                {/* Folder Breadcrumb Navigation */}
+                {folderTrail.length > 0 && (
+                  <div className="flex items-center gap-1.5 flex-wrap text-[11px] bg-slate-50 border border-slate-200 rounded-xl px-3 py-2">
+                    <button
+                      type="button"
+                      onClick={() => handleNavigateBreadcrumb(-1)}
+                      className="font-bold text-blue-700 hover:underline cursor-pointer"
+                    >
+                      Semua File Drive
+                    </button>
+                    {folderTrail.map((item, idx) => (
+                      <React.Fragment key={item.id}>
+                        <span className="text-slate-400">/</span>
+                        <button
+                          type="button"
+                          onClick={() => handleNavigateBreadcrumb(idx)}
+                          className={`cursor-pointer truncate max-w-[200px] ${
+                            idx === folderTrail.length - 1
+                              ? 'font-bold text-slate-900'
+                              : 'font-semibold text-blue-700 hover:underline'
+                          }`}
+                        >
+                          {item.name}
+                        </button>
+                      </React.Fragment>
+                    ))}
+                  </div>
+                )}
 
                 {/* Files Table */}
                 <div className="border border-slate-200 rounded-xl overflow-hidden max-h-64 overflow-y-auto">
@@ -663,30 +729,44 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({ isOpen, onCl
                       <tbody className="divide-y divide-slate-100 font-mono text-[11px]">
                         {files.map((f) => {
                           const isFolder = f.mimeType === 'application/vnd.google-apps.folder';
+                          const previewUrl = googleDriveService.getFilePreviewUrl(f.id);
                           return (
-                            <tr key={f.id} className="hover:bg-slate-50/80 transition-colors">
+                            <tr
+                              key={f.id}
+                              onClick={isFolder ? () => handleOpenFolder({ id: f.id, name: f.name }) : undefined}
+                              className={`hover:bg-slate-50/80 transition-colors ${isFolder ? 'cursor-pointer' : ''}`}
+                            >
                               <td className="p-2.5 font-sans font-medium text-slate-800 flex items-center gap-2">
                                 {isFolder ? (
                                   <Folder className="w-4 h-4 text-amber-500 shrink-0" />
                                 ) : (
                                   <FileText className="w-4 h-4 text-blue-500 shrink-0" />
                                 )}
-                                <span className="truncate max-w-xs" title={f.name}>
+                                <span className={`truncate max-w-xs ${isFolder ? 'text-blue-700 font-semibold hover:underline' : ''}`} title={f.name}>
                                   {f.name}
                                 </span>
                               </td>
                               <td className="p-2.5 text-slate-500">
                                 {isFolder ? 'Folder' : f.mimeType.split('/').pop() || 'File'}
                               </td>
-                              <td className="p-2.5 text-right font-sans">
+                              <td className="p-2.5 text-right font-sans" onClick={(e) => e.stopPropagation()}>
                                 <div className="flex items-center justify-end gap-1.5">
-                                  {f.webViewLink && (
+                                  {isFolder ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleOpenFolder({ id: f.id, name: f.name })}
+                                      className="px-2 py-0.5 text-[11px] font-semibold text-blue-700 hover:bg-blue-50 rounded cursor-pointer"
+                                      title="Buka isi folder di dalam ERP"
+                                    >
+                                      Buka
+                                    </button>
+                                  ) : (
                                     <a
-                                      href={f.webViewLink}
+                                      href={previewUrl}
                                       target="_blank"
                                       rel="noopener noreferrer"
                                       className="p-1 text-blue-600 hover:text-blue-800 rounded hover:bg-blue-50"
-                                      title="Buka di Google Drive"
+                                      title="Buka berkas PDF/CoA langsung tanpa login Gmail"
                                     >
                                       <ExternalLink className="w-3.5 h-3.5" />
                                     </a>
@@ -717,7 +797,7 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({ isOpen, onCl
         <div className="px-6 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-between text-xs text-slate-500">
           <div className="flex items-center gap-1.5 font-mono text-[11px]">
             <Cloud className="w-3.5 h-3.5 text-blue-600" />
-            <span>Google Drive API v3 (REST)</span>
+            <span>Google Drive Server Proxy ({accountEmail})</span>
           </div>
           <button
             type="button"
@@ -729,7 +809,7 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({ isOpen, onCl
         </div>
       </div>
 
-      {/* Confirmation Dialog for Destructive Operations (MANDATORY per Skill) */}
+      {/* Confirmation Dialog for Destructive Operations */}
       {fileToDelete && (
         <div className="fixed inset-0 z-60 flex items-center justify-center p-4 bg-slate-900/70 backdrop-blur-xs animate-in fade-in duration-100">
           <div className="bg-white rounded-2xl shadow-2xl max-w-sm w-full p-5 border border-slate-200 space-y-4">
@@ -744,7 +824,8 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({ isOpen, onCl
             </div>
 
             <p className="text-xs text-slate-600 leading-relaxed">
-              Apakah Anda yakin ingin menghapus berkas <strong>"{fileToDelete.name}"</strong> dari Google Drive Anda?
+              Apakah Anda yakin ingin menghapus berkas <strong>"{fileToDelete.name}"</strong> dari Google Drive{' '}
+              <strong>{accountEmail}</strong>?
             </p>
 
             <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">

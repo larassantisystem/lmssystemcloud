@@ -299,6 +299,8 @@ export const LotDetailModal: React.FC<LotDetailModalProps> = ({
                                 ? 'bg-amber-100 text-amber-800'
                                 : item.movementType === 'QC_RELEASE_TRANSFER'
                                 ? 'bg-emerald-100 text-emerald-800'
+                                : item.movementType === 'BATCH_HOLD_QUARANTINE'
+                                ? 'bg-rose-100 text-rose-800'
                                 : 'bg-slate-100 text-slate-800'
                             }`}>
                               {item.movementType}

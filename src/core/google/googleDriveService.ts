@@ -1,30 +1,12 @@
-import { initializeApp, getApps, getApp } from 'firebase/app';
-import {
-  getAuth,
-  signInWithPopup,
-  GoogleAuthProvider,
-  onAuthStateChanged,
-  signOut,
-} from 'firebase/auth';
-import firebaseConfig from '../../../firebase-applet-config.json';
+import { authService } from '../auth/authService';
 import { supabase } from '../auth/supabaseClient';
 
-// Initialize Firebase App singleton safely (never re-initialize if already initialized)
-const app = getApps().length === 0 ? initializeApp(firebaseConfig) : getApp();
-export const auth = getAuth(app);
-
-// Preserve existing Workspace Drive scopes
 export const GOOGLE_DRIVE_SCOPES = [
   'https://www.googleapis.com/auth/drive.file',
   'https://www.googleapis.com/auth/drive',
 ] as const;
 
-const provider = new GoogleAuthProvider();
-GOOGLE_DRIVE_SCOPES.forEach((scope) => provider.addScope(scope));
-provider.setCustomParameters({
-  prompt: 'select_account',
-});
-
+export const DEFAULT_DRIVE_ACCOUNT_EMAIL = 'larassantisystem@gmail.com';
 const LEGACY_CENTRAL_CONFIG_NIK = 'SYSTEM_GDRIVE_CENTRAL';
 
 // Standard CPKB Folder Structure Constants
@@ -92,19 +74,39 @@ export interface DriveUploadResult {
 
 export interface DriveAuthState {
   isConnected: boolean;
+  configured: boolean;
+  accountEmail: string;
   user: DriveUser | null;
   token: string | null;
+  errorCode?: string | null;
+  statusMessage?: string | null;
 }
 
+export interface DriveServerStatus {
+  configured: boolean;
+  connected: boolean;
+  accountEmail: string;
+  user?: DriveUser | null;
+  storageQuota?: { limit?: string; usage?: string; usageInDrive?: string } | null;
+  errorCode?: string;
+  message?: string;
+}
+
+export type DriveErrorCode =
+  | 'AUTH_REQUIRED'
+  | 'TOKEN_EXPIRED'
+  | 'AUTH_CANCELLED'
+  | 'POPUP_BLOCKED'
+  | 'UNAUTHORIZED_DOMAIN'
+  | 'DRIVE_NOT_CONFIGURED'
+  | 'REFRESH_TOKEN_INVALID'
+  | 'APP_AUTH_REQUIRED';
+
 export class DriveAuthError extends Error {
-  code: string;
+  code: DriveErrorCode;
   isCancelled: boolean;
 
-  constructor(
-    message: string,
-    code: 'AUTH_REQUIRED' | 'TOKEN_EXPIRED' | 'AUTH_CANCELLED' | 'POPUP_BLOCKED' | 'UNAUTHORIZED_DOMAIN',
-    isCancelled = false
-  ) {
+  constructor(message: string, code: DriveErrorCode, isCancelled = false) {
     super(message);
     this.name = 'DriveAuthError';
     this.code = code;
@@ -112,23 +114,43 @@ export class DriveAuthError extends Error {
   }
 }
 
-// Strictly in-memory session cache (NO localStorage, NO sessionStorage, NO DB token caching)
-let cachedAccessToken: string | null = null;
+export interface DriveFetchOptions {
+  interactiveAuth?: boolean;
+}
+
+// Strictly in-memory server connection cache (NO browser tokens, NO popups)
+let serverConfigured = false;
+let serverConnected = false;
+let serverAccountEmail = DEFAULT_DRIVE_ACCOUNT_EMAIL;
 let cachedUser: DriveUser | null = null;
+let cachedStorageQuota: { limit?: string; usage?: string; usageInDrive?: string } | null = null;
 let cachedFolderMap: { rootId?: string; subfolders: Record<string, string> } | null = null;
-let isSigningIn = false;
-let pendingSignInPromise: Promise<{ user: DriveUser; accessToken: string } | null> | null = null;
+let lastStatusErrorCode: string | null = null;
+let lastStatusMessage: string | null = null;
+let pendingStatusPromise: Promise<DriveServerStatus> | null = null;
 let legacyTokenCleanedUp = false;
 
 type AuthStateListener = (state: DriveAuthState) => void;
 const authStateListeners = new Set<AuthStateListener>();
 
-function notifyAuthStateListeners() {
-  const snapshot: DriveAuthState = {
-    isConnected: Boolean(cachedAccessToken),
-    user: cachedUser,
-    token: cachedAccessToken,
+function getActiveNik(): string {
+  return authService.getCurrentUser()?.nik?.trim() || '';
+}
+
+function getCurrentAuthSnapshot(): DriveAuthState {
+  return {
+    isConnected: serverConnected,
+    configured: serverConfigured,
+    accountEmail: serverAccountEmail,
+    user: serverConnected ? cachedUser : null,
+    token: serverConnected ? 'server-oauth' : null,
+    errorCode: lastStatusErrorCode,
+    statusMessage: lastStatusMessage,
   };
+}
+
+function notifyAuthStateListeners() {
+  const snapshot = getCurrentAuthSnapshot();
   authStateListeners.forEach((listener) => {
     try {
       listener(snapshot);
@@ -144,370 +166,288 @@ async function cleanupLegacyCentralTokenOnce(): Promise<void> {
   try {
     await supabase.from('profiles').delete().eq('nik', LEGACY_CENTRAL_CONFIG_NIK);
   } catch {
-    // Non-fatal: table or network may be offline
+    // Non-fatal
   }
 }
 
-function clearInMemorySession() {
-  cachedAccessToken = null;
-  cachedUser = null;
-  cachedFolderMap = null;
-  notifyAuthStateListeners();
+async function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const commaIdx = result.indexOf(',');
+      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+    };
+    reader.onerror = () => reject(new Error('Gagal membaca data file sebelum diunggah.'));
+    reader.readAsDataURL(blob);
+  });
 }
 
-export interface DriveFetchOptions {
-  interactiveAuth?: boolean;
-}
-
-async function ensureSessionToken(interactiveAuth: boolean): Promise<string> {
-  if (cachedAccessToken) {
-    return cachedAccessToken;
-  }
-
-  if (!interactiveAuth) {
+async function serverDriveFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  const nik = getActiveNik();
+  if (!nik) {
     throw new DriveAuthError(
-      'Sesi Google Drive belum aktif. Silakan klik Sign in with Google.',
-      'AUTH_REQUIRED'
+      'Silakan login ke aplikasi terlebih dahulu untuk mengakses Google Drive server.',
+      'APP_AUTH_REQUIRED'
     );
   }
 
-  const signInResult = await googleDriveService.signInWithGoogleDrive();
-  if (!signInResult?.accessToken) {
-    throw new DriveAuthError(
-      'Autentikasi Google Drive dibatalkan.',
-      'AUTH_CANCELLED',
-      true
-    );
+  const headers = new Headers(init.headers || {});
+  headers.set('x-lms-nik', nik);
+  if (init.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
   }
-  return signInResult.accessToken;
+
+  const res = await fetch(path, {
+    ...init,
+    headers,
+  });
+
+  return res;
 }
 
-async function authorizedDriveFetch(
-  url: string,
-  init: RequestInit = {},
-  options: DriveFetchOptions = {}
-): Promise<Response> {
-  const { interactiveAuth = true } = options;
+async function parseErrorResponse(res: Response, fallbackMsg: string): Promise<never> {
+  const errJson = await res.json().catch(() => ({} as any));
+  const code = errJson?.code as string | undefined;
+  const msg = errJson?.error || errJson?.message || fallbackMsg;
 
-  let activeToken = await ensureSessionToken(interactiveAuth);
-
-  const executeWithToken = (token: string) => {
-    const headers = new Headers(init.headers || {});
-    headers.set('Authorization', `Bearer ${token}`);
-    return fetch(url, {
-      ...init,
-      headers,
-    });
-  };
-
-  let response = await executeWithToken(activeToken);
-
-  if (response.status === 401) {
-    // Only invalidate if another concurrent request has not already rotated the token
-    if (cachedAccessToken === activeToken) {
-      clearInMemorySession();
-    }
-
-    if (!interactiveAuth) {
-      throw new DriveAuthError(
-        'Sesi Google Drive telah kedaluwarsa (401). Silakan login ulang dengan Google.',
-        'TOKEN_EXPIRED'
-      );
-    }
-
-    // Re-authenticate once via single-flight popup lock or reuse already-refreshed token
-    const freshToken =
-      cachedAccessToken && cachedAccessToken !== activeToken
-        ? cachedAccessToken
-        : (await googleDriveService.signInWithGoogleDrive())?.accessToken;
-
-    if (!freshToken) {
-      throw new DriveAuthError(
-        'Login ulang Google Drive dibatalkan.',
-        'AUTH_CANCELLED',
-        true
-      );
-    }
-
-    activeToken = freshToken;
-    response = await executeWithToken(activeToken);
+  if (code === 'DRIVE_NOT_CONFIGURED') {
+    serverConfigured = false;
+    serverConnected = false;
+    lastStatusErrorCode = code;
+    lastStatusMessage = msg;
+    notifyAuthStateListeners();
+    throw new DriveAuthError(msg, 'DRIVE_NOT_CONFIGURED');
+  }
+  if (code === 'REFRESH_TOKEN_INVALID') {
+    serverConfigured = true;
+    serverConnected = false;
+    lastStatusErrorCode = code;
+    lastStatusMessage = msg;
+    notifyAuthStateListeners();
+    throw new DriveAuthError(msg, 'REFRESH_TOKEN_INVALID');
+  }
+  if (code === 'APP_AUTH_REQUIRED' || code === 'APP_AUTH_INVALID' || res.status === 401) {
+    throw new DriveAuthError(msg, 'APP_AUTH_REQUIRED');
   }
 
-  return response;
+  throw new Error(msg);
 }
 
 export const googleDriveService = {
-  // Initialize Firebase auth state listener (strictly in-memory token lifecycle)
+  // Initialize headless server-side Drive status check (never opens popups)
   initAuth: (
     onAuthSuccess?: (user: DriveUser, token: string) => void,
     onAuthFailure?: () => void
   ) => {
     void cleanupLegacyCentralTokenOnce();
 
-    const unsubscribeFirebase = onAuthStateChanged(auth, (firebaseUser) => {
-      if (firebaseUser && cachedAccessToken) {
-        if (!cachedUser) {
-          cachedUser = {
-            displayName: firebaseUser.displayName,
-            email: firebaseUser.email,
-            emailAddress: firebaseUser.email,
-            photoURL: firebaseUser.photoURL,
-            photoLink: firebaseUser.photoURL,
-          };
-        }
-        notifyAuthStateListeners();
-        if (onAuthSuccess && cachedUser) {
-          onAuthSuccess(cachedUser, cachedAccessToken);
-        }
-      } else if (!isSigningIn) {
-        if (!firebaseUser) {
-          cachedAccessToken = null;
-          cachedUser = null;
-          cachedFolderMap = null;
-        }
-        notifyAuthStateListeners();
-        if (onAuthFailure) {
-          onAuthFailure();
-        }
-      }
-    });
-
     const listener: AuthStateListener = (state) => {
       if (state.isConnected && state.user && state.token) {
         onAuthSuccess?.(state.user, state.token);
-      } else if (!isSigningIn) {
+      } else {
         onAuthFailure?.();
       }
     };
     authStateListeners.add(listener);
 
+    if (getActiveNik()) {
+      void googleDriveService.refreshServerStatus();
+    } else {
+      onAuthFailure?.();
+    }
+
     return () => {
-      unsubscribeFirebase();
       authStateListeners.delete(listener);
     };
   },
 
   subscribeAuthState: (listener: AuthStateListener): (() => void) => {
     authStateListeners.add(listener);
-    listener({
-      isConnected: Boolean(cachedAccessToken),
-      user: cachedUser,
-      token: cachedAccessToken,
-    });
+    listener(getCurrentAuthSnapshot());
+    if (getActiveNik() && !pendingStatusPromise && !serverConnected) {
+      void googleDriveService.refreshServerStatus();
+    }
     return () => {
       authStateListeners.delete(listener);
     };
   },
 
-  // Interactive Google Sign-In with popup (single-flight locked)
-  signInWithGoogleDrive: async (): Promise<{ user: DriveUser; accessToken: string } | null> => {
-    if (pendingSignInPromise) {
-      return pendingSignInPromise;
+  refreshServerStatus: async (): Promise<DriveServerStatus> => {
+    if (pendingStatusPromise) {
+      return pendingStatusPromise;
     }
 
-    pendingSignInPromise = (async () => {
+    const nik = getActiveNik();
+    if (!nik) {
+      serverConnected = false;
+      cachedUser = null;
+      lastStatusErrorCode = 'APP_AUTH_REQUIRED';
+      lastStatusMessage = 'Sesi aplikasi belum aktif.';
+      notifyAuthStateListeners();
+      return {
+        configured: serverConfigured,
+        connected: false,
+        accountEmail: serverAccountEmail,
+        errorCode: 'APP_AUTH_REQUIRED',
+        message: lastStatusMessage,
+      };
+    }
+
+    pendingStatusPromise = (async () => {
       try {
-        isSigningIn = true;
-        const result = await signInWithPopup(auth, provider);
-        const credential = GoogleAuthProvider.credentialFromResult(result);
-        if (!credential?.accessToken) {
-          throw new Error('Gagal memperoleh access token Google Drive dari autentikasi.');
+        const res = await serverDriveFetch('/api/drive/status');
+        const data: DriveServerStatus = await res.json().catch(() => ({
+          configured: false,
+          connected: false,
+          accountEmail: DEFAULT_DRIVE_ACCOUNT_EMAIL,
+          errorCode: 'DRIVE_API_ERROR',
+          message: 'Gagal memeriksa status Google Drive di server.',
+        }));
+
+        serverConfigured = Boolean(data.configured);
+        serverConnected = Boolean(data.connected);
+        serverAccountEmail = data.accountEmail || DEFAULT_DRIVE_ACCOUNT_EMAIL;
+        cachedStorageQuota = data.storageQuota || null;
+        lastStatusErrorCode = data.connected ? null : data.errorCode || null;
+        lastStatusMessage = data.connected ? null : data.message || null;
+
+        if (data.connected) {
+          cachedUser = data.user || {
+            displayName: 'Larassanti System Drive',
+            email: serverAccountEmail,
+            emailAddress: serverAccountEmail,
+          };
+        } else {
+          cachedUser = null;
+          cachedFolderMap = null;
         }
 
-        const normalizedUser: DriveUser = {
-          displayName: result.user.displayName || 'Akun Google Drive',
-          email: result.user.email,
-          emailAddress: result.user.email,
-          photoURL: result.user.photoURL,
-          photoLink: result.user.photoURL,
-        };
-
-        cachedAccessToken = credential.accessToken;
-        cachedUser = normalizedUser;
-        cachedFolderMap = null;
         notifyAuthStateListeners();
-        void cleanupLegacyCentralTokenOnce();
-
-        return { user: normalizedUser, accessToken: cachedAccessToken };
-      } catch (error: any) {
-        if (
-          error?.code === 'auth/popup-closed-by-user' ||
-          error?.code === 'auth/cancelled-popup-request'
-        ) {
-          console.info('[GoogleDrive] Sign-in popup ditutup atau dibatalkan oleh pengguna.');
-          return null;
-        }
-        if (error?.code === 'auth/popup-blocked') {
-          throw new DriveAuthError(
-            'Popup login Google diblokir oleh browser. Harap izinkan pop-up pada peramban Anda atau klik tombol Sign in with Google secara manual.',
-            'POPUP_BLOCKED'
-          );
-        }
-        if (error?.code === 'auth/unauthorized-domain') {
-          const hostname = typeof window !== 'undefined' ? window.location.hostname : 'domain ini';
-          throw new DriveAuthError(
-            `Domain (${hostname}) belum diizinkan di Authorized Domains Firebase Console.`,
-            'UNAUTHORIZED_DOMAIN'
-          );
-        }
-        console.warn('[GoogleDrive] Sign-in notice:', error?.message || error);
-        throw error;
+        return data;
+      } catch (err: any) {
+        serverConnected = false;
+        cachedUser = null;
+        lastStatusErrorCode = err?.code || 'DRIVE_API_ERROR';
+        lastStatusMessage = err?.message || 'Gagal menghubungi server Google Drive.';
+        notifyAuthStateListeners();
+        return {
+          configured: serverConfigured,
+          connected: false,
+          accountEmail: serverAccountEmail,
+          errorCode: lastStatusErrorCode || undefined,
+          message: lastStatusMessage || undefined,
+        };
       } finally {
-        isSigningIn = false;
-        pendingSignInPromise = null;
+        pendingStatusPromise = null;
       }
     })();
 
-    return pendingSignInPromise;
+    return pendingStatusPromise;
   },
 
-  // Strictly in-memory token getter
-  getAccessToken: async (): Promise<string | null> => {
-    return cachedAccessToken;
+  getServerStatusSnapshot: (): DriveAuthState => {
+    return getCurrentAuthSnapshot();
   },
 
-  setCachedToken: (token: string | null) => {
-    cachedAccessToken = token;
-    if (!token) {
-      cachedFolderMap = null;
+  // Zero-popup replacement: checks server OAuth connection cleanly without browser popup
+  signInWithGoogleDrive: async (): Promise<{ user: DriveUser; accessToken: string } | null> => {
+    const status = await googleDriveService.refreshServerStatus();
+    if (!status.connected) {
+      const code =
+        status.errorCode === 'DRIVE_NOT_CONFIGURED'
+          ? 'DRIVE_NOT_CONFIGURED'
+          : status.errorCode === 'REFRESH_TOKEN_INVALID'
+          ? 'REFRESH_TOKEN_INVALID'
+          : 'AUTH_REQUIRED';
+      throw new DriveAuthError(
+        status.message ||
+          `Koneksi server Google Drive (${serverAccountEmail}) belum aktif. Pastikan Refresh Token OAuth server sudah dikonfigurasi.`,
+        code
+      );
     }
-    notifyAuthStateListeners();
+
+    const user: DriveUser = status.user || {
+      displayName: 'Larassanti System Drive',
+      email: status.accountEmail || serverAccountEmail,
+      emailAddress: status.accountEmail || serverAccountEmail,
+    };
+
+    return { user, accessToken: 'server-oauth' };
+  },
+
+  getAccessToken: async (): Promise<string | null> => {
+    if (!serverConnected && getActiveNik()) {
+      await googleDriveService.refreshServerStatus();
+    }
+    return serverConnected ? 'server-oauth' : null;
+  },
+
+  setCachedToken: (_token: string | null) => {
+    void googleDriveService.refreshServerStatus();
   },
 
   invalidateSession: () => {
-    clearInMemorySession();
+    cachedFolderMap = null;
+    void googleDriveService.refreshServerStatus();
   },
 
   signOutGoogleDrive: async (): Promise<void> => {
-    try {
-      await signOut(auth);
-    } finally {
-      clearInMemorySession();
-      void cleanupLegacyCentralTokenOnce();
-    }
+    // Connection is managed server-side for larassantisystem@gmail.com
+    cachedFolderMap = null;
+    await googleDriveService.refreshServerStatus();
   },
 
   isConnected: (): boolean => {
-    return Boolean(cachedAccessToken);
+    return serverConnected;
   },
 
   getCurrentUser: (): DriveUser | null => {
-    return cachedAccessToken ? cachedUser : null;
+    return serverConnected
+      ? cachedUser || {
+          displayName: 'Larassanti System Drive',
+          email: serverAccountEmail,
+          emailAddress: serverAccountEmail,
+        }
+      : null;
   },
 
-  // Alias preserved for backward compatibility
   getCentralUser: (): DriveUser | null => {
-    return cachedAccessToken ? cachedUser : null;
+    return googleDriveService.getCurrentUser();
   },
 
-  // Ensure full CPKB Folder hierarchy exists in Google Drive
-  ensureCpkbFolders: async (
-    options: DriveFetchOptions = {}
-  ): Promise<{ rootId: string; subfolders: Record<string, string> }> => {
-    const { interactiveAuth = true } = options;
+  getFilePreviewUrl: (fileId: string): string => {
+    const nik = getActiveNik();
+    return `/api/drive/files/${encodeURIComponent(fileId)}/content${nik ? `?nik=${encodeURIComponent(nik)}` : ''}`;
+  },
 
-    if (cachedFolderMap?.rootId && Object.keys(cachedFolderMap.subfolders).length === CPKB_FOLDERS.length) {
+  // Ensure full CPKB Folder hierarchy exists in Google Drive (via server proxy)
+  ensureCpkbFolders: async (
+    _options: DriveFetchOptions = {}
+  ): Promise<{ rootId: string; subfolders: Record<string, string> }> => {
+    if (
+      cachedFolderMap?.rootId &&
+      Object.keys(cachedFolderMap.subfolders).length === CPKB_FOLDERS.length
+    ) {
       return cachedFolderMap as { rootId: string; subfolders: Record<string, string> };
     }
 
-    // 1. Find or create Root Folder
-    let rootId: string | null = null;
-    const rootQuery = encodeURIComponent(
-      `name = '${CPKB_ROOT_FOLDER_NAME}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`
-    );
-
-    const rootSearchRes = await authorizedDriveFetch(
-      `https://www.googleapis.com/drive/v3/files?q=${rootQuery}&fields=files(id,name)`,
-      {},
-      { interactiveAuth }
-    );
-
-    if (rootSearchRes.ok) {
-      const data = await rootSearchRes.json();
-      if (data.files && data.files.length > 0) {
-        rootId = data.files[0].id;
-      }
-    } else {
-      const errJson = await rootSearchRes.json().catch(() => ({}));
-      throw new Error(errJson?.error?.message || `Gagal mengakses folder Google Drive (HTTP ${rootSearchRes.status}).`);
+    const res = await serverDriveFetch('/api/drive/folders/ensure', { method: 'POST' });
+    if (!res.ok) {
+      await parseErrorResponse(res, `Gagal menyiapkan struktur folder CPKB (HTTP ${res.status}).`);
     }
 
-    if (!rootId) {
-      const rootCreateRes = await authorizedDriveFetch(
-        'https://www.googleapis.com/drive/v3/files',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            name: CPKB_ROOT_FOLDER_NAME,
-            mimeType: 'application/vnd.google-apps.folder',
-            description: 'Folder Induk Sistem Manajemen CPKB PT Larassanti Makmur Sejahtera',
-          }),
-        },
-        { interactiveAuth }
-      );
-      if (rootCreateRes.ok) {
-        const rootCreated = await rootCreateRes.json();
-        rootId = rootCreated.id;
-      } else {
-        const errJson = await rootCreateRes.json().catch(() => ({}));
-        throw new Error(errJson?.error?.message || 'Gagal membuat Folder Induk CPKB di Google Drive.');
-      }
-    }
-
-    // 2. Find or create each Subfolder inside Root Folder
-    const subfolderMap: Record<string, string> = {};
-
-    for (const folderConfig of CPKB_FOLDERS) {
-      const subQuery = encodeURIComponent(
-        `name = '${folderConfig.name}' and '${rootId}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false`
-      );
-
-      const subSearchRes = await authorizedDriveFetch(
-        `https://www.googleapis.com/drive/v3/files?q=${subQuery}&fields=files(id,name)`,
-        {},
-        { interactiveAuth }
-      );
-
-      let subId: string | null = null;
-      if (subSearchRes.ok) {
-        const subData = await subSearchRes.json();
-        if (subData.files && subData.files.length > 0) {
-          subId = subData.files[0].id;
-        }
-      }
-
-      if (!subId) {
-        const subCreateRes = await authorizedDriveFetch(
-          'https://www.googleapis.com/drive/v3/files',
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              name: folderConfig.name,
-              mimeType: 'application/vnd.google-apps.folder',
-              parents: [rootId],
-              description: folderConfig.description,
-            }),
-          },
-          { interactiveAuth }
-        );
-        if (subCreateRes.ok) {
-          const subCreated = await subCreateRes.json();
-          subId = subCreated.id;
-        }
-      }
-
-      if (subId) {
-        subfolderMap[folderConfig.key] = subId;
-      }
-    }
-
-    cachedFolderMap = { rootId: rootId!, subfolders: subfolderMap };
+    const data = await res.json();
+    cachedFolderMap = {
+      rootId: data.rootId,
+      subfolders: data.subfolders || {},
+    };
+    serverConnected = true;
+    serverConfigured = true;
+    notifyAuthStateListeners();
     return cachedFolderMap as { rootId: string; subfolders: Record<string, string> };
   },
 
-  // Get specific folder ID by CPKB key (bubbles auth errors so caller knows if re-auth occurred/failed)
   getCpkbFolderId: async (
     key: CpkbFolderKey,
     options: DriveFetchOptions = {}
@@ -519,85 +459,66 @@ export const googleDriveService = {
       if (err instanceof DriveAuthError) {
         throw err;
       }
-      console.warn('[GoogleDrive] Could not resolve folder ID, falling back to root:', err);
+      console.warn('[GoogleDrive] Could not resolve folder ID:', err);
       return null;
     }
   },
 
-  // List files & folders from Google Drive
+  // List files & folders from Google Drive via server proxy
   listFiles: async (params?: {
     query?: string;
     folderId?: string;
     pageSize?: number;
     interactiveAuth?: boolean;
   }): Promise<DriveFileItem[]> => {
-    const pageSize = params?.pageSize || 40;
-    const queries: string[] = ['trashed = false'];
+    const searchParams = new URLSearchParams();
+    if (params?.folderId) searchParams.set('folderId', params.folderId);
+    if (params?.query?.trim()) searchParams.set('query', params.query.trim());
+    if (params?.pageSize) searchParams.set('pageSize', String(params.pageSize));
 
-    if (params?.folderId) {
-      queries.push(`'${params.folderId}' in parents`);
+    const res = await serverDriveFetch(`/api/drive/files?${searchParams.toString()}`);
+    if (!res.ok) {
+      await parseErrorResponse(res, `Gagal mengambil daftar file Google Drive (HTTP ${res.status}).`);
     }
 
-    if (params?.query && params.query.trim()) {
-      const cleanQ = params.query.replace(/'/g, "\\'");
-      queries.push(`name contains '${cleanQ}'`);
-    }
-
-    const q = encodeURIComponent(queries.join(' and '));
-    const fields = encodeURIComponent(
-      'files(id, name, mimeType, size, createdTime, modifiedTime, webViewLink, iconLink, parents)'
-    );
-    const url = `https://www.googleapis.com/drive/v3/files?q=${q}&pageSize=${pageSize}&fields=${fields}&orderBy=folder,modifiedTime desc`;
-
-    const response = await authorizedDriveFetch(
-      url,
-      {},
-      { interactiveAuth: params?.interactiveAuth ?? true }
-    );
-
-    if (!response.ok) {
-      const errJson = await response.json().catch(() => ({}));
-      throw new Error(errJson?.error?.message || `Gagal mengambil daftar file: HTTP ${response.status}`);
-    }
-
-    const data = await response.json();
+    const data = await res.json();
+    serverConnected = true;
+    serverConfigured = true;
     return data.files || [];
   },
 
-  // Create folder in Google Drive
+  // List all non-trashed file names inside a folder (paginated for 235+ archives)
+  listAllFileNamesInFolder: async (
+    folderId: string,
+    _options: DriveFetchOptions = {}
+  ): Promise<Set<string>> => {
+    const res = await serverDriveFetch(`/api/drive/folders/${encodeURIComponent(folderId)}/names`);
+    if (!res.ok) {
+      await parseErrorResponse(res, `Gagal memindai isi folder Google Drive (HTTP ${res.status}).`);
+    }
+
+    const data = await res.json();
+    return new Set<string>(Array.isArray(data.names) ? data.names : []);
+  },
+
+  // Create folder in Google Drive via server proxy
   createFolder: async (
     folderName: string,
     parentFolderId?: string,
-    options: DriveFetchOptions = {}
+    _options: DriveFetchOptions = {}
   ): Promise<DriveFileItem> => {
-    const metadata: Record<string, any> = {
-      name: folderName,
-      mimeType: 'application/vnd.google-apps.folder',
-    };
-
-    if (parentFolderId) {
-      metadata.parents = [parentFolderId];
+    const res = await serverDriveFetch('/api/drive/folders', {
+      method: 'POST',
+      body: JSON.stringify({ folderName, parentFolderId }),
+    });
+    if (!res.ok) {
+      await parseErrorResponse(res, 'Gagal membuat folder di Google Drive.');
     }
 
-    const response = await authorizedDriveFetch(
-      'https://www.googleapis.com/drive/v3/files',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(metadata),
-      },
-      { interactiveAuth: options.interactiveAuth ?? true }
-    );
-
-    if (!response.ok) {
-      const err = await response.json().catch(() => ({}));
-      throw new Error(err?.error?.message || 'Gagal membuat folder di Google Drive.');
-    }
-
-    return await response.json();
+    return await res.json();
   },
 
-  // Upload or Backup file to Google Drive (Multipart upload)
+  // Upload or Backup file to Google Drive via server proxy (zero popup)
   uploadFile: async (
     fileName: string,
     mimeType: string,
@@ -605,81 +526,42 @@ export const googleDriveService = {
     parentFolderId?: string,
     folderCategory?: CpkbFolderKey,
     description?: string,
-    options: DriveFetchOptions = {}
+    _options: DriveFetchOptions = {}
   ): Promise<DriveFileItem> => {
-    const interactiveAuth = options.interactiveAuth ?? true;
-
-    let targetFolderId = parentFolderId;
-    if (!targetFolderId && folderCategory) {
-      targetFolderId = (await googleDriveService.getCpkbFolderId(folderCategory, { interactiveAuth })) || undefined;
-    }
-
-    const metadata: Record<string, any> = {
-      name: fileName,
-      mimeType,
+    const payload: Record<string, any> = {
+      fileName,
+      mimeType: mimeType || 'application/octet-stream',
+      parentFolderId,
+      folderCategory,
+      description,
     };
-    if (description) {
-      metadata.description = description;
-    }
-    if (targetFolderId) {
-      metadata.parents = [targetFolderId];
-    }
-
-    const boundary = '-------314159265358979323846';
-    const delimiter = `\r\n--${boundary}\r\n`;
-    const closeDelimiter = `\r\n--${boundary}--`;
-
-    let bodyData: Uint8Array;
 
     if (typeof content === 'string') {
-      const multipartRequestBody =
-        delimiter +
-        'Content-Type: application/json; charset=UTF-8\r\n\r\n' +
-        JSON.stringify(metadata) +
-        delimiter +
-        `Content-Type: ${mimeType}\r\n\r\n` +
-        content +
-        closeDelimiter;
-      bodyData = new TextEncoder().encode(multipartRequestBody);
+      payload.contentText = content;
     } else {
-      const fileData = await content.arrayBuffer();
-      const fileBytes = new Uint8Array(fileData);
-
-      const metadataString = JSON.stringify(metadata);
-      const multipartHeader =
-        `${delimiter}` +
-        `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
-        `${metadataString}` +
-        `${delimiter}` +
-        `Content-Type: ${mimeType}\r\n\r\n`;
-
-      const headerBytes = new TextEncoder().encode(multipartHeader);
-      const footerBytes = new TextEncoder().encode(closeDelimiter);
-
-      bodyData = new Uint8Array(headerBytes.length + fileBytes.length + footerBytes.length);
-      bodyData.set(headerBytes, 0);
-      bodyData.set(fileBytes, headerBytes.length);
-      bodyData.set(footerBytes, headerBytes.length + fileBytes.length);
+      payload.contentBase64 = await blobToBase64(content);
     }
 
-    const response = await authorizedDriveFetch(
-      'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,mimeType,webViewLink,webContentLink,size,createdTime',
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': `multipart/related; boundary=${boundary}`,
-        },
-        body: bodyData as unknown as BodyInit,
-      },
-      { interactiveAuth }
-    );
-
-    if (!response.ok) {
-      const err = await response.json().catch(() => ({}));
-      throw new Error(err?.error?.message || `Gagal mengunggah file ke Google Drive (HTTP ${response.status}).`);
+    const res = await serverDriveFetch('/api/drive/upload', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      await parseErrorResponse(res, `Gagal mengunggah file ke Google Drive (HTTP ${res.status}).`);
     }
 
-    return await response.json();
+    serverConnected = true;
+    serverConfigured = true;
+    if (!cachedUser) {
+      cachedUser = {
+        displayName: 'Larassanti System Drive',
+        email: serverAccountEmail,
+        emailAddress: serverAccountEmail,
+      };
+      notifyAuthStateListeners();
+    }
+
+    return await res.json();
   },
 
   // Upload CoA file to standard CPKB CoA folder
@@ -708,84 +590,141 @@ export const googleDriveService = {
       undefined,
       'coa',
       description,
-      { interactiveAuth: options.interactiveAuth ?? true }
+      options
     );
 
     return {
       fileId: uploaded.id,
       fileName: uploaded.name || driveFileName,
-      webViewLink:
-        uploaded.webViewLink || `https://drive.google.com/file/d/${uploaded.id}/view?usp=drivesdk`,
+      webViewLink: googleDriveService.getFilePreviewUrl(uploaded.id),
       mimeType: uploaded.mimeType || file.type,
     };
   },
 
-  // Search for CoA files in Google Drive by filename or query
+  // Search for CoA files in Google Drive via server proxy
   searchCoaFile: async (
     queryName: string,
-    options: DriveFetchOptions = {}
+    _options: DriveFetchOptions = {}
   ): Promise<{ fileId: string; fileName: string; webViewLink: string } | null> => {
     const cleanName = queryName.replace(/['\\]/g, '').trim();
     if (!cleanName) return null;
 
-    const q = encodeURIComponent(`name contains '${cleanName}' and trashed = false`);
-    const res = await authorizedDriveFetch(
-      `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name,mimeType,webViewLink)&pageSize=5`,
-      {},
-      { interactiveAuth: options.interactiveAuth ?? false }
-    );
-
+    const res = await serverDriveFetch(`/api/drive/search?q=${encodeURIComponent(cleanName)}`);
     if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err?.error?.message || `Gagal mencari dokumen di Google Drive (HTTP ${res.status}).`);
+      await parseErrorResponse(res, `Gagal mencari dokumen di Google Drive (HTTP ${res.status}).`);
     }
 
     const data = await res.json();
-    if (data.files && data.files.length > 0) {
-      const f = data.files[0];
-      return {
-        fileId: f.id,
-        fileName: f.name,
-        webViewLink: f.webViewLink || `https://drive.google.com/file/d/${f.id}/view`,
-      };
-    }
-
-    return null;
+    if (!data.file?.fileId) return null;
+    return {
+      fileId: data.file.fileId,
+      fileName: data.file.fileName,
+      webViewLink: googleDriveService.getFilePreviewUrl(data.file.fileId),
+    };
   },
 
-  // Delete file in Google Drive (Destructive - callers must confirm explicitly)
-  deleteFile: async (fileId: string, options: DriveFetchOptions = {}): Promise<void> => {
-    const response = await authorizedDriveFetch(
-      `https://www.googleapis.com/drive/v3/files/${fileId}`,
-      { method: 'DELETE' },
-      { interactiveAuth: options.interactiveAuth ?? true }
+  // Ensure dedicated subfolder inside 05 - Dokumen Regulasi & SOP CPKB for Complaints & Cosmetovigilance
+  ensureComplaintFolderId: async (complaintNumber?: string): Promise<string> => {
+    const regFolderId = await googleDriveService.getCpkbFolderId('regulatory');
+    if (!regFolderId) {
+      throw new Error('Folder Regulasi CPKB (05) di Google Drive tidak ditemukan.');
+    }
+    const rootChildren = await googleDriveService.listFiles({ folderId: regFolderId });
+    const parentName = 'Keluhan Pelanggan & Cosmetovigilance';
+    let complaintRoot = rootChildren.find(
+      (f) => f.mimeType === 'application/vnd.google-apps.folder' && f.name === parentName
+    );
+    if (!complaintRoot) {
+      complaintRoot = await googleDriveService.createFolder(parentName, regFolderId);
+    }
+
+    const cleanTicket = (complaintNumber || '').replace(/[/\\?%*:|"<>]/g, '-').trim();
+    if (!cleanTicket) {
+      return complaintRoot.id;
+    }
+
+    const ticketChildren = await googleDriveService.listFiles({ folderId: complaintRoot.id });
+    let ticketFolder = ticketChildren.find(
+      (f) => f.mimeType === 'application/vnd.google-apps.folder' && f.name === cleanTicket
+    );
+    if (!ticketFolder) {
+      ticketFolder = await googleDriveService.createFolder(cleanTicket, complaintRoot.id);
+    }
+    return ticketFolder.id;
+  },
+
+  // Upload Complaint evidence image/video/document via server proxy (zero popup)
+  uploadComplaintEvidenceFile: async (
+    file: File,
+    complaintNumber: string,
+    evidenceRole: 'CUSTOMER_PROOF' | 'RETURNED_SAMPLE' | 'LAB_RETEST' | 'OTHER' = 'CUSTOMER_PROOF',
+    uploadedBy = 'User ERP'
+  ) => {
+    const targetFolderId = await googleDriveService.ensureComplaintFolderId(complaintNumber);
+    const cleanTicket = complaintNumber.replace(/[/\\?%*:|"<>]/g, '-');
+    const safeOriginal = file.name.replace(/[/\\?%*:|"<>]/g, '_');
+    const driveFileName = `[${cleanTicket}]_${evidenceRole}_${safeOriginal}`;
+    const uploaded = await googleDriveService.uploadFile(
+      driveFileName,
+      file.type || 'application/octet-stream',
+      file,
+      targetFolderId,
+      'regulatory',
+      `Lampiran bukti investigasi keluhan ${complaintNumber} (${evidenceRole}) diunggah oleh ${uploadedBy}`
     );
 
-    if (!response.ok && response.status !== 204) {
-      const err = await response.json().catch(() => ({}));
-      throw new Error(err?.error?.message || 'Gagal menghapus file dari Google Drive.');
+    const proxyUrl = googleDriveService.getFilePreviewUrl(uploaded.id);
+    return {
+      fileId: uploaded.id,
+      fileName: uploaded.name || driveFileName,
+      mimeType: uploaded.mimeType || file.type || 'application/octet-stream',
+      previewUrl: proxyUrl,
+      webViewLink: proxyUrl,
+      evidenceRole,
+      uploadedAt: new Date().toISOString(),
+      uploadedBy,
+    };
+  },
+
+  // Delete file in Google Drive via server proxy (Destructive - callers must confirm explicitly)
+  deleteFile: async (fileId: string, _options: DriveFetchOptions = {}): Promise<void> => {
+    const res = await serverDriveFetch(`/api/drive/files/${encodeURIComponent(fileId)}`, {
+      method: 'DELETE',
+    });
+    if (!res.ok && res.status !== 204) {
+      await parseErrorResponse(res, 'Gagal menghapus file dari Google Drive.');
     }
   },
 
-  // Get user storage info
+  // Get server account & storage info
   getAbout: async (
-    options: DriveFetchOptions = {}
+    _options: DriveFetchOptions = {}
   ): Promise<{
     user?: { displayName: string; emailAddress: string; photoLink?: string };
     storageQuota?: { limit?: string; usage?: string; usageInDrive?: string };
   }> => {
-    const response = await authorizedDriveFetch(
-      'https://www.googleapis.com/drive/v3/about?fields=user,storageQuota',
-      {},
-      { interactiveAuth: options.interactiveAuth ?? true }
-    );
-
-    if (!response.ok) {
-      const err = await response.json().catch(() => ({}));
-      throw new Error(err?.error?.message || 'Gagal mengambil informasi akun Google Drive.');
+    const status = await googleDriveService.refreshServerStatus();
+    if (!status.connected) {
+      const code =
+        status.errorCode === 'DRIVE_NOT_CONFIGURED'
+          ? 'DRIVE_NOT_CONFIGURED'
+          : status.errorCode === 'REFRESH_TOKEN_INVALID'
+          ? 'REFRESH_TOKEN_INVALID'
+          : 'AUTH_REQUIRED';
+      throw new DriveAuthError(
+        status.message || 'Gagal mengambil informasi akun Google Drive server.',
+        code
+      );
     }
 
-    return await response.json();
+    return {
+      user: {
+        displayName: status.user?.displayName || 'Larassanti System Drive',
+        emailAddress: status.accountEmail || serverAccountEmail,
+        photoLink: status.user?.photoLink || undefined,
+      },
+      storageQuota: status.storageQuota || cachedStorageQuota || undefined,
+    };
   },
 };
 

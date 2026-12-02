@@ -13,8 +13,8 @@ import {
   Search,
 } from 'lucide-react';
 import {
+  googleDriveService,
   uploadCoaFileToDrive,
-  isDriveConnected,
   searchCoaFileInDrive,
 } from '../../../core/google/googleDriveService';
 import { warehouseService } from '../warehouseService';
@@ -65,14 +65,14 @@ export const CoaViewerModal: React.FC<CoaViewerModalProps> = ({
     setUploadError(null);
     setUploadSuccess(null);
 
-    if (isOpen && !driveFileId && fileName && !fileName.startsWith('data:') && isDriveConnected()) {
+    if (isOpen && !driveFileId && fileName && !fileName.startsWith('data:')) {
       setIsSearchingDrive(true);
       searchCoaFileInDrive(fileName, { interactiveAuth: false })
         .then((found) => {
           if (found) {
             setCurrentDriveFileId(found.fileId);
             setCurrentDriveViewLink(found.webViewLink);
-            setUploadSuccess('File ditemukan dan terhubung dari Google Drive!');
+            setUploadSuccess('File ditemukan dan terhubung dari Google Drive server!');
             if (onDriveUploaded) {
               onDriveUploaded({ fileId: found.fileId, viewLink: found.webViewLink });
             }
@@ -83,7 +83,7 @@ export const CoaViewerModal: React.FC<CoaViewerModalProps> = ({
           }
         })
         .catch(() => {
-          // Silently ignore expired/missing session on passive modal open
+          // Non-fatal if server Drive credentials not configured yet
         })
         .finally(() => {
           setIsSearchingDrive(false);
@@ -137,18 +137,26 @@ export const CoaViewerModal: React.FC<CoaViewerModalProps> = ({
   const isImage = (isDataUrl && rawSource.startsWith('data:image/')) || /\.(jpg|jpeg|png|webp|gif|svg)$/i.test(currentFileName);
   const isPdf = (isDataUrl && rawSource.startsWith('data:application/pdf')) || /\.pdf$/i.test(currentFileName);
 
-  const effectiveViewUrl =
-    currentDriveViewLink ||
-    (currentDriveFileId ? `https://drive.google.com/file/d/${currentDriveFileId}/view` : (isHttpUrl ? rawSource : null));
+  const extractedDriveFileId =
+    currentDriveFileId ||
+    currentDriveViewLink?.match(/\/file\/d\/([a-zA-Z0-9_-]+)/)?.[1] ||
+    undefined;
 
-  // Determine direct preview source
+  const serverProxyFileUrl = extractedDriveFileId
+    ? googleDriveService.getFilePreviewUrl(extractedDriveFileId)
+    : null;
+
+  const effectiveViewUrl =
+    serverProxyFileUrl ||
+    currentDriveViewLink ||
+    (isHttpUrl ? rawSource : null);
+
+  // Determine direct preview source (served via server proxy so any ERP user can view without browser Google login)
   const directImageSrc = isDataUrl
     ? rawSource
-    : (currentDriveFileId ? `https://drive.google.com/thumbnail?id=${currentDriveFileId}&sz=w2000` : (isHttpUrl ? rawSource : null));
+    : (serverProxyFileUrl || (isHttpUrl ? rawSource : null));
 
-  const embedPreviewUrl = currentDriveFileId
-    ? `https://drive.google.com/file/d/${currentDriveFileId}/preview`
-    : (isDataUrl || isHttpUrl ? rawSource : null);
+  const embedPreviewUrl = serverProxyFileUrl || (isDataUrl || isHttpUrl ? rawSource : null);
 
   const hasPreview = isImage ? Boolean(directImageSrc) : Boolean(embedPreviewUrl);
 

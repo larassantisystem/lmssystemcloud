@@ -31,6 +31,7 @@ import { LocationRelocationPage } from './LocationRelocationPage';
 import { useAuth } from '../../../core/auth/AuthContext';
 import { MapPin, ArrowRightLeft, Database } from 'lucide-react';
 import { CloudflareWarehouseSqlModal } from './CloudflareWarehouseSqlModal';
+import { autoArchiveGrnReportPdf } from '../../../core/google/officialReportPdfService';
 
 interface WarehouseModuleProps {
   activeSubTab?: string;
@@ -119,6 +120,8 @@ export const WarehouseModule: React.FC<WarehouseModuleProps> = ({
     warehouseService.getGrnStatsServer().then((st) => st && setServerStats(st)).catch(() => {});
     // Synchronize stock lots
     await stockService.getStockLots();
+    // Auto-upload official GRN PDF report to Google Drive (non-blocking)
+    void autoArchiveGrnReportPdf(saved);
     // Buka dialog cetak label karantina otomatis
     setQuarantineRecordToPrint(saved);
   };

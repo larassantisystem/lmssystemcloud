@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
 import { UserProfile } from '../../types';
 import { authService } from './authService';
+import { googleDriveService } from '../google/googleDriveService';
 
 interface AuthContextType {
   user: UserProfile | null;
@@ -22,12 +23,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const currentUser = authService.getCurrentUser();
     setUser(currentUser);
     setIsLoading(false);
+    if (currentUser) {
+      void googleDriveService.refreshServerStatus();
+    }
   }, []);
 
   const login = async (nik: string, pass: string) => {
     const { user: loggedInUser, error } = await authService.login(nik, pass);
     if (loggedInUser) {
       setUser(loggedInUser);
+      void googleDriveService.refreshServerStatus();
       return { success: true };
     }
     return { success: false, error: error || 'Gagal login' };

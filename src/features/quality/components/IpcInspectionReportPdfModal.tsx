@@ -12,6 +12,10 @@ import {
   PenTool,
   Minimize2,
   Maximize2,
+  Download,
+  Cloud,
+  Loader2,
+  ExternalLink,
 } from 'lucide-react';
 import { IpcBulkTest } from '../utils/qcExtData';
 import { Product } from '../../../types';
@@ -21,6 +25,14 @@ import { productService } from '../../rnd/products/productService';
 import { formatDateDDMMMYYYY, formatDateDDMMMYYYYUpper } from '../../../utils/dateUtils';
 import { getUserPositionTitleByNik, getUserPositionTitle } from '../../../utils/userPositionUtils';
 import { useEscapeKey } from '../../../core/utils/useEscapeKey';
+import {
+  AutoUploadJobEvent,
+  getIpcPdfFileName,
+  generateIpcReportPdf,
+  uploadOfficialPdfPayload,
+  downloadPdfBlob,
+  subscribeAutoUploadJobs,
+} from '../../../core/google/officialReportPdfService';
 
 interface IpcInspectionReportPdfModalProps {
   isOpen: boolean;
@@ -41,6 +53,13 @@ export const IpcInspectionReportPdfModal: React.FC<IpcInspectionReportPdfModalPr
   const { user: currentUser, profile } = useAuth();
   const [matchedProduct, setMatchedProduct] = useState<Product | null>(productSpec || null);
   const [isCompactMode, setIsCompactMode] = useState<boolean>(true);
+  const [isExportingPdf, setIsExportingPdf] = useState(false);
+  const [isUploadingDrive, setIsUploadingDrive] = useState(false);
+  const [autoJobs, setAutoJobs] = useState<AutoUploadJobEvent[]>([]);
+
+  useEffect(() => {
+    return subscribeAutoUploadJobs(setAutoJobs);
+  }, []);
 
   useEffect(() => {
     if (!isOpen || !batch) return;
@@ -62,6 +81,9 @@ export const IpcInspectionReportPdfModal: React.FC<IpcInspectionReportPdfModalPr
   }, [isOpen, batch, productSpec]);
 
   if (!isOpen || !batch) return null;
+
+  const expectedIpcFileName = getIpcPdfFileName(batch);
+  const activeAutoJob = autoJobs.find((j) => j.fileName === expectedIpcFileName);
 
   const handlePrintPdf = () => {
     const rawIpc = batch.ipcNo || batch.id || 'IPC';
@@ -132,6 +154,26 @@ export const IpcInspectionReportPdfModal: React.FC<IpcInspectionReportPdfModalPr
     window.focus();
     window.print();
     setTimeout(cleanup, 60000);
+  };
+
+  const handleDownloadPdfFile = async () => {
+    setIsExportingPdf(true);
+    try {
+      const payload = await generateIpcReportPdf(batch, matchedProduct);
+      downloadPdfBlob(payload.blob, payload.fileName);
+    } finally {
+      setIsExportingPdf(false);
+    }
+  };
+
+  const handleUploadPdfDrive = async () => {
+    setIsUploadingDrive(true);
+    try {
+      const payload = await generateIpcReportPdf(batch, matchedProduct);
+      await uploadOfficialPdfPayload(payload, { interactiveAuth: true });
+    } finally {
+      setIsUploadingDrive(false);
+    }
   };
 
   const isPassed = batch.status === 'RELEASED' || batch.status === 'PASSED';
@@ -293,6 +335,62 @@ export const IpcInspectionReportPdfModal: React.FC<IpcInspectionReportPdfModalPr
               <Info className="w-3.5 h-3.5 text-blue-400" />
               <span>Gunakan opsi <strong>"Save as PDF / A4"</strong></span>
             </div>
+
+            <button
+              type="button"
+              onClick={handleDownloadPdfFile}
+              disabled={isExportingPdf}
+              className="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-800 hover:bg-slate-700 text-white rounded-xl text-xs font-bold border border-slate-600 transition-all cursor-pointer disabled:opacity-50"
+              title="Unduh file PDF langsung (tanpa dialog print)"
+            >
+              {isExportingPdf ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5 text-sky-400" />}
+              <span>Unduh PDF</span>
+            </button>
+
+            {activeAutoJob?.status === 'uploading' ? (
+              <span className="inline-flex items-center gap-1.5 px-3 py-2 bg-blue-900/60 text-blue-200 rounded-xl text-xs font-bold border border-blue-500/40">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-300" />
+                <span>Mengunggah Otomatis ke Drive...</span>
+              </span>
+            ) : activeAutoJob?.status === 'success' ? (
+              activeAutoJob.webViewLink ? (
+                <a
+                  href={activeAutoJob.webViewLink}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3 py-2 bg-emerald-900/60 hover:bg-emerald-800/80 text-emerald-200 rounded-xl text-xs font-bold border border-emerald-500/40 transition-colors"
+                  title="PDF resmi IPC ini sudah tersimpan otomatis di Google Drive"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>Tersimpan di Drive</span>
+                  <ExternalLink className="w-3 h-3 opacity-80" />
+                </a>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    window.dispatchEvent(new CustomEvent('open-google-drive-explorer'));
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 bg-emerald-900/60 hover:bg-emerald-800/80 text-emerald-200 rounded-xl text-xs font-bold border border-emerald-500/40 transition-colors cursor-pointer"
+                  title="PDF resmi IPC ini sudah tersimpan otomatis di Google Drive"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>Tersimpan di Drive</span>
+                  <ExternalLink className="w-3 h-3 opacity-80" />
+                </button>
+              )
+            ) : (
+              <button
+                type="button"
+                onClick={handleUploadPdfDrive}
+                disabled={isUploadingDrive}
+                className="inline-flex items-center gap-1.5 px-3 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-bold border border-blue-400/40 shadow-lg shadow-blue-900/30 transition-all cursor-pointer disabled:opacity-50"
+                title="Upload dokumen PDF IPC resmi ini ke Google Drive CPKB"
+              >
+                {isUploadingDrive ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Cloud className="w-3.5 h-3.5" />}
+                <span>{isUploadingDrive ? 'Mengunggah...' : 'Upload PDF ke Drive'}</span>
+              </button>
+            )}
 
             <button
               onClick={handlePrintPdf}

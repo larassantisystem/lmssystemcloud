@@ -366,3 +366,57 @@ CREATE TABLE IF NOT EXISTS ipc_rework_batches (
 );
 
 CREATE INDEX IF NOT EXISTS idx_ipc_rework_batch_no ON ipc_rework_batches(rework_batch_no);
+
+-- 13. PENANGANAN KELUHAN PELANGGAN & INVESTIGASI CPKB (COMPLAINT HANDLING)
+CREATE TABLE IF NOT EXISTS quality_complaints (
+  id TEXT PRIMARY KEY,
+  complaint_number TEXT UNIQUE NOT NULL,
+  source_type TEXT NOT NULL DEFAULT 'CONSUMER_RETAIL', -- 'MAKLON_B2B' | 'CONSUMER_RETAIL' | 'ADVERSE_EVENT'
+  severity TEXT NOT NULL DEFAULT 'MAJOR', -- 'MINOR' | 'MAJOR' | 'CRITICAL'
+  status TEXT NOT NULL DEFAULT 'OPEN', -- 'OPEN' | 'LAB_INVESTIGATION' | 'CROSS_DEPT_REVIEW' | 'WAITING_QM_APPROVAL' | 'CLOSED' | 'REJECTED'
+  reporter_name TEXT NOT NULL,
+  reporter_contact TEXT,
+  customer_company TEXT,
+  sales_channel TEXT,
+  product_id TEXT,
+  product_code TEXT,
+  product_name TEXT NOT NULL,
+  batch_number TEXT NOT NULL,
+  mfg_date TEXT,
+  exp_date TEXT,
+  affected_qty REAL DEFAULT 1,
+  affected_unit TEXT DEFAULT 'Pcs',
+  complaint_category TEXT NOT NULL DEFAULT 'Cacat Mutu Fisik',
+  complaint_description TEXT NOT NULL,
+  adverse_event_json TEXT DEFAULT '{}',
+  evidence_files_json TEXT DEFAULT '[]',
+  investigation_json TEXT DEFAULT '{}',
+  validity_decision TEXT DEFAULT 'PENDING',
+  customer_resolution TEXT DEFAULT 'PENDING',
+  resolution_notes TEXT,
+  batch_actions_json TEXT DEFAULT '{}',
+  linked_ipc_ref TEXT,
+  linked_retained_id TEXT,
+  linked_deviation_id TEXT,
+  linked_deviation_number TEXT,
+  pdf_drive_file_id TEXT,
+  pdf_drive_url TEXT,
+  sla_due_at TEXT,
+  timeline_json TEXT DEFAULT '[]',
+  created_by_nik TEXT,
+  created_by_name TEXT,
+  investigated_by_nik TEXT,
+  investigated_by_name TEXT,
+  approved_by_nik TEXT,
+  approved_by_name TEXT,
+  closed_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_complaints_number ON quality_complaints(complaint_number);
+CREATE INDEX IF NOT EXISTS idx_complaints_batch ON quality_complaints(batch_number);
+CREATE INDEX IF NOT EXISTS idx_complaints_status ON quality_complaints(status);
+CREATE INDEX IF NOT EXISTS idx_complaints_source ON quality_complaints(source_type);
+CREATE INDEX IF NOT EXISTS idx_complaints_created ON quality_complaints(created_at DESC);
+
