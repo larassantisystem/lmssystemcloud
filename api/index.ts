@@ -1,64 +1,896 @@
-// Vercel Serverless Function: Cloudflare D1 API Proxy
+// Vercel Serverless Function: Cloudflare D1 Proxy & Server-Side Google Drive OAuth Proxy
 // Handles /api/* requests on Vercel deployment with zero CORS limitations
-import type { IncomingMessage, ServerResponse } from 'http';
+
+const DRIVE_CPKB_ROOT_FOLDER_NAME = 'Sistem CPKB PT Larassanti Makmur Sejahtera';
+const DRIVE_CPKB_FOLDERS = [
+  {
+    key: 'coa',
+    name: '01 - Dokumen CoA Bahan Baku & Kemas',
+    description: 'Arsip Sertifikat Analisis (CoA) Produsen & Internal',
+  },
+  {
+    key: 'qc',
+    name: '02 - Arsip Laporan Uji QC & Sertifikasi Mutu',
+    description: 'Laporan pengujian lab, sampling, dan otorisasi rilis',
+  },
+  {
+    key: 'grn',
+    name: '03 - Laporan Penerimaan Gudang (GRN)',
+    description: 'Bukti penerimaan barang gudang dan surat jalan',
+  },
+  {
+    key: 'production',
+    name: '04 - Catatan Bets Produksi (BMR/BPR)',
+    description: 'Master formula, peracikan batch, dan filling packing',
+  },
+  {
+    key: 'regulatory',
+    name: '05 - Dokumen Regulasi & SOP CPKB',
+    description: 'SOP mutu, MSDS bahan, Sertifikasi Halal & Izin Edar BPOM',
+  },
+] as const;
+
+type ServerCpkbFolderKey = (typeof DRIVE_CPKB_FOLDERS)[number]['key'];
+const VALID_DRIVE_ID_REGEX = /^[a-zA-Z0-9_-]{5,128}$/;
+const VALID_MIME_TYPE_REGEX = /^[a-zA-Z0-9.+\-]+\/[a-zA-Z0-9.+\-]+$/;
+
+class ServerDriveError extends Error {
+  code: 'DRIVE_NOT_CONFIGURED' | 'REFRESH_TOKEN_INVALID' | 'DRIVE_API_ERROR' | 'VALIDATION_ERROR';
+  statusCode: number;
+
+  constructor(
+    message: string,
+    code: 'DRIVE_NOT_CONFIGURED' | 'REFRESH_TOKEN_INVALID' | 'DRIVE_API_ERROR' | 'VALIDATION_ERROR',
+    statusCode = 500
+  ) {
+    super(message);
+    this.name = 'ServerDriveError';
+    this.code = code;
+    this.statusCode = statusCode;
+  }
+}
+
+let cachedDriveAccessToken: string | null = null;
+let cachedDriveTokenExpiresAt = 0;
+let pendingDriveRefreshPromise: Promise<string> | null = null;
+let cachedServerFolderMap: { rootId: string; subfolders: Record<string, string> } | null = null;
+
+function isNonPlaceholderEnvValue(val?: string): boolean {
+  if (!val) return false;
+  const trimmed = val.trim();
+  if (!trimmed) return false;
+  if (/^(YOUR_|MY_|REPLACE_|PLACEHOLDER)/i.test(trimmed)) return false;
+  return true;
+}
+
+function getCloudflareConfig() {
+  const accountId = (process.env.CLOUDFLARE_ACCOUNT_ID || process.env.VITE_CLOUDFLARE_ACCOUNT_ID || '').trim();
+  const databaseId = (process.env.CLOUDFLARE_DATABASE_ID || process.env.VITE_CLOUDFLARE_DATABASE_ID || '').trim();
+  const apiToken = (process.env.CLOUDFLARE_API_TOKEN || process.env.VITE_CLOUDFLARE_API_TOKEN || '').trim();
+  return {
+    accountId,
+    databaseId,
+    apiToken,
+    configured:
+      isNonPlaceholderEnvValue(accountId) &&
+      isNonPlaceholderEnvValue(databaseId) &&
+      isNonPlaceholderEnvValue(apiToken),
+  };
+}
+
+async function executeD1Query(sql: string, params: any[] = []): Promise<{ results: any[]; meta?: any }> {
+  const cf = getCloudflareConfig();
+  if (!cf.configured) {
+    throw new Error(
+      'Cloudflare D1 credentials (CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_DATABASE_ID, CLOUDFLARE_API_TOKEN) belum dikonfigurasi di Vercel Environment Variables.'
+    );
+  }
+
+  const cfUrl = `https://api.cloudflare.com/client/v4/accounts/${cf.accountId}/d1/database/${cf.databaseId}/query`;
+  const cfRes = await fetch(cfUrl, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${cf.apiToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ sql, params }),
+  });
+
+  const cfData: any = await cfRes.json().catch(() => ({}));
+  if (!cfRes.ok || !cfData?.success) {
+    throw new Error(cfData?.errors?.[0]?.message || `Cloudflare D1 query failed (HTTP ${cfRes.status})`);
+  }
+
+  const resultObj = cfData.result?.[0] || {};
+  return {
+    results: resultObj.results || [],
+    meta: resultObj.meta,
+  };
+}
+
+function getServerDriveOAuthConfig() {
+  const clientId = (process.env.GOOGLE_DRIVE_CLIENT_ID || '').trim();
+  const clientSecret = (process.env.GOOGLE_DRIVE_CLIENT_SECRET || '').trim();
+  const refreshToken = (process.env.GOOGLE_DRIVE_REFRESH_TOKEN || '').trim();
+  const accountEmail = (process.env.GOOGLE_DRIVE_ACCOUNT_EMAIL || 'larassantisystem@gmail.com').trim();
+  const configured =
+    isNonPlaceholderEnvValue(clientId) &&
+    isNonPlaceholderEnvValue(clientSecret) &&
+    isNonPlaceholderEnvValue(refreshToken);
+
+  return { clientId, clientSecret, refreshToken, accountEmail, configured };
+}
+
+async function getServerDriveAccessToken(forceRefresh = false): Promise<string> {
+  const cfg = getServerDriveOAuthConfig();
+  if (!cfg.configured) {
+    throw new ServerDriveError(
+      `Kredensial Refresh Token OAuth server untuk ${cfg.accountEmail} belum dikonfigurasi di Vercel Environment Variables (GOOGLE_DRIVE_CLIENT_ID, GOOGLE_DRIVE_CLIENT_SECRET, GOOGLE_DRIVE_REFRESH_TOKEN).`,
+      'DRIVE_NOT_CONFIGURED',
+      503
+    );
+  }
+
+  if (!forceRefresh && cachedDriveAccessToken && Date.now() < cachedDriveTokenExpiresAt - 60_000) {
+    return cachedDriveAccessToken;
+  }
+
+  if (pendingDriveRefreshPromise) {
+    return pendingDriveRefreshPromise;
+  }
+
+  pendingDriveRefreshPromise = (async () => {
+    try {
+      const params = new URLSearchParams({
+        client_id: cfg.clientId,
+        client_secret: cfg.clientSecret,
+        refresh_token: cfg.refreshToken,
+        grant_type: 'refresh_token',
+      });
+
+      const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: params.toString(),
+      });
+
+      const tokenJson: any = await tokenRes.json().catch(() => ({}));
+      if (!tokenRes.ok || !tokenJson.access_token) {
+        cachedDriveAccessToken = null;
+        cachedDriveTokenExpiresAt = 0;
+        const errCode = tokenJson?.error || `HTTP ${tokenRes.status}`;
+        const errDesc = tokenJson?.error_description || 'Refresh token ditolak atau kedaluwarsa.';
+        throw new ServerDriveError(
+          `Autentikasi server Google Drive (${cfg.accountEmail}) gagal (${errCode}): ${errDesc}`,
+          'REFRESH_TOKEN_INVALID',
+          502
+        );
+      }
+
+      const expiresInSec = Number(tokenJson.expires_in) || 3500;
+      cachedDriveAccessToken = String(tokenJson.access_token);
+      cachedDriveTokenExpiresAt = Date.now() + expiresInSec * 1000;
+      return cachedDriveAccessToken;
+    } finally {
+      pendingDriveRefreshPromise = null;
+    }
+  })();
+
+  return pendingDriveRefreshPromise;
+}
+
+async function driveAuthorizedServerFetch(url: string, init: RequestInit = {}): Promise<globalThis.Response> {
+  let token = await getServerDriveAccessToken(false);
+
+  const runFetch = (accessToken: string) => {
+    const headers = new Headers(init.headers || {});
+    headers.set('Authorization', `Bearer ${accessToken}`);
+    return fetch(url, { ...init, headers });
+  };
+
+  let res = await runFetch(token);
+  if (res.status === 401) {
+    cachedDriveAccessToken = null;
+    cachedDriveTokenExpiresAt = 0;
+    token = await getServerDriveAccessToken(true);
+    res = await runFetch(token);
+  }
+  return res;
+}
+
+async function requireAuthenticatedAppUser(req: any, res: any, url: URL): Promise<any | null> {
+  const headerNik = Array.isArray(req.headers?.['x-lms-nik'])
+    ? req.headers['x-lms-nik'][0]
+    : req.headers?.['x-lms-nik'];
+  const rawNik = String(headerNik || url.searchParams.get('nik') || '').trim();
+
+  if (!rawNik || rawNik.length > 64 || !/^[a-zA-Z0-9._-]+$/.test(rawNik)) {
+    res.status(401).json({
+      success: false,
+      code: 'APP_AUTH_REQUIRED',
+      error: 'Sesi pengguna aplikasi wajib aktif untuk mengakses Google Drive.',
+    });
+    return null;
+  }
+
+  try {
+    const { results } = await executeD1Query(
+      'SELECT id, nik, name, role, department FROM profiles WHERE lower(nik) = lower(?) LIMIT 1',
+      [rawNik]
+    );
+    if (!results || results.length === 0) {
+      res.status(401).json({
+        success: false,
+        code: 'APP_AUTH_INVALID',
+        error: 'Identitas pengguna tidak ditemukan di sistem.',
+      });
+      return null;
+    }
+    return results[0];
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Gagal memverifikasi sesi pengguna.' });
+    return null;
+  }
+}
+
+function sanitizeDriveFileName(rawName: string): string {
+  const cleaned = String(rawName || '')
+    .replace(/[\x00-\x1f<>:"/\\|?*]/g, '-')
+    .trim()
+    .slice(0, 240);
+  return cleaned || `Dokumen_CPKB_${Date.now()}.pdf`;
+}
+
+async function ensureCpkbFoldersServer(): Promise<{ rootId: string; subfolders: Record<string, string> }> {
+  if (
+    cachedServerFolderMap?.rootId &&
+    Object.keys(cachedServerFolderMap.subfolders).length === DRIVE_CPKB_FOLDERS.length
+  ) {
+    return cachedServerFolderMap;
+  }
+
+  let rootId: string | null = null;
+  const rootQuery = encodeURIComponent(
+    `name = '${DRIVE_CPKB_ROOT_FOLDER_NAME}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`
+  );
+  const rootSearchRes = await driveAuthorizedServerFetch(
+    `https://www.googleapis.com/drive/v3/files?q=${rootQuery}&fields=files(id,name)`
+  );
+  if (!rootSearchRes.ok) {
+    const errJson: any = await rootSearchRes.json().catch(() => ({}));
+    throw new ServerDriveError(
+      errJson?.error?.message || `Gagal mengakses folder Google Drive (HTTP ${rootSearchRes.status}).`,
+      'DRIVE_API_ERROR',
+      rootSearchRes.status
+    );
+  }
+  const rootSearchData: any = await rootSearchRes.json();
+  if (Array.isArray(rootSearchData.files) && rootSearchData.files.length > 0) {
+    rootId = rootSearchData.files[0].id;
+  }
+
+  if (!rootId) {
+    const createRootRes = await driveAuthorizedServerFetch('https://www.googleapis.com/drive/v3/files', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: DRIVE_CPKB_ROOT_FOLDER_NAME,
+        mimeType: 'application/vnd.google-apps.folder',
+        description: 'Folder Induk Sistem Manajemen CPKB PT Larassanti Makmur Sejahtera',
+      }),
+    });
+    if (!createRootRes.ok) {
+      const errJson: any = await createRootRes.json().catch(() => ({}));
+      throw new ServerDriveError(
+        errJson?.error?.message || 'Gagal membuat Folder Induk CPKB di Google Drive.',
+        'DRIVE_API_ERROR',
+        createRootRes.status
+      );
+    }
+    const createdRoot: any = await createRootRes.json();
+    rootId = createdRoot.id;
+  }
+
+  const subfolders: Record<string, string> = {};
+  for (const folderConfig of DRIVE_CPKB_FOLDERS) {
+    const subQuery = encodeURIComponent(
+      `name = '${folderConfig.name}' and '${rootId}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false`
+    );
+    const subSearchRes = await driveAuthorizedServerFetch(
+      `https://www.googleapis.com/drive/v3/files?q=${subQuery}&fields=files(id,name)`
+    );
+    let subId: string | null = null;
+    if (subSearchRes.ok) {
+      const subData: any = await subSearchRes.json();
+      if (Array.isArray(subData.files) && subData.files.length > 0) {
+        subId = subData.files[0].id;
+      }
+    }
+    if (!subId) {
+      const createSubRes = await driveAuthorizedServerFetch('https://www.googleapis.com/drive/v3/files', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: folderConfig.name,
+          mimeType: 'application/vnd.google-apps.folder',
+          parents: [rootId],
+          description: folderConfig.description,
+        }),
+      });
+      if (createSubRes.ok) {
+        const createdSub: any = await createSubRes.json();
+        subId = createdSub.id;
+      }
+    }
+    if (subId) {
+      subfolders[folderConfig.key] = subId;
+    }
+  }
+
+  cachedServerFolderMap = { rootId: rootId!, subfolders };
+  return cachedServerFolderMap;
+}
+
+function handleServerDriveError(res: any, err: any, fallbackMessage: string) {
+  if (err instanceof ServerDriveError) {
+    return res.status(err.statusCode).json({
+      success: false,
+      code: err.code,
+      error: err.message,
+    });
+  }
+  return res.status(500).json({
+    success: false,
+    code: 'DRIVE_API_ERROR',
+    error: err?.message || fallbackMessage,
+  });
+}
+
+async function parseRequestJsonBody(req: any): Promise<any> {
+  if (req.body !== undefined && req.body !== null) {
+    if (typeof req.body === 'string') {
+      try {
+        return JSON.parse(req.body);
+      } catch {
+        return {};
+      }
+    }
+    return req.body;
+  }
+
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    req.on?.('data', (chunk: any) => {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    });
+    req.on?.('end', () => {
+      if (chunks.length === 0) return resolve({});
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      } catch {
+        resolve({});
+      }
+    });
+    req.on?.('error', () => resolve({}));
+    setTimeout(() => resolve({}), 2000);
+  });
+}
 
 export default async function handler(req: any, res: any) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, x-lms-nik');
 
   if (req.method === 'OPTIONS') {
     return res.status(204).end();
   }
 
-  const cfAccountId = process.env.CLOUDFLARE_ACCOUNT_ID || process.env.VITE_CLOUDFLARE_ACCOUNT_ID;
-  const cfDbId = process.env.CLOUDFLARE_DATABASE_ID || process.env.VITE_CLOUDFLARE_DATABASE_ID;
-  const cfToken = process.env.CLOUDFLARE_API_TOKEN || process.env.VITE_CLOUDFLARE_API_TOKEN;
+  const url = new URL(req.url || '/', 'https://vercel.local');
+  const rewrittenSubpath = url.searchParams.get('__path');
+  const originalHeaderUrl =
+    req.headers?.['x-vercel-original-url'] ||
+    req.headers?.['x-invoke-path'] ||
+    '';
+  let resolvedPath = url.pathname;
+  if (rewrittenSubpath) {
+    const cleanSub = rewrittenSubpath.replace(/^\/+/, '');
+    resolvedPath = cleanSub ? `/api/${cleanSub}` : '/api';
+  } else if (
+    (resolvedPath === '/api/index' || resolvedPath === '/api/index.ts') &&
+    typeof originalHeaderUrl === 'string' &&
+    originalHeaderUrl.startsWith('/api')
+  ) {
+    resolvedPath = new URL(originalHeaderUrl, 'https://vercel.local').pathname;
+  }
+  const pathname = resolvedPath.replace(/\/+$/, '') || '/';
+  const method = String(req.method || 'GET').toUpperCase();
 
-  if (req.url?.includes('/api/health')) {
+  // 1. HEALTH CHECK
+  if (pathname === '/api/health') {
+    const cf = getCloudflareConfig();
     return res.status(200).json({
       status: 'ok',
-      engine: cfAccountId ? 'Cloudflare D1 Remote Network' : 'Vercel Edge Proxy',
+      engine: cf.configured ? 'Cloudflare D1 Remote Network' : 'Vercel Serverless Proxy',
       serverTime: new Date().toISOString(),
       persistentStorage: true,
       localStorageUsed: false,
     });
   }
 
-  if (req.url?.includes('/api/d1/query') && req.method === 'POST') {
-    if (!cfAccountId || !cfDbId || !cfToken) {
-      return res.status(500).json({
-        error: 'Cloudflare D1 credentials (CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_DATABASE_ID, CLOUDFLARE_API_TOKEN) are not configured in Vercel Environment Variables.'
+  // 2. CLOUDFLARE STATUS
+  if (pathname === '/api/cloudflare/status' && method === 'GET') {
+    const cf = getCloudflareConfig();
+    return res.status(200).json({
+      connected: cf.configured,
+      configured: cf.configured,
+      mode: cf.configured ? 'Cloudflare D1 Remote Network' : 'Not Configured',
+    });
+  }
+
+  // 3. CLOUDFLARE D1 QUERY PROXY
+  if (pathname === '/api/d1/query' && method === 'POST') {
+    try {
+      const body = await parseRequestJsonBody(req);
+      const { sql, params = [] } = body || {};
+      if (!sql) {
+        return res.status(400).json({ error: 'Missing SQL query' });
+      }
+      const queryRes = await executeD1Query(sql, params);
+      return res.status(200).json({
+        success: true,
+        results: queryRes.results,
+        meta: queryRes.meta,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Error executing query on Cloudflare D1' });
+    }
+  }
+
+  // 4. COMPLAINTS & PROFILES CONVENIENCE ENDPOINTS
+  if (pathname === '/api/complaints' && method === 'GET') {
+    try {
+      const { results } = await executeD1Query('SELECT * FROM quality_complaints ORDER BY created_at DESC');
+      return res.status(200).json({ data: results });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to load complaints' });
+    }
+  }
+
+  if (pathname === '/api/profiles' && method === 'GET') {
+    try {
+      const { results } = await executeD1Query(
+        'SELECT id, nik, name, role, department, permissions_json, created_at, updated_at FROM profiles ORDER BY name ASC'
+      );
+      return res.status(200).json({ data: results });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to load profiles' });
+    }
+  }
+
+  // 5. SERVER-SIDE GOOGLE DRIVE OAUTH PROXY (larassantisystem@gmail.com)
+  if (pathname === '/api/drive/status' && method === 'GET') {
+    const profile = await requireAuthenticatedAppUser(req, res, url);
+    if (!profile) return;
+
+    const cfg = getServerDriveOAuthConfig();
+    if (!cfg.configured) {
+      return res.status(200).json({
+        configured: false,
+        connected: false,
+        accountEmail: cfg.accountEmail,
+        errorCode: 'DRIVE_NOT_CONFIGURED',
+        message: `Kredensial Refresh Token OAuth server untuk ${cfg.accountEmail} belum dikonfigurasi di Vercel Environment Variables (GOOGLE_DRIVE_CLIENT_ID, GOOGLE_DRIVE_CLIENT_SECRET, GOOGLE_DRIVE_REFRESH_TOKEN).`,
       });
     }
 
     try {
-      const { sql, params = [] } = req.body || {};
-      const cfUrl = `https://api.cloudflare.com/client/v4/accounts/${cfAccountId}/d1/database/${cfDbId}/query`;
-      const cfRes = await fetch(cfUrl, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${cfToken}`,
-          'Content-Type': 'application/json',
+      const aboutRes = await driveAuthorizedServerFetch(
+        'https://www.googleapis.com/drive/v3/about?fields=user,storageQuota'
+      );
+      if (!aboutRes.ok) {
+        const errJson: any = await aboutRes.json().catch(() => ({}));
+        return res.status(200).json({
+          configured: true,
+          connected: false,
+          accountEmail: cfg.accountEmail,
+          errorCode: aboutRes.status === 401 ? 'REFRESH_TOKEN_INVALID' : 'DRIVE_API_ERROR',
+          message: errJson?.error?.message || `Gagal menghubungi Google Drive (HTTP ${aboutRes.status}).`,
+        });
+      }
+      const about: any = await aboutRes.json();
+      const activeEmail = about?.user?.emailAddress || cfg.accountEmail;
+      return res.status(200).json({
+        configured: true,
+        connected: true,
+        accountEmail: activeEmail,
+        user: {
+          displayName: about?.user?.displayName || 'Larassanti System Drive',
+          email: activeEmail,
+          emailAddress: activeEmail,
+          photoLink: about?.user?.photoLink || null,
+          photoURL: about?.user?.photoLink || null,
         },
-        body: JSON.stringify({ sql, params }),
+        storageQuota: about?.storageQuota || null,
       });
+    } catch (err: any) {
+      return res.status(200).json({
+        configured: true,
+        connected: false,
+        accountEmail: cfg.accountEmail,
+        errorCode: err instanceof ServerDriveError ? err.code : 'DRIVE_API_ERROR',
+        message: err?.message || 'Koneksi server ke Google Drive gagal.',
+      });
+    }
+  }
 
-      const cfData: any = await cfRes.json();
-      if (!cfData.success) {
-        return res.status(500).json({
-          error: cfData.errors?.[0]?.message || 'Cloudflare D1 query failed'
+  if (pathname === '/api/drive/folders/ensure' && method === 'POST') {
+    const profile = await requireAuthenticatedAppUser(req, res, url);
+    if (!profile) return;
+
+    try {
+      const structure = await ensureCpkbFoldersServer();
+      return res.status(200).json({ success: true, ...structure });
+    } catch (err: any) {
+      return handleServerDriveError(res, err, 'Gagal menyiapkan struktur folder CPKB di Google Drive.');
+    }
+  }
+
+  if (pathname === '/api/drive/files' && method === 'GET') {
+    const profile = await requireAuthenticatedAppUser(req, res, url);
+    if (!profile) return;
+
+    try {
+      const folderId = (url.searchParams.get('folderId') || '').trim();
+      const query = (url.searchParams.get('query') || '').trim();
+      const rawPageSize = Number(url.searchParams.get('pageSize')) || 40;
+      const pageSize = Math.max(1, Math.min(1000, Math.floor(rawPageSize)));
+
+      if (folderId && !VALID_DRIVE_ID_REGEX.test(folderId)) {
+        return res.status(400).json({ success: false, code: 'VALIDATION_ERROR', error: 'Format folderId tidak valid.' });
+      }
+
+      const queries: string[] = ['trashed = false'];
+      if (folderId) queries.push(`'${folderId}' in parents`);
+      if (query) {
+        const cleanQ = query.replace(/['\\]/g, '').slice(0, 120);
+        if (cleanQ) queries.push(`name contains '${cleanQ}'`);
+      }
+
+      const q = encodeURIComponent(queries.join(' and '));
+      const fields = encodeURIComponent(
+        'files(id, name, mimeType, size, createdTime, modifiedTime, webViewLink, iconLink, parents)'
+      );
+      const driveUrl = `https://www.googleapis.com/drive/v3/files?q=${q}&pageSize=${pageSize}&fields=${fields}&orderBy=folder,modifiedTime desc`;
+
+      const driveRes = await driveAuthorizedServerFetch(driveUrl);
+      if (!driveRes.ok) {
+        const errJson: any = await driveRes.json().catch(() => ({}));
+        throw new ServerDriveError(
+          errJson?.error?.message || `Gagal mengambil daftar file Google Drive (HTTP ${driveRes.status}).`,
+          'DRIVE_API_ERROR',
+          driveRes.status
+        );
+      }
+
+      const data: any = await driveRes.json();
+      return res.status(200).json({ success: true, files: data.files || [] });
+    } catch (err: any) {
+      return handleServerDriveError(res, err, 'Gagal memuat daftar berkas Google Drive.');
+    }
+  }
+
+  const folderNamesMatch = pathname.match(/^\/api\/drive\/folders\/([^/]+)\/names$/);
+  if (folderNamesMatch && method === 'GET') {
+    const profile = await requireAuthenticatedAppUser(req, res, url);
+    if (!profile) return;
+
+    try {
+      const folderId = decodeURIComponent(folderNamesMatch[1] || '').trim();
+      if (!VALID_DRIVE_ID_REGEX.test(folderId)) {
+        return res.status(400).json({ success: false, code: 'VALIDATION_ERROR', error: 'Format folderId tidak valid.' });
+      }
+
+      const names: string[] = [];
+      let pageToken: string | undefined = undefined;
+      const q = encodeURIComponent(`'${folderId}' in parents and trashed = false`);
+      const fields = encodeURIComponent('nextPageToken,files(id,name)');
+
+      do {
+        const tokenParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '';
+        const driveUrl = `https://www.googleapis.com/drive/v3/files?q=${q}&pageSize=1000&fields=${fields}${tokenParam}`;
+        const driveRes = await driveAuthorizedServerFetch(driveUrl);
+        if (!driveRes.ok) {
+          const errJson: any = await driveRes.json().catch(() => ({}));
+          throw new ServerDriveError(
+            errJson?.error?.message || `Gagal memindai isi folder Google Drive (HTTP ${driveRes.status}).`,
+            'DRIVE_API_ERROR',
+            driveRes.status
+          );
+        }
+        const data: any = await driveRes.json();
+        if (Array.isArray(data.files)) {
+          for (const f of data.files) {
+            if (f?.name) names.push(String(f.name));
+          }
+        }
+        pageToken = data.nextPageToken || undefined;
+      } while (pageToken);
+
+      return res.status(200).json({ success: true, names });
+    } catch (err: any) {
+      return handleServerDriveError(res, err, 'Gagal memindai nama berkas di Google Drive.');
+    }
+  }
+
+  if (pathname === '/api/drive/folders' && method === 'POST') {
+    const profile = await requireAuthenticatedAppUser(req, res, url);
+    if (!profile) return;
+
+    try {
+      const body = await parseRequestJsonBody(req);
+      const folderName = String(body?.folderName || '').trim().slice(0, 200);
+      const parentFolderId = body?.parentFolderId ? String(body.parentFolderId).trim() : '';
+
+      if (!folderName) {
+        return res.status(400).json({ success: false, code: 'VALIDATION_ERROR', error: 'Nama folder wajib diisi.' });
+      }
+      if (parentFolderId && !VALID_DRIVE_ID_REGEX.test(parentFolderId)) {
+        return res.status(400).json({ success: false, code: 'VALIDATION_ERROR', error: 'Format parentFolderId tidak valid.' });
+      }
+
+      const metadata: Record<string, any> = {
+        name: folderName,
+        mimeType: 'application/vnd.google-apps.folder',
+      };
+      if (parentFolderId) metadata.parents = [parentFolderId];
+
+      const driveRes = await driveAuthorizedServerFetch('https://www.googleapis.com/drive/v3/files', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(metadata),
+      });
+      if (!driveRes.ok) {
+        const errJson: any = await driveRes.json().catch(() => ({}));
+        throw new ServerDriveError(
+          errJson?.error?.message || 'Gagal membuat folder di Google Drive.',
+          'DRIVE_API_ERROR',
+          driveRes.status
+        );
+      }
+
+      const created: any = await driveRes.json();
+      return res.status(201).json(created);
+    } catch (err: any) {
+      return handleServerDriveError(res, err, 'Gagal membuat folder di Google Drive.');
+    }
+  }
+
+  if (pathname === '/api/drive/upload' && method === 'POST') {
+    const profile = await requireAuthenticatedAppUser(req, res, url);
+    if (!profile) return;
+
+    try {
+      const body = await parseRequestJsonBody(req);
+      const {
+        fileName: rawFileName,
+        mimeType: rawMimeType,
+        contentBase64,
+        contentText,
+        parentFolderId,
+        folderCategory,
+        description,
+      } = body || {};
+
+      if (!rawFileName || typeof rawFileName !== 'string') {
+        return res.status(400).json({ success: false, code: 'VALIDATION_ERROR', error: 'Nama file wajib diisi.' });
+      }
+
+      const fileName = sanitizeDriveFileName(rawFileName);
+      const mimeType = String(rawMimeType || 'application/octet-stream').trim();
+      if (!VALID_MIME_TYPE_REGEX.test(mimeType)) {
+        return res.status(400).json({ success: false, code: 'VALIDATION_ERROR', error: 'MIME type file tidak valid.' });
+      }
+
+      let fileBuffer: Buffer;
+      if (typeof contentBase64 === 'string' && contentBase64.length > 0) {
+        fileBuffer = Buffer.from(contentBase64, 'base64');
+      } else if (typeof contentText === 'string') {
+        fileBuffer = Buffer.from(contentText, 'utf8');
+      } else {
+        return res.status(400).json({ success: false, code: 'VALIDATION_ERROR', error: 'Isi file wajib disertakan.' });
+      }
+
+      let targetFolderId = parentFolderId ? String(parentFolderId).trim() : '';
+      if (targetFolderId && !VALID_DRIVE_ID_REGEX.test(targetFolderId)) {
+        return res.status(400).json({ success: false, code: 'VALIDATION_ERROR', error: 'Format parentFolderId tidak valid.' });
+      }
+
+      if (!targetFolderId && folderCategory) {
+        const validKey = DRIVE_CPKB_FOLDERS.some((f) => f.key === folderCategory);
+        if (!validKey) {
+          return res.status(400).json({ success: false, code: 'VALIDATION_ERROR', error: 'Kategori folder CPKB tidak valid.' });
+        }
+        const structure = await ensureCpkbFoldersServer();
+        targetFolderId = structure.subfolders[folderCategory as ServerCpkbFolderKey] || structure.rootId;
+      }
+
+      const metadata: Record<string, any> = { name: fileName, mimeType };
+      if (description && typeof description === 'string') {
+        metadata.description = description.slice(0, 1000);
+      }
+      if (targetFolderId) {
+        metadata.parents = [targetFolderId];
+      }
+
+      const buildMultipartBody = (metaObj: Record<string, any>) => {
+        const boundary = '-------314159265358979323846';
+        const headerStr =
+          `\r\n--${boundary}\r\n` +
+          `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
+          `${JSON.stringify(metaObj)}` +
+          `\r\n--${boundary}\r\n` +
+          `Content-Type: ${mimeType}\r\n\r\n`;
+        const footerStr = `\r\n--${boundary}--`;
+        return {
+          boundary,
+          bodyBuffer: Buffer.concat([
+            Buffer.from(headerStr, 'utf8'),
+            fileBuffer,
+            Buffer.from(footerStr, 'utf8'),
+          ]),
+        };
+      };
+
+      const firstPayload = buildMultipartBody(metadata);
+      let driveRes = await driveAuthorizedServerFetch(
+        'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,mimeType,webViewLink,webContentLink,size,createdTime',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': `multipart/related; boundary=${firstPayload.boundary}` },
+          body: firstPayload.bodyBuffer,
+        }
+      );
+
+      if (driveRes.status === 404 && folderCategory && !parentFolderId) {
+        cachedServerFolderMap = null;
+        const freshStructure = await ensureCpkbFoldersServer();
+        const freshFolderId = freshStructure.subfolders[folderCategory as ServerCpkbFolderKey] || freshStructure.rootId;
+        metadata.parents = [freshFolderId];
+        const retryPayload = buildMultipartBody(metadata);
+        driveRes = await driveAuthorizedServerFetch(
+          'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,mimeType,webViewLink,webContentLink,size,createdTime',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': `multipart/related; boundary=${retryPayload.boundary}` },
+            body: retryPayload.bodyBuffer,
+          }
+        );
+      }
+
+      if (!driveRes.ok) {
+        const errJson: any = await driveRes.json().catch(() => ({}));
+        throw new ServerDriveError(
+          errJson?.error?.message || `Gagal mengunggah file ke Google Drive (HTTP ${driveRes.status}).`,
+          'DRIVE_API_ERROR',
+          driveRes.status
+        );
+      }
+
+      const uploaded: any = await driveRes.json();
+      return res.status(201).json(uploaded);
+    } catch (err: any) {
+      return handleServerDriveError(res, err, 'Gagal mengunggah berkas ke Google Drive.');
+    }
+  }
+
+  if (pathname === '/api/drive/search' && method === 'GET') {
+    const profile = await requireAuthenticatedAppUser(req, res, url);
+    if (!profile) return;
+
+    try {
+      const cleanName = (url.searchParams.get('q') || '').replace(/['\\]/g, '').trim().slice(0, 120);
+      if (!cleanName) {
+        return res.status(200).json({ success: true, file: null });
+      }
+
+      const q = encodeURIComponent(`name contains '${cleanName}' and trashed = false`);
+      const driveRes = await driveAuthorizedServerFetch(
+        `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name,mimeType,webViewLink)&pageSize=5`
+      );
+      if (!driveRes.ok) {
+        const errJson: any = await driveRes.json().catch(() => ({}));
+        throw new ServerDriveError(
+          errJson?.error?.message || `Gagal mencari dokumen di Google Drive (HTTP ${driveRes.status}).`,
+          'DRIVE_API_ERROR',
+          driveRes.status
+        );
+      }
+
+      const data: any = await driveRes.json();
+      if (Array.isArray(data.files) && data.files.length > 0) {
+        const f = data.files[0];
+        return res.status(200).json({
+          success: true,
+          file: {
+            fileId: f.id,
+            fileName: f.name,
+            webViewLink: f.webViewLink || `https://drive.google.com/file/d/${f.id}/view`,
+          },
         });
       }
 
-      const resultObj = cfData.result?.[0] || {};
-      return res.status(200).json({
-        success: true,
-        results: resultObj.results || [],
-        meta: resultObj.meta,
-      });
+      return res.status(200).json({ success: true, file: null });
     } catch (err: any) {
-      return res.status(500).json({ error: err.message || 'Error executing query on Cloudflare D1' });
+      return handleServerDriveError(res, err, 'Gagal mencari berkas di Google Drive.');
+    }
+  }
+
+  const fileContentMatch = pathname.match(/^\/api\/drive\/files\/([^/]+)\/content$/);
+  if (fileContentMatch && method === 'GET') {
+    const profile = await requireAuthenticatedAppUser(req, res, url);
+    if (!profile) return;
+
+    try {
+      const fileId = decodeURIComponent(fileContentMatch[1] || '').trim();
+      if (!VALID_DRIVE_ID_REGEX.test(fileId)) {
+        return res.status(400).json({ success: false, code: 'VALIDATION_ERROR', error: 'Format fileId tidak valid.' });
+      }
+
+      const metaRes = await driveAuthorizedServerFetch(
+        `https://www.googleapis.com/drive/v3/files/${fileId}?fields=id,name,mimeType`
+      );
+      if (!metaRes.ok) {
+        return res.status(metaRes.status).json({ success: false, error: 'Dokumen tidak ditemukan di Google Drive.' });
+      }
+      const meta: any = await metaRes.json();
+
+      const mediaRes = await driveAuthorizedServerFetch(
+        `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`
+      );
+      if (!mediaRes.ok) {
+        return res.status(mediaRes.status).json({ success: false, error: 'Gagal mengambil isi dokumen dari Google Drive.' });
+      }
+
+      const buf = Buffer.from(await mediaRes.arrayBuffer());
+      const safeFileName = sanitizeDriveFileName(meta?.name || `document_${fileId}`);
+      const contentType = meta?.mimeType || mediaRes.headers.get('content-type') || 'application/octet-stream';
+
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Content-Disposition', `inline; filename="${safeFileName}"`);
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      return res.status(200).send(buf);
+    } catch (err: any) {
+      return handleServerDriveError(res, err, 'Gagal memuat konten berkas dari Google Drive.');
+    }
+  }
+
+  const fileDeleteMatch = pathname.match(/^\/api\/drive\/files\/([^/]+)$/);
+  if (fileDeleteMatch && method === 'DELETE') {
+    const profile = await requireAuthenticatedAppUser(req, res, url);
+    if (!profile) return;
+
+    try {
+      const fileId = decodeURIComponent(fileDeleteMatch[1] || '').trim();
+      if (!VALID_DRIVE_ID_REGEX.test(fileId)) {
+        return res.status(400).json({ success: false, code: 'VALIDATION_ERROR', error: 'Format fileId tidak valid.' });
+      }
+
+      const driveRes = await driveAuthorizedServerFetch(
+        `https://www.googleapis.com/drive/v3/files/${fileId}`,
+        { method: 'DELETE' }
+      );
+      if (!driveRes.ok && driveRes.status !== 204) {
+        const errJson: any = await driveRes.json().catch(() => ({}));
+        throw new ServerDriveError(
+          errJson?.error?.message || 'Gagal menghapus file dari Google Drive.',
+          'DRIVE_API_ERROR',
+          driveRes.status
+        );
+      }
+
+      return res.status(200).json({ success: true });
+    } catch (err: any) {
+      return handleServerDriveError(res, err, 'Gagal menghapus file dari Google Drive.');
     }
   }
 

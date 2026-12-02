@@ -309,8 +309,12 @@ export const googleDriveService = {
         serverConnected = Boolean(data.connected);
         serverAccountEmail = data.accountEmail || DEFAULT_DRIVE_ACCOUNT_EMAIL;
         cachedStorageQuota = data.storageQuota || null;
-        lastStatusErrorCode = data.connected ? null : data.errorCode || null;
-        lastStatusMessage = data.connected ? null : data.message || null;
+        lastStatusErrorCode = data.connected ? null : data.errorCode || (data as any).code || null;
+        lastStatusMessage = data.connected
+          ? null
+          : res.status === 404
+          ? 'Endpoint /api/drive/status belum ditemukan (404) di server ini. Pastikan kode terbaru (api/index.ts & vercel.json) sudah di-push/deploy ulang ke Vercel.'
+          : data.message || (data as any).error || null;
 
         if (data.connected) {
           cachedUser = data.user || {
