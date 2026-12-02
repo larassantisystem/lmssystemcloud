@@ -690,6 +690,67 @@ export const googleDriveService = {
     };
   },
 
+  // Ensure dedicated subfolder inside 05 - Dokumen Regulasi & SOP CPKB for CAPA Evidence
+  ensureCapaFolderId: async (capaNumber?: string): Promise<string> => {
+    const regFolderId = await googleDriveService.getCpkbFolderId('regulatory');
+    if (!regFolderId) {
+      throw new Error('Folder Regulasi CPKB (05) di Google Drive tidak ditemukan.');
+    }
+    const rootChildren = await googleDriveService.listFiles({ folderId: regFolderId });
+    const parentName = 'CAPA & Tindakan Perbaikan CPKB';
+    let capaRoot = rootChildren.find(
+      (f) => f.mimeType === 'application/vnd.google-apps.folder' && f.name === parentName
+    );
+    if (!capaRoot) {
+      capaRoot = await googleDriveService.createFolder(parentName, regFolderId);
+    }
+
+    const cleanNum = (capaNumber || '').replace(/[/\\?%*:|"<>]/g, '-').trim();
+    if (!cleanNum) {
+      return capaRoot.id;
+    }
+
+    const capaChildren = await googleDriveService.listFiles({ folderId: capaRoot.id });
+    let itemFolder = capaChildren.find(
+      (f) => f.mimeType === 'application/vnd.google-apps.folder' && f.name === cleanNum
+    );
+    if (!itemFolder) {
+      itemFolder = await googleDriveService.createFolder(cleanNum, capaRoot.id);
+    }
+    return itemFolder.id;
+  },
+
+  // Upload CAPA evidence document/photo via server proxy (zero popup)
+  uploadCapaEvidenceFile: async (
+    file: File,
+    capaNumber: string,
+    uploadedBy = 'User ERP'
+  ) => {
+    const targetFolderId = await googleDriveService.ensureCapaFolderId(capaNumber);
+    const cleanNum = capaNumber.replace(/[/\\?%*:|"<>]/g, '-');
+    const safeOriginal = file.name.replace(/[/\\?%*:|"<>]/g, '_');
+    const driveFileName = `[${cleanNum}]_BUKTI_${safeOriginal}`;
+    const uploaded = await googleDriveService.uploadFile(
+      driveFileName,
+      file.type || 'application/octet-stream',
+      file,
+      targetFolderId,
+      'regulatory',
+      `Bukti pelaksanaan CAPA ${capaNumber} diunggah oleh ${uploadedBy}`
+    );
+
+    const proxyUrl = googleDriveService.getFilePreviewUrl(uploaded.id);
+    return {
+      fileId: uploaded.id,
+      fileName: uploaded.name || driveFileName,
+      mimeType: uploaded.mimeType || file.type || 'application/octet-stream',
+      previewUrl: proxyUrl,
+      webViewLink: proxyUrl,
+      uploadedAt: new Date().toISOString(),
+      uploadedBy,
+    };
+  },
+
   // Delete file in Google Drive via server proxy (Destructive - callers must confirm explicitly)
   deleteFile: async (fileId: string, _options: DriveFetchOptions = {}): Promise<void> => {
     const res = await serverDriveFetch(`/api/drive/files/${encodeURIComponent(fileId)}`, {

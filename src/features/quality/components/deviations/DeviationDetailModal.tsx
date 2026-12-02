@@ -1,7 +1,17 @@
-import React, { useState } from 'react';
-import { X, ShieldAlert, CheckCircle2, AlertTriangle, Plus, Trash2, ArrowRight, Lock, Save, FileText, Wrench, Package } from 'lucide-react';
-import { DeviationReport, CapaAction, RootCauseAnalysis } from '../../types/deviationTypes';
+import React, { useEffect, useState } from 'react';
+import { X, ShieldAlert, CheckCircle2, AlertTriangle, Plus, ArrowRight, Lock, Save, FileText, Package, ArrowUpRight } from 'lucide-react';
+import { DeviationReport, RootCauseAnalysis } from '../../types/deviationTypes';
 import { deviationService } from '../../services/deviationService';
+import { capaService } from '../../services/capaService';
+import {
+  CAPA_ACTION_TYPE_LABELS,
+  CAPA_DEPARTMENT_LABELS,
+  CAPA_STATUS_LABELS,
+  CapaActionRecord,
+  getCapaOverdueDays,
+} from '../../types/capaTypes';
+import { supabase, isSupabaseConfigured } from '../../../../core/auth/supabaseClient';
+import { formatDateDDMMMYYYY } from '../../../../utils/dateUtils';
 import { useEscapeKey } from '../../../../core/utils/useEscapeKey';
 
 interface DeviationDetailModalProps {
@@ -26,10 +36,18 @@ export const DeviationDetailModal: React.FC<DeviationDetailModalProps> = ({
   const [activeTab, setActiveTab] = React.useState<'sop12' | 'info' | 'review' | 'rca' | 'capa' | 'closure'>(initialTab);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [successMsg, setSuccessMsg] = useState<string | null>(null);
+
+  // Centralized CAPA state linked to this deviation
+  const [linkedCapas, setLinkedCapas] = useState<CapaActionRecord[]>([]);
+  const [loadingCapas, setLoadingCapas] = useState(false);
+  const [employees, setEmployees] = useState<{ nik: string; name: string; department: string }[]>([]);
 
   React.useEffect(() => {
     if (isOpen) {
       setActiveTab(initialTab);
+      setErrorMsg(null);
+      setSuccessMsg(null);
     }
   }, [isOpen, initialTab, deviation?.id]);
 
@@ -49,25 +67,104 @@ export const DeviationDetailModal: React.FC<DeviationDetailModalProps> = ({
   const [why5, setWhy5] = useState(deviation?.rootCause?.why5 || '');
   const [rcaSummary, setRcaSummary] = useState(deviation?.rootCause?.summary || '');
 
-  // New CAPA Form State
+  // New CAPA Form State (creates item directly in Centralized CAPA Control Center)
+  const [newCapaTitle, setNewCapaTitle] = useState('');
   const [newCapaDesc, setNewCapaDesc] = useState('');
   const [newCapaType, setNewCapaType] = useState<'CORRECTIVE' | 'PREVENTIVE'>('CORRECTIVE');
-  const [newCapaAssignee, setNewCapaAssignee] = useState('');
-  const [newCapaDueDate, setNewCapaDueDate] = useState('');
+  const [newCapaAssigneeNik, setNewCapaAssigneeNik] = useState('');
+  const [newCapaAssigneeName, setNewCapaAssigneeName] = useState('');
+  const [newCapaDept, setNewCapaDept] = useState(currentUser.department || 'production');
+  const [newCapaDueDate, setNewCapaDueDate] = useState(() => new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10));
+
+  const loadLinkedCapas = async (forceRefresh = false) => {
+    if (!deviation) return;
+    setLoadingCapas(true);
+    try {
+      const items = await capaService.getCapasBySource(
+        'DEVIATION',
+        deviation.id,
+        deviation.deviationNumber,
+        forceRefresh
+      );
+      setLinkedCapas(items);
+    } catch {
+      setLinkedCapas([]);
+    } finally {
+      setLoadingCapas(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!isOpen || !deviation) return;
+    loadLinkedCapas(true);
+
+    if (isSupabaseConfigured && supabase) {
+      (async () => {
+        try {
+          const { data } = await supabase
+            .from('profiles')
+            .select('nik, name, department')
+            .order('name', { ascending: true });
+          if (Array.isArray(data) && data.length > 0) {
+            setEmployees(data);
+            if (!newCapaAssigneeNik) {
+              const matched = data.find((e: any) => e.department === (deviation.department || 'production')) || data[0];
+              setNewCapaAssigneeNik(matched.nik);
+              setNewCapaAssigneeName(matched.name);
+              setNewCapaDept(matched.department || 'production');
+            }
+          }
+        } catch {}
+      })();
+    }
+
+    const onCapaUpdated = () => loadLinkedCapas(true);
+    window.addEventListener('capa_actions_updated', onCapaUpdated);
+    return () => window.removeEventListener('capa_actions_updated', onCapaUpdated);
+  }, [isOpen, deviation?.id]);
 
   if (!isOpen || !deviation) return null;
+
+  const pendingCapas = linkedCapas.filter((c) => c.status !== 'VERIFIED');
+  const verifiedCapasCount = linkedCapas.filter((c) => c.status === 'VERIFIED').length;
+  const hasUnverifiedCapas = pendingCapas.length > 0;
+
+  const openCentralCapaMenu = () => {
+    onClose();
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('navigate-to-module', { detail: { tab: 'capa' } }));
+    }
+  };
 
   const isAdminOrQa = currentUser.role === 'admin' || currentUser.role === 'manager' || currentUser.department === 'quality';
 
   const handleUpdateStatus = async (newStatus: 'DRAFT' | 'REVIEW' | 'CAPA' | 'CLOSED') => {
     try {
+      setErrorMsg(null);
+      setSuccessMsg(null);
       setIsSubmitting(true);
+
+      if (newStatus === 'CLOSED') {
+        const eligibility = await capaService.checkSourceClosureEligibility('DEVIATION', deviation.id);
+        if (!eligibility.canClose) {
+          setErrorMsg(
+            eligibility.reason ||
+              'Deviasi tidak dapat ditutup sebelum seluruh item CAPA berstatus Terverifikasi QA.'
+          );
+          setIsSubmitting(false);
+          return;
+        }
+      }
+
       await deviationService.updateDeviation(deviation.id, {
         status: newStatus,
         closedAt: newStatus === 'CLOSED' ? new Date().toISOString() : undefined,
         closedBy: newStatus === 'CLOSED' ? currentUser.name : undefined,
       });
       onUpdated();
+      if (newStatus === 'CLOSED') {
+        setSuccessMsg('Laporan deviasi telah diverifikasi dan resmi ditutup.');
+      }
     } catch (err: any) {
       setErrorMsg(err.message || 'Gagal memperbarui status deviasi.');
     } finally {
@@ -78,6 +175,8 @@ export const DeviationDetailModal: React.FC<DeviationDetailModalProps> = ({
   const handleSaveRca = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
+      setErrorMsg(null);
+      setSuccessMsg(null);
       setIsSubmitting(true);
       const rootCause: RootCauseAnalysis = {
         method: rcaMethod,
@@ -96,7 +195,7 @@ export const DeviationDetailModal: React.FC<DeviationDetailModalProps> = ({
         status: deviation.status === 'REVIEW' ? 'CAPA' : deviation.status,
       });
       onUpdated();
-      alert('Analisis Root Cause berhasil disimpan.');
+      setSuccessMsg('Analisis Root Cause berhasil disimpan.');
     } catch (err: any) {
       setErrorMsg(err.message || 'Gagal menyimpan RCA.');
     } finally {
@@ -106,45 +205,54 @@ export const DeviationDetailModal: React.FC<DeviationDetailModalProps> = ({
 
   const handleAddCapa = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newCapaDesc.trim() || !newCapaAssignee.trim() || !newCapaDueDate) {
-      alert('Mohon lengkapi deskripsi CAPA, penanggung jawab, dan tanggal target.');
+    setErrorMsg(null);
+    setSuccessMsg(null);
+
+    if (!newCapaTitle.trim() || !newCapaDesc.trim() || !newCapaAssigneeName.trim() || !newCapaDueDate) {
+      setErrorMsg('Mohon lengkapi judul, deskripsi CAPA, PIC penanggung jawab, dan tanggal target selesai.');
       return;
     }
 
     try {
       setIsSubmitting(true);
-      const newAction: CapaAction = {
-        id: `capa-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
-        deviationId: deviation.id,
-        actionType: newCapaType,
-        description: newCapaDesc,
-        assigneeName: newCapaAssignee,
-        assigneeNik: 'EMP-01',
-        dueDate: newCapaDueDate,
-        status: 'PENDING',
-      };
+      const created = await capaService.createCapa(
+        {
+          sourceType: 'DEVIATION',
+          sourceId: deviation.id,
+          sourceNumber: deviation.deviationNumber,
+          sourceTitle: deviation.title,
+          actionType: newCapaType,
+          severity: deviation.severity,
+          title: newCapaTitle.trim(),
+          description: newCapaDesc.trim(),
+          rootCauseSummary: rcaSummary || deviation.rootCause?.summary || undefined,
+          department: newCapaDept || 'production',
+          assigneeNik: newCapaAssigneeNik || 'PIC-MANUAL',
+          assigneeName: newCapaAssigneeName.trim(),
+          dueDate: newCapaDueDate,
+        },
+        {
+          nik: currentUser.nik,
+          name: currentUser.name,
+          role: currentUser.role,
+          department: currentUser.department,
+        }
+      );
 
-      const updatedActions = [...(deviation.capaActions || []), newAction];
-      await deviationService.updateDeviation(deviation.id, {
-        capaActions: updatedActions,
-      });
+      if (deviation.status === 'DRAFT' || deviation.status === 'REVIEW') {
+        await deviationService.updateDeviation(deviation.id, { status: 'CAPA' });
+      }
 
+      setNewCapaTitle('');
       setNewCapaDesc('');
-      setNewCapaAssignee('');
-      setNewCapaDueDate('');
+      await loadLinkedCapas(true);
       onUpdated();
+      setSuccessMsg(`Item ${created.capaNumber} berhasil ditambahkan dan dikirim ke Menu Kontrol CAPA.`);
     } catch (err: any) {
       setErrorMsg(err.message || 'Gagal menambahkan aksi CAPA.');
     } finally {
       setIsSubmitting(false);
     }
-  };
-
-  const handleToggleCapaStatus = async (capaId: string, currentStatus: string) => {
-    const nextStatus = currentStatus === 'PENDING' ? 'IN_PROGRESS' : currentStatus === 'IN_PROGRESS' ? 'COMPLETED' : 'VERIFIED';
-    const updatedActions = (deviation.capaActions || []).map((a) => (a.id === capaId ? { ...a, status: nextStatus as any } : a));
-    await deviationService.updateDeviation(deviation.id, { capaActions: updatedActions });
-    onUpdated();
   };
 
   const handleUpdateSeverity = async (newSeverity: 'MINOR' | 'MAJOR' | 'CRITICAL') => {
@@ -270,6 +378,13 @@ export const DeviationDetailModal: React.FC<DeviationDetailModalProps> = ({
             </div>
           )}
 
+          {successMsg && (
+            <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-emerald-800 font-medium flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
+              <span>{successMsg}</span>
+            </div>
+          )}
+
           {/* TAB: 12 TAHAPAN SOP */}
           {activeTab === 'sop12' && (
             <div className="space-y-4">
@@ -290,9 +405,9 @@ export const DeviationDetailModal: React.FC<DeviationDetailModalProps> = ({
                   { no: 6, stage: 'Investigasi dan pengumpulan bukti', pic: 'Departemen terkait bersama QA', status: deviation?.rootCause ? 'Selesai' : 'Belum Mulai', desc: 'Pengumpulan data pendukung, catatan batch, dan kondisi mesin.' },
                   { no: 7, stage: 'Analisis akar penyebab', pic: 'Departemen penyebab / terkait bersama QA', status: deviation?.rootCause ? 'Selesai' : 'Belum Mulai', desc: 'Analisis Root Cause (menggunakan 5 Whys / Fishbone / General).' },
                   { no: 8, stage: 'Penilaian dampak dan keputusan terhadap produk', pic: 'QA bersama departemen terkait', status: deviation?.status === 'CAPA' || deviation?.status === 'CLOSED' ? 'Selesai' : 'Belum Mulai', desc: 'Keputusan disposition produk (Lulus Ber-deviasi, Rework, Reject).' },
-                  { no: 9, stage: 'Penyusunan dan persetujuan CAPA', pic: 'Departemen penanggung jawab dan QA', status: Array.isArray(deviation?.capaActions) && deviation.capaActions.length > 0 ? 'Selesai' : 'Belum Mulai', desc: 'Perencanaan tindakan korektif dan preventif (CAPA).' },
-                  { no: 10, stage: 'Pelaksanaan CAPA', pic: 'PIC yang ditetapkan', status: Array.isArray(deviation?.capaActions) && deviation.capaActions.some(c => c.status === 'COMPLETED' || c.status === 'VERIFIED') ? 'Berjalan / Selesai' : 'Belum Mulai', desc: 'Eksekusi oleh PIC masing-masing aksi CAPA.' },
-                  { no: 11, stage: 'Verifikasi efektivitas CAPA', pic: 'QA dan departemen terkait', status: Array.isArray(deviation?.capaActions) && deviation.capaActions.length > 0 && deviation.capaActions.every(c => c.status === 'VERIFIED') ? 'Selesai' : 'Belum Mulai', desc: 'Pemeriksaan dan validasi bahwa tindakan CAPA efektif mencegah terulangnya deviasi.' },
+                  { no: 9, stage: 'Penyusunan dan penugasan CAPA', pic: 'Departemen penanggung jawab dan QA', status: linkedCapas.length > 0 ? 'Selesai' : 'Belum Mulai', desc: 'Penambahan item Corrective & Preventive yang diteruskan ke Kontrol CAPA.' },
+                  { no: 10, stage: 'Pelaksanaan CAPA di Kontrol CAPA', pic: 'PIC yang ditetapkan', status: linkedCapas.some(c => c.status === 'IN_PROGRESS' || c.status === 'COMPLETED' || c.status === 'VERIFIED') ? 'Berjalan / Selesai' : 'Belum Mulai', desc: 'Eksekusi oleh PIC masing-masing aksi beserta lampiran bukti Drive.' },
+                  { no: 11, stage: 'Verifikasi efektivitas CAPA', pic: 'QA dan departemen terkait', status: linkedCapas.length > 0 && linkedCapas.every(c => c.status === 'VERIFIED') ? 'Selesai' : 'Belum Mulai', desc: 'Validasi efektivitas oleh QA/QM di Kontrol CAPA sebelum deviasi ditutup.' },
                   { no: 12, stage: 'Kesimpulan dan penutupan laporan', pic: 'QA / pejabat berwenang', status: deviation?.status === 'CLOSED' ? 'Selesai (Closed)' : 'Belum Mulai', desc: 'Otorisasi akhir dan penutupan resmi laporan deviasi oleh Quality Manager.' },
                 ].map((item) => (
                   <div key={item.no} className="bg-white border border-slate-200 rounded-2xl p-4 flex items-start gap-4 shadow-2xs hover:border-orange-300 transition-all">
@@ -611,107 +726,221 @@ export const DeviationDetailModal: React.FC<DeviationDetailModalProps> = ({
             </form>
           )}
 
-          {/* TAB 4: TINDAKAN CAPA */}
+          {/* TAB 4: TAMBAH & PANTAU CAPA (EKSEKUSI TERPUSAT DI MENU CAPA) */}
           {activeTab === 'capa' && (
-            <div className="space-y-6">
-              <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-4 text-emerald-950">
-                <span className="font-bold block mb-1">Tindakan Korektif & Preventif (CAPA)</span>
-                <p className="text-[11px] text-emerald-900">
-                  Tetapkan aksi perbaikan langsung (Corrective) dan tindakan pencegahan agar tidak terulang (Preventive).
-                </p>
+            <div className="space-y-5">
+              <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <span className="font-bold text-slate-900 block">
+                    Penambahan Tindakan Corrective & Preventive (CAPA)
+                  </span>
+                  <p className="text-[11px] text-slate-600 mt-0.5">
+                    Tambahkan item CAPA dari deviasi ini. Seluruh pengerjaan progres oleh PIC, lampiran Drive, dan verifikasi QA dikontrol di Menu Kontrol CAPA.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={openCentralCapaMenu}
+                  className="px-3.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <span>Kelola di Menu CAPA</span>
+                  <ArrowUpRight className="w-3.5 h-3.5" />
+                </button>
               </div>
 
               {/* Add CAPA Form */}
-              <form onSubmit={handleAddCapa} className="bg-slate-50 border border-slate-200 rounded-2xl p-4 space-y-3">
-                <span className="font-bold text-slate-900 block">Tambah Aksi CAPA Baru</span>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <div>
-                    <label className="block font-bold text-slate-700 mb-1">Jenis Aksi</label>
-                    <select
-                      value={newCapaType}
-                      onChange={(e: any) => setNewCapaType(e.target.value)}
-                      className="w-full border border-slate-300 rounded-xl px-3 py-2 font-medium bg-white"
-                    >
-                      <option value="CORRECTIVE">Corrective Action (Koreksi)</option>
-                      <option value="PREVENTIVE">Preventive Action (Pencegahan)</option>
-                    </select>
+              {deviation.status !== 'CLOSED' && (
+                <form onSubmit={handleAddCapa} className="bg-slate-50 border border-slate-200 rounded-2xl p-4 space-y-3">
+                  <span className="font-bold text-slate-900 block">Tambah Aksi CAPA Baru ke Kontrol CAPA</span>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block font-bold text-slate-700 mb-1">Jenis Aksi</label>
+                      <select
+                        value={newCapaType}
+                        onChange={(e) => setNewCapaType(e.target.value as 'CORRECTIVE' | 'PREVENTIVE')}
+                        className="w-full border border-slate-300 rounded-xl px-3 py-2 font-medium bg-white"
+                      >
+                        <option value="CORRECTIVE">Corrective Action (Koreksi)</option>
+                        <option value="PREVENTIVE">Preventive Action (Pencegahan)</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block font-bold text-slate-700 mb-1">Target Selesai (Due Date)</label>
+                      <input
+                        type="date"
+                        required
+                        value={newCapaDueDate}
+                        onChange={(e) => setNewCapaDueDate(e.target.value)}
+                        className="w-full border border-slate-300 rounded-xl px-3 py-2 font-mono bg-white"
+                      />
+                    </div>
                   </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block font-bold text-slate-700 mb-1">PIC Penanggung Jawab</label>
+                      {employees.length > 0 ? (
+                        <select
+                          value={newCapaAssigneeNik}
+                          onChange={(e) => {
+                            const emp = employees.find((x) => x.nik === e.target.value);
+                            if (emp) {
+                              setNewCapaAssigneeNik(emp.nik);
+                              setNewCapaAssigneeName(emp.name);
+                              setNewCapaDept(emp.department || 'production');
+                            }
+                          }}
+                          className="w-full border border-slate-300 rounded-xl px-3 py-2 font-medium bg-white"
+                        >
+                          <option value="">-- Pilih Karyawan PIC --</option>
+                          {employees.map((emp) => (
+                            <option key={emp.nik} value={emp.nik}>
+                              {emp.name} ({emp.nik}) · {CAPA_DEPARTMENT_LABELS[emp.department] || emp.department}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <input
+                          type="text"
+                          required
+                          value={newCapaAssigneeName}
+                          onChange={(e) => {
+                            setNewCapaAssigneeName(e.target.value);
+                            if (!newCapaAssigneeNik) setNewCapaAssigneeNik('PIC-MANUAL');
+                          }}
+                          placeholder="Nama PIC / Staf..."
+                          className="w-full border border-slate-300 rounded-xl px-3 py-2 font-medium bg-white"
+                        />
+                      )}
+                    </div>
+
+                    <div>
+                      <label className="block font-bold text-slate-700 mb-1">Departemen Pelaksana</label>
+                      <select
+                        value={newCapaDept}
+                        onChange={(e) => setNewCapaDept(e.target.value)}
+                        className="w-full border border-slate-300 rounded-xl px-3 py-2 font-medium bg-white"
+                      >
+                        {Object.entries(CAPA_DEPARTMENT_LABELS).map(([k, lbl]) => (
+                          <option key={k} value={k}>
+                            {lbl}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
                   <div>
-                    <label className="block font-bold text-slate-700 mb-1">Penanggung Jawab (Assignee)</label>
+                    <label className="block font-bold text-slate-700 mb-1">Judul Singkat Tindakan CAPA</label>
                     <input
                       type="text"
-                      value={newCapaAssignee}
-                      onChange={(e) => setNewCapaAssignee(e.target.value)}
-                      placeholder="Nama PIC / Staf..."
+                      required
+                      value={newCapaTitle}
+                      onChange={(e) => setNewCapaTitle(e.target.value)}
+                      placeholder="Contoh: Kalibrasi ulang timbangan & sosialisasi SOP penimbangan"
                       className="w-full border border-slate-300 rounded-xl px-3 py-2 font-medium bg-white"
                     />
                   </div>
+
                   <div>
-                    <label className="block font-bold text-slate-700 mb-1">Target Selesai (Due Date)</label>
-                    <input
-                      type="date"
-                      value={newCapaDueDate}
-                      onChange={(e) => setNewCapaDueDate(e.target.value)}
+                    <label className="block font-bold text-slate-700 mb-1">Deskripsi & Kriteria Penyelesaian</label>
+                    <textarea
+                      rows={2}
+                      required
+                      value={newCapaDesc}
+                      onChange={(e) => setNewCapaDesc(e.target.value)}
+                      placeholder="Rincian aksi perbaikan/pencegahan yang harus dikerjakan PIC..."
                       className="w-full border border-slate-300 rounded-xl px-3 py-2 font-medium bg-white"
                     />
                   </div>
-                </div>
 
-                <div>
-                  <label className="block font-bold text-slate-700 mb-1">Deskripsi Tindakan</label>
-                  <input
-                    type="text"
-                    value={newCapaDesc}
-                    onChange={(e) => setNewCapaDesc(e.target.value)}
-                    placeholder="Rincian aksi perbaikan yang harus dilakukan..."
-                    className="w-full border border-slate-300 rounded-xl px-3 py-2 font-medium bg-white"
-                  />
-                </div>
+                  <div className="flex justify-end pt-1">
+                    <button
+                      type="submit"
+                      disabled={isSubmitting}
+                      className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                    >
+                      <Plus className="w-4 h-4" />
+                      <span>Tambahkan & Kirim ke Menu CAPA</span>
+                    </button>
+                  </div>
+                </form>
+              )}
 
-                <div className="flex justify-end pt-1">
-                  <button
-                    type="submit"
-                    className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl font-bold flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <Plus className="w-4 h-4" />
-                    <span>Tambah ke Daftar CAPA</span>
-                  </button>
-                </div>
-              </form>
-
-              {/* CAPA List */}
+              {/* Read-Only Summary List of Linked CAPAs */}
               <div className="space-y-3">
-                {Array.isArray(deviation.capaActions) && deviation.capaActions.length > 0 ? (
-                  deviation.capaActions.map((capa) => (
-                    <div key={capa.id} className="bg-white border border-slate-200 rounded-2xl p-4 flex items-center justify-between shadow-2xs">
-                      <div className="space-y-1">
-                        <div className="flex items-center gap-2">
-                          <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${capa.actionType === 'CORRECTIVE' ? 'bg-blue-100 text-blue-800' : 'bg-purple-100 text-purple-800'}`}>
-                            {capa.actionType}
-                          </span>
-                          <span className="font-bold text-slate-900">{capa.description}</span>
-                        </div>
-                        <p className="text-[11px] text-slate-500">
-                          PIC: <strong className="text-slate-800">{capa.assigneeName}</strong> | Due: <strong className="text-slate-800">{capa.dueDate}</strong>
-                        </p>
-                      </div>
+                <div className="flex items-center justify-between">
+                  <h4 className="font-bold text-slate-900">
+                    Daftar CAPA Terhubung ({verifiedCapasCount}/{linkedCapas.length} Terverifikasi)
+                  </h4>
+                  {linkedCapas.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={openCentralCapaMenu}
+                      className="text-xs font-semibold text-blue-700 hover:underline inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <span>Eksekusi & Verifikasi di Menu CAPA</span>
+                      <ArrowUpRight className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
 
-                      <div className="flex items-center gap-3">
-                        <button
-                          onClick={() => handleToggleCapaStatus(capa.id, capa.status)}
-                          className={`px-3 py-1.5 rounded-xl text-[10px] font-bold transition-all cursor-pointer ${
-                            capa.status === 'VERIFIED' ? 'bg-emerald-100 text-emerald-800' :
-                            capa.status === 'COMPLETED' ? 'bg-blue-100 text-blue-800' :
-                            'bg-amber-100 text-amber-800'
-                          }`}
-                        >
-                          Status: {capa.status} (Klik Ubah)
-                        </button>
+                {loadingCapas ? (
+                  <p className="text-center text-slate-400 py-6">Memuat status CAPA dari Menu CAPA...</p>
+                ) : linkedCapas.length > 0 ? (
+                  linkedCapas.map((capa) => {
+                    const overdueDays = getCapaOverdueDays(capa);
+                    return (
+                      <div key={capa.id} className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="space-y-1 min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                            <span className="font-mono font-bold text-slate-900">{capa.capaNumber}</span>
+                            <span>·</span>
+                            <span className={capa.actionType === 'CORRECTIVE' ? 'text-blue-700 font-semibold' : 'text-indigo-700 font-semibold'}>
+                              {CAPA_ACTION_TYPE_LABELS[capa.actionType]}
+                            </span>
+                            {overdueDays > 0 && (
+                              <>
+                                <span>·</span>
+                                <span className="font-bold text-red-600 tabular-nums">
+                                  Terlambat {overdueDays} hari
+                                </span>
+                              </>
+                            )}
+                          </div>
+                          <div className="font-bold text-slate-900">{capa.title}</div>
+                          <p className="text-[11px] text-slate-500">
+                            PIC: <strong className="text-slate-800">{capa.assigneeName}</strong> · Target:{' '}
+                            <strong className={`font-mono tabular-nums ${overdueDays > 0 ? 'text-red-600' : 'text-slate-800'}`}>
+                              {formatDateDDMMMYYYY(capa.dueDate)}
+                            </strong>{' '}
+                            · {capa.evidenceFiles.length} lampiran Drive
+                          </p>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800 whitespace-nowrap">
+                            <span
+                              className={`w-2 h-2 rounded-full ${
+                                capa.status === 'VERIFIED'
+                                  ? 'bg-emerald-600'
+                                  : capa.status === 'COMPLETED'
+                                  ? 'bg-blue-600'
+                                  : capa.status === 'IN_PROGRESS'
+                                  ? 'bg-amber-500'
+                                  : 'bg-slate-400'
+                              }`}
+                            />
+                            <span>{CAPA_STATUS_LABELS[capa.status]}</span>
+                          </span>
+                        </div>
                       </div>
-                    </div>
-                  ))
+                    );
+                  })
                 ) : (
-                  <p className="text-center text-slate-400 py-6 italic">Belum ada tindakan CAPA yang ditambahkan.</p>
+                  <p className="text-center text-slate-400 py-6">
+                    Belum ada tindakan CAPA yang ditambahkan dari deviasi ini.
+                  </p>
                 )}
               </div>
             </div>
@@ -723,15 +952,45 @@ export const DeviationDetailModal: React.FC<DeviationDetailModalProps> = ({
               <div className="bg-slate-50 border border-slate-200 rounded-2xl p-5 space-y-4">
                 <span className="font-bold text-slate-900 text-sm block">Ringkasan Verifikasi Mutu Akhir</span>
                 <p className="text-slate-600 leading-relaxed">
-                  Sebelum laporan deviasi dapat ditutup (*Closed*), pastikan seluruh kajian departemen telah diisi, analisis root cause telah lengkap, dan seluruh aksi CAPA telah berstatus diverifikasi (*VERIFIED*).
+                  Sebelum laporan deviasi dapat ditutup (Closed), pastikan seluruh kajian departemen telah diisi, analisis root cause telah lengkap, dan seluruh item CAPA di Menu Kontrol CAPA telah berstatus Terverifikasi QA.
                 </p>
 
+                {hasUnverifiedCapas && deviation.status !== 'CLOSED' && (
+                  <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 space-y-2">
+                    <div className="font-bold text-amber-950 flex items-center gap-2">
+                      <Lock className="w-4 h-4 text-amber-700 shrink-0" />
+                      <span>
+                        Penutupan Deviasi Terkunci: {pendingCapas.length} dari {linkedCapas.length} CAPA Belum Selesai & Terverifikasi
+                      </span>
+                    </div>
+                    <ul className="space-y-1 text-[11px] text-amber-900 pl-6 list-disc">
+                      {pendingCapas.map((pc) => (
+                        <li key={pc.id}>
+                          <span className="font-mono font-semibold">{pc.capaNumber}</span> — {pc.title} ({CAPA_STATUS_LABELS[pc.status]} · PIC {pc.assigneeName})
+                        </li>
+                      ))}
+                    </ul>
+                    <div className="pt-1">
+                      <button
+                        type="button"
+                        onClick={openCentralCapaMenu}
+                        className="px-3.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                      >
+                        <span>Selesaikan / Verifikasi di Menu CAPA</span>
+                        <ArrowUpRight className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 {isAdminOrQa ? (
-                  <div className="pt-3 flex items-center gap-3">
+                  <div className="pt-2 flex items-center gap-3">
                     {deviation.status !== 'CLOSED' ? (
                       <button
+                        type="button"
+                        disabled={isSubmitting || hasUnverifiedCapas}
                         onClick={() => handleUpdateStatus('CLOSED')}
-                        className="px-6 py-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold flex items-center gap-2 shadow-md shadow-emerald-600/20 cursor-pointer"
+                        className="px-6 py-3 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 disabled:cursor-not-allowed text-white rounded-xl font-bold flex items-center gap-2 cursor-pointer"
                       >
                         <CheckCircle2 className="w-5 h-5" />
                         <span>Verifikasi & Tutup Laporan Deviasi (Close Deviation)</span>

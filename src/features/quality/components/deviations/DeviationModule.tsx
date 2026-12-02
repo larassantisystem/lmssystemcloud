@@ -53,41 +53,52 @@ export const DeviationModule: React.FC<DeviationModuleProps> = ({ currentUser })
     closed: deviations.filter((d) => d.status === 'CLOSED').length,
   };
 
+  const openCentralCapa = () => {
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('navigate-to-module', { detail: { tab: 'capa' } }));
+    }
+  };
+
   return (
     <div className="space-y-6">
       {/* Header Banner */}
-      <div className="bg-white p-6 rounded-3xl border border-slate-200/90 shadow-2xs">
+      <div className="bg-white p-6 rounded-2xl border border-slate-200">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="flex items-center gap-3.5">
-            <div className="w-12 h-12 rounded-2xl bg-orange-600 text-white flex items-center justify-center shadow-md shadow-orange-600/20 shrink-0">
-              <ShieldAlert className="w-6 h-6" />
+            <div className="w-11 h-11 rounded-xl bg-orange-600 text-white flex items-center justify-center shrink-0">
+              <ShieldAlert className="w-5 h-5" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
-                <h1 className="text-lg sm:text-xl font-black text-slate-900">
-                  Manajemen Deviasi & CAPA CPKB
-                </h1>
-                <span className="px-2.5 py-0.5 rounded-full bg-orange-50 text-orange-700 border border-orange-200 text-[10px] font-bold">
-                  Lintas Departemen Aktif
-                </span>
-              </div>
+              <h1 className="text-lg sm:text-xl font-bold text-slate-900">
+                Pelaporan & Investigasi Deviasi CPKB
+              </h1>
               <p className="text-xs text-slate-500 mt-0.5">
-                Pencatatan penyimpangan mutu, kajian lintas departemen, analisis akar masalah (Root Cause), dan tindakan CAPA.
+                Form pencatatan penyimpangan mutu, kajian lintas departemen, dan analisis akar masalah (Root Cause). Eksekusi & verifikasi tindakan CAPA dikelola terpusat di Menu CAPA.
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2">
             <button
+              type="button"
               onClick={loadData}
               title="Muat Ulang"
-              className="p-2.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-500 hover:text-slate-900 transition-colors cursor-pointer"
+              className="p-2 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-500 hover:text-slate-900 transition-colors cursor-pointer"
             >
               <RefreshCw className="w-4 h-4" />
             </button>
             <button
+              type="button"
+              onClick={openCentralCapa}
+              className="px-3.5 py-2 border border-slate-200 bg-white hover:bg-slate-50 text-slate-800 rounded-lg text-xs font-semibold transition-colors cursor-pointer flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <Wrench className="w-3.5 h-3.5 text-slate-600" />
+              <span>Buka Kontrol CAPA</span>
+            </button>
+            <button
+              type="button"
               onClick={() => setIsCreateOpen(true)}
-              className="px-4 py-2.5 bg-orange-600 hover:bg-orange-700 text-white rounded-xl text-xs font-bold shadow-md shadow-orange-600/20 transition-all cursor-pointer flex items-center gap-2"
+              className="px-4 py-2 bg-orange-600 hover:bg-orange-700 text-white rounded-lg text-xs font-semibold transition-colors cursor-pointer flex items-center gap-1.5 whitespace-nowrap"
             >
               <Plus className="w-4 h-4" />
               <span>Buat Laporan Deviasi</span>
@@ -96,10 +107,10 @@ export const DeviationModule: React.FC<DeviationModuleProps> = ({ currentUser })
         </div>
 
         {/* Stats Grid */}
-        <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 mt-6 pt-6 border-t border-slate-100">
-          <div className="bg-slate-50 p-3.5 rounded-2xl border border-slate-200">
-            <span className="text-[10px] uppercase font-bold text-slate-400 block">Total Deviasi</span>
-            <span className="text-lg font-black text-slate-900 mt-0.5 block">{stats.total}</span>
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 mt-5 pt-5 border-t border-slate-100">
+          <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200">
+            <span className="text-[11px] font-medium text-slate-500 block">Total Deviasi</span>
+            <span className="text-lg font-bold text-slate-900 mt-0.5 block tabular-nums">{stats.total}</span>
           </div>
           <div className="bg-slate-50 p-3.5 rounded-2xl border border-slate-200">
             <span className="text-[10px] uppercase font-bold text-slate-500 block">Draft / Open</span>

@@ -9,6 +9,7 @@ export type Department =
   | 'admin'
   | 'production'
   | 'deviations'
+  | 'capa'
   | 'complaints';
 
 export type Role = 

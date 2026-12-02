@@ -435,24 +435,81 @@ export default async function handler(req: any, res: any) {
       if (!sql) {
         return res.status(400).json({ error: 'Missing SQL query' });
       }
-      const queryRes = await executeD1Query(sql, params);
-      return res.status(200).json({
-        success: true,
-        results: queryRes.results,
-        meta: queryRes.meta,
-      });
+
+      const knownGrnColumnTypes: Record<string, string> = {
+        coa_drive_file_id: 'TEXT',
+        coa_drive_view_link: 'TEXT',
+        msds_attachment: 'TEXT',
+        halal_attachment: 'TEXT',
+        expiry_date: 'TEXT',
+        po_number: "TEXT DEFAULT '-'",
+        batch_number: "TEXT DEFAULT '-'",
+        current_quantity: 'REAL DEFAULT 0',
+        received_by_nik: 'TEXT',
+        revert_reason: 'TEXT',
+        reverted_by: 'TEXT',
+        reverted_at: 'TEXT',
+        actual_sample_size: 'REAL',
+        actual_sample_unit: 'TEXT',
+        sampled_containers: 'TEXT',
+        sampled_by: 'TEXT',
+        sampling_date_time: 'TEXT',
+      };
+
+      const fixedCols = new Set<string>();
+      let lastErr: any = null;
+
+      for (let attempt = 0; attempt < 6; attempt++) {
+        try {
+          const queryRes = await executeD1Query(sql, params);
+          return res.status(200).json({
+            success: true,
+            results: queryRes.results,
+            meta: queryRes.meta,
+          });
+        } catch (err: any) {
+          lastErr = err;
+          const errMsg = String(err?.message || '');
+          const missingColMatch =
+            errMsg.match(/table\s+warehouse_grn\s+has no column named\s+['"]?([a-zA-Z0-9_]+)['"]?/i) ||
+            (sql.toLowerCase().includes('warehouse_grn') ? errMsg.match(/no such column:\s*['"]?([a-zA-Z0-9_]+)['"]?/i) : null);
+
+          const missingCol = missingColMatch?.[1];
+          if (missingCol && knownGrnColumnTypes[missingCol] && !fixedCols.has(missingCol)) {
+            fixedCols.add(missingCol);
+            try {
+              await executeD1Query(`ALTER TABLE warehouse_grn ADD COLUMN ${missingCol} ${knownGrnColumnTypes[missingCol]};`);
+            } catch {
+              // Ignore if concurrently added
+            }
+            continue;
+          }
+          throw err;
+        }
+      }
+
+      throw lastErr;
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Error executing query on Cloudflare D1' });
     }
   }
 
-  // 4. COMPLAINTS & PROFILES CONVENIENCE ENDPOINTS
+  // 4. COMPLAINTS, CAPA & PROFILES CONVENIENCE ENDPOINTS
   if (pathname === '/api/complaints' && method === 'GET') {
     try {
       const { results } = await executeD1Query('SELECT * FROM quality_complaints ORDER BY created_at DESC');
       return res.status(200).json({ data: results });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Failed to load complaints' });
+    }
+  }
+
+  if (pathname === '/api/capa' && method === 'GET') {
+    try {
+      const { results } = await executeD1Query('SELECT * FROM capa_actions ORDER BY due_date ASC, created_at DESC');
+      return res.status(200).json({ data: results });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to load CAPA actions' });
     }
   }
 

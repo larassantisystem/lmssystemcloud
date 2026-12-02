@@ -9,8 +9,8 @@ export function canAccessModule(user: UserProfile | null, targetModule: Departme
   // 1. Super Admin memiliki akses ke seluruh modul sistem
   if (user.role === 'admin') return true;
 
-  // 1b. Modul Deviasi & CAPA terbuka untuk seluruh departemen/user (pelaporan & penanganan deviasi)
-  if (targetModule === 'deviations') return true;
+  // 1b. Modul Pelaporan Deviasi & Kontrol CAPA terbuka untuk seluruh departemen/user
+  if (targetModule === 'deviations' || targetModule === 'capa') return true;
 
   // 1c. Modul Complaint Handling terbuka untuk Sales, Quality, Management, Admin, serta Produksi/Warehouse/RnD (untuk Review Lintas Divisi)
   if (
@@ -57,8 +57,8 @@ export function getModuleAccessLevel(
   if (!user) return 'none';
   if (user.role === 'admin') return 'write';
 
-  // Modul Deviasi & CAPA: seluruh user dapat menulis / membuat deviasi
-  if (targetModule === 'deviations') return 'write';
+  // Modul Pelaporan Deviasi & Kontrol CAPA: seluruh user dapat mengakses (eksekusi & verifikasi CAPA diatur per peran)
+  if (targetModule === 'deviations' || targetModule === 'capa') return 'write';
 
   // Modul Complaint Handling: Sales, Quality, serta Produksi/Warehouse/RnD dapat berkolaborasi sesuai peran
   if (targetModule === 'complaints') {

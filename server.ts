@@ -642,6 +642,8 @@ const tableDefinitions: Record<string, { col: string; type: string }[]> = {
     { col: 'seal_condition', type: 'TEXT' },
     { col: 'packaging_condition', type: 'TEXT' },
     { col: 'coa_attachment', type: 'TEXT' },
+    { col: 'coa_drive_file_id', type: 'TEXT' },
+    { col: 'coa_drive_view_link', type: 'TEXT' },
     { col: 'msds_attachment', type: 'TEXT' },
     { col: 'halal_attachment', type: 'TEXT' },
     { col: 'received_by', type: "TEXT DEFAULT 'Staf Gudang'" },
@@ -807,6 +809,35 @@ const tableDefinitions: Record<string, { col: string; type: string }[]> = {
     { col: 'approved_by_nik', type: 'TEXT' },
     { col: 'approved_by_name', type: 'TEXT' },
     { col: 'closed_at', type: 'TEXT' },
+  ],
+  capa_actions: [
+    { col: 'capa_number', type: 'TEXT' },
+    { col: 'source_type', type: "TEXT DEFAULT 'DIRECT'" },
+    { col: 'source_id', type: 'TEXT' },
+    { col: 'source_number', type: 'TEXT' },
+    { col: 'source_title', type: 'TEXT' },
+    { col: 'action_type', type: "TEXT DEFAULT 'CORRECTIVE'" },
+    { col: 'severity', type: "TEXT DEFAULT 'MAJOR'" },
+    { col: 'title', type: 'TEXT' },
+    { col: 'description', type: 'TEXT' },
+    { col: 'root_cause_summary', type: 'TEXT' },
+    { col: 'department', type: "TEXT DEFAULT 'production'" },
+    { col: 'assignee_nik', type: 'TEXT' },
+    { col: 'assignee_name', type: 'TEXT' },
+    { col: 'due_date', type: 'TEXT' },
+    { col: 'status', type: "TEXT DEFAULT 'OPEN'" },
+    { col: 'progress_notes', type: 'TEXT' },
+    { col: 'completion_notes', type: 'TEXT' },
+    { col: 'evidence_files_json', type: "TEXT DEFAULT '[]'" },
+    { col: 'rejection_reason', type: 'TEXT' },
+    { col: 'revision_count', type: 'INTEGER DEFAULT 0' },
+    { col: 'effectiveness_notes', type: 'TEXT' },
+    { col: 'verified_by_nik', type: 'TEXT' },
+    { col: 'verified_by_name', type: 'TEXT' },
+    { col: 'verified_at', type: 'TEXT' },
+    { col: 'completed_at', type: 'TEXT' },
+    { col: 'created_by_nik', type: 'TEXT' },
+    { col: 'created_by_name', type: 'TEXT' },
   ],
 };
 
@@ -998,6 +1029,43 @@ async function autoMigrateDatabase() {
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
       updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     );`,
+    `CREATE TABLE IF NOT EXISTS capa_actions (
+      id TEXT PRIMARY KEY,
+      capa_number TEXT UNIQUE NOT NULL,
+      source_type TEXT NOT NULL DEFAULT 'DIRECT',
+      source_id TEXT,
+      source_number TEXT,
+      source_title TEXT,
+      action_type TEXT NOT NULL DEFAULT 'CORRECTIVE',
+      severity TEXT NOT NULL DEFAULT 'MAJOR',
+      title TEXT NOT NULL,
+      description TEXT NOT NULL,
+      root_cause_summary TEXT,
+      department TEXT NOT NULL DEFAULT 'production',
+      assignee_nik TEXT NOT NULL,
+      assignee_name TEXT NOT NULL,
+      due_date TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'OPEN',
+      progress_notes TEXT,
+      completion_notes TEXT,
+      evidence_files_json TEXT DEFAULT '[]',
+      rejection_reason TEXT,
+      revision_count INTEGER DEFAULT 0,
+      effectiveness_notes TEXT,
+      verified_by_nik TEXT,
+      verified_by_name TEXT,
+      verified_at TEXT,
+      completed_at TEXT,
+      created_by_nik TEXT,
+      created_by_name TEXT,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );`,
+    `CREATE INDEX IF NOT EXISTS idx_capa_number ON capa_actions(capa_number);`,
+    `CREATE INDEX IF NOT EXISTS idx_capa_source ON capa_actions(source_type, source_id);`,
+    `CREATE INDEX IF NOT EXISTS idx_capa_status ON capa_actions(status);`,
+    `CREATE INDEX IF NOT EXISTS idx_capa_assignee_nik ON capa_actions(assignee_nik);`,
+    `CREATE INDEX IF NOT EXISTS idx_capa_due_date ON capa_actions(due_date);`,
   ];
 
   for (const sql of createStatements) {
@@ -1455,6 +1523,7 @@ const KNOWN_SUPABASE_TABLES = [
   'qc_inspection_reports',
   'deviations',
   'quality_complaints',
+  'capa_actions',
   'stock_movements',
 ];
 
@@ -1535,6 +1604,11 @@ const TABLE_ALIASES: Record<string, string[]> = {
     'quality_complaints',
     'complaints',
     'keluhan',
+  ],
+  capa_actions: [
+    'capa_actions',
+    'capa',
+    'corrective_preventive_actions',
   ],
   stock_movements: [
     'stock_movements',
@@ -2612,6 +2686,9 @@ app.get('/api/grn', async (req: Request, res: Response) => {
       'container_count',
       'container_type',
       'qc_status',
+      'coa_attachment',
+      'coa_drive_file_id',
+      'coa_drive_view_link',
       'notes',
       'created_at',
     ].join(', ');
@@ -2645,10 +2722,11 @@ app.post('/api/grn', async (req: Request, res: Response) => {
         expiration_date, expiry_date, retest_date, quantity_received, current_quantity,
         unit, container_count, container_type, storage_location, storage_conditions,
         qc_status, qc_parameters_count, seal_condition, packaging_condition,
-        coa_attachment, received_by, notes, revert_reason, reverted_by, reverted_at,
+        coa_attachment, coa_drive_file_id, coa_drive_view_link,
+        received_by, notes, revert_reason, reverted_by, reverted_at,
         actual_sample_size, actual_sample_unit, sampled_containers, sampled_by, sampling_date_time
       ) VALUES (
-        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
       )
     `;
     const yr = new Date().getFullYear();
@@ -2672,6 +2750,7 @@ app.post('/api/grn', async (req: Request, res: Response) => {
       b.storage_conditions || b.storageConditions || null, b.qc_status || b.qcStatus || 'QUARANTINE',
       Number(b.qc_parameters_count ?? b.qcParametersCount ?? 0), b.seal_condition || b.sealCondition || null,
       b.packaging_condition || b.packagingCondition || null, b.coa_attachment || b.coaAttachment || null,
+      b.coa_drive_file_id || b.coaDriveFileId || null, b.coa_drive_view_link || b.coaDriveViewLink || null,
       b.received_by || b.receivedBy || 'Staf Gudang', b.notes || null, b.revert_reason || b.revertReason || null,
       b.reverted_by || b.revertedBy || null, b.reverted_at || b.revertedAt || null,
       b.actual_sample_size || b.actualSampleSize || null, b.actual_sample_unit || b.actualSampleUnit || null,
@@ -2711,6 +2790,12 @@ app.patch('/api/grn', async (req: Request, res: Response) => {
       sampled_by: 'sampled_by',
       samplingDateTime: 'sampling_date_time',
       sampling_date_time: 'sampling_date_time',
+      coaAttachment: 'coa_attachment',
+      coa_attachment: 'coa_attachment',
+      coaDriveFileId: 'coa_drive_file_id',
+      coa_drive_file_id: 'coa_drive_file_id',
+      coaDriveViewLink: 'coa_drive_view_link',
+      coa_drive_view_link: 'coa_drive_view_link',
     };
 
     for (const [key, val] of Object.entries(fields)) {
@@ -3015,6 +3100,16 @@ app.get('/api/deviations', async (req: Request, res: Response) => {
 app.get('/api/complaints', async (req: Request, res: Response) => {
   try {
     const { results } = await executeD1Query('SELECT * FROM quality_complaints ORDER BY created_at DESC');
+    res.json({ data: results });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// CENTRALIZED CAPA CONTROL CENTER
+app.get('/api/capa', async (req: Request, res: Response) => {
+  try {
+    const { results } = await executeD1Query('SELECT * FROM capa_actions ORDER BY due_date ASC, created_at DESC');
     res.json({ data: results });
   } catch (err: any) {
     res.status(500).json({ error: err.message });

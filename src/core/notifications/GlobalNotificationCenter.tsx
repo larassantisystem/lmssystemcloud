@@ -111,6 +111,15 @@ export const GlobalNotificationCenter: React.FC<GlobalNotificationCenterProps> =
     if (userProfile.department === notificationDept) {
       return true;
     }
+    // Global CAPA summary visible to QA, Management, Admin, and department Managers/Supervisors
+    if (
+      notificationDept === 'capa' &&
+      (userProfile.department === 'quality' ||
+        userProfile.role === 'manager' ||
+        userProfile.role === 'supervisor')
+    ) {
+      return true;
+    }
     // Check specific permissions/silo bypasses
     if (userProfile.specificAccess?.some((p) => p.moduleId === notificationDept)) {
       return true;
@@ -133,6 +142,7 @@ export const GlobalNotificationCenter: React.FC<GlobalNotificationCenterProps> =
     rnd: allowedNotifications.filter((n) => n.department === 'rnd' && !n.isRead).length,
     admin: allowedNotifications.filter((n) => n.department === 'admin' && !n.isRead).length,
     complaints: allowedNotifications.filter((n) => n.department === 'complaints' && !n.isRead).length,
+    capa: allowedNotifications.filter((n) => n.department === 'capa' && !n.isRead).length,
   };
 
   const handleMarkAllRead = () => {
@@ -304,6 +314,23 @@ export const GlobalNotificationCenter: React.FC<GlobalNotificationCenterProps> =
                     {dynamicCounts.complaints}
                   </span>
                 )}
+              </button>
+            )}
+
+            {dynamicCounts.capa > 0 && (
+              <button
+                type="button"
+                onClick={() => setSelectedFilter('capa')}
+                className={`px-2 py-1 rounded-lg font-bold transition-all shrink-0 cursor-pointer flex items-center gap-1 ${
+                  selectedFilter === 'capa'
+                    ? 'bg-blue-700 text-white shadow-2xs'
+                    : 'text-slate-600 hover:bg-blue-100'
+                }`}
+              >
+                <span>CAPA</span>
+                <span className="w-4 h-4 rounded-full bg-blue-500 text-white flex items-center justify-center text-[9px] font-bold">
+                  {dynamicCounts.capa}
+                </span>
               </button>
             )}
 

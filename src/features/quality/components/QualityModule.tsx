@@ -48,6 +48,7 @@ import { IpcAnalysisModal } from './IpcAnalysisModal';
 import { IpcInspectionReportPdfModal } from './IpcInspectionReportPdfModal';
 import { IpcStatusLabelModal } from './IpcStatusLabelModal';
 import { DeviationModule } from './deviations/DeviationModule';
+import { CapaControlModule } from './capa/CapaControlModule';
 import { ComplaintModule } from './complaints/ComplaintModule';
 import { ipcBulkService, IpcAuditResult } from '../services/ipcBulkService';
 import { warehouseService } from '../../warehouse/warehouseService';
@@ -1245,9 +1246,9 @@ export const QualityModule: React.FC<QualityModuleProps> = ({ subTab = 'queue' }
               {currentTab === 'retained' && <><Package className="w-3.5 h-3.5 text-teal-700" /> 3.1 Retained Sample</>}
               {currentTab === 'stability' && <><CalendarDays className="w-3.5 h-3.5 text-purple-700" /> 3.2 Stability Study</>}
               {currentTab === 'sop' && <><FileText className="w-3.5 h-3.5 text-slate-700" /> 4.1 Daftar SOP Aktif</>}
-              {currentTab === 'capa' && <><ClipboardList className="w-3.5 h-3.5 text-rose-600" /> 4.2 Riwayat Deviasi & CAPA</>}
-              {currentTab === 'complaints' && <><Info className="w-3.5 h-3.5 text-blue-600" /> 4.3 Complaint Handling</>}
-              {currentTab === 'deviations' && <><ShieldAlert className="w-3.5 h-3.5 text-orange-600" /> 4.4 Manajemen Deviasi & CAPA</>}
+              {currentTab === 'deviations' && <><ShieldAlert className="w-3.5 h-3.5 text-orange-600" /> 4.2 Pelaporan Deviasi</>}
+              {currentTab === 'capa' && <><ClipboardList className="w-3.5 h-3.5 text-blue-600" /> 4.3 Kontrol CAPA</>}
+              {currentTab === 'complaints' && <><Info className="w-3.5 h-3.5 text-rose-600" /> 4.4 Complaint Handling</>}
             </h3>
             <p className="text-[10px] text-slate-500 font-semibold mt-0.5">
               {currentTab === 'queue' && 'Sampling bahan masuk menggunakan rumus CPKB n = 1 + sqrt(N) wadah.'}
@@ -1260,15 +1261,15 @@ export const QualityModule: React.FC<QualityModuleProps> = ({ subTab = 'queue' }
               {currentTab === 'retained' && 'Penyimpanan contoh pertinggal bahan baku, bahan kemas, produk jadi untuk jaminan mutu CPKB.'}
               {currentTab === 'stability' && 'Monitoring stabilitas organoleptik, pH, viskositas produk jadi di climate chamber.'}
               {currentTab === 'sop' && 'Daftar dokumen standar prosedur operasional pengujian aktif laboratorium QC.'}
-              {currentTab === 'capa' && 'Sistem pelaporan penyimpangan, ketidaksesuaian kritis/minor, dan tindakan korektif preventif.'}
+              {currentTab === 'deviations' && 'Form pelaporan penyimpangan mutu lintas departemen, kajian dampak, dan analisis root cause.'}
+              {currentTab === 'capa' && 'Daftar terpusat tindakan perbaikan (Corrective) dan pencegahan (Preventive) dari Deviasi & Keluhan.'}
               {currentTab === 'complaints' && 'Registrasi laporan keluhan konsumen dan pengujian retained sample investigasi.'}
-              {currentTab === 'deviations' && 'Sistem pelaporan penyimpangan mutu lintas departemen, analisis root cause, dan tindakan korektif preventif CAPA.'}
             </p>
           </div>
 
           <div className="flex items-center gap-2 w-full sm:w-auto justify-end">
             {/* Contextual Search */}
-            {['queue', 'testing', 'approval', 'archive', 'retained', 'sop', 'capa', 'complaints'].includes(currentTab) && (
+            {['queue', 'testing', 'approval', 'archive', 'retained', 'sop', 'complaints'].includes(currentTab) && (
               <div className="relative w-full sm:w-auto">
                 <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
                 <input
@@ -3117,197 +3118,18 @@ export const QualityModule: React.FC<QualityModuleProps> = ({ subTab = 'queue' }
           </div>
         )}
 
-        {/* TAB 4.2: Riwayat Deviasi & CAPA */}
+        {/* TAB 4.3: Kontrol CAPA Terpusat */}
         {currentTab === 'capa' && (
-          <div className="p-4 space-y-4">
-            <div className="flex items-center justify-between">
-              <div>
-                <h4 className="font-bold text-slate-800 text-sm">Register Deviasi Pabrik & CAPA</h4>
-                <p className="text-[10px] text-slate-500">Tindakan perbaikan segera (Correction) dan tindakan pencegahan berulang (Preventive Action) untuk pemenuhan sertifikasi GMP.</p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowCapaForm(!showCapaForm)}
-                className="bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold px-3 py-1.5 rounded-xl transition-all flex items-center gap-1.5 cursor-pointer shadow-xs"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Laporkan Deviasi</span>
-              </button>
-            </div>
-
-            {/* Form CAPA */}
-            {showCapaForm && (
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  const added: CapaRecord = {
-                    id: `CAPA-2026-${Date.now().toString().slice(-3)}`,
-                    devNumber: newCapa.devNumber || 'DEV/PROD/2609-01',
-                    source: newCapa.source || 'Deviasi Produksi',
-                    description: newCapa.description || '',
-                    severity: newCapa.severity as any,
-                    rootCause: newCapa.rootCause || 'Sedang diinvestigasi',
-                    correctiveAction: newCapa.correctiveAction || 'Koreksi langsung area terimbas',
-                    preventiveAction: newCapa.preventiveAction || 'Penyusunan ulang SOP / Training staf terkait',
-                    status: 'OPEN',
-                    targetDate: newCapa.targetDate || '2026-09-15',
-                  };
-                  setCapaRecords([added, ...capaRecords]);
-                  setShowCapaForm(false);
-                  setNewCapa({ devNumber: '', source: 'Deviasi Produksi', description: '', severity: 'MINOR', rootCause: '', correctiveAction: '', preventiveAction: '', status: 'OPEN', targetDate: '2026-09-15' });
-                }}
-                className="bg-slate-50 p-4 rounded-xl border border-slate-200 grid grid-cols-1 sm:grid-cols-2 gap-3 animate-in fade-in duration-150"
-              >
-                <div className="space-y-1">
-                  <label className="text-[10px] font-bold text-slate-600 block">No. Register Deviasi</label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="Contoh: DEV/PROD/2609-02"
-                    value={newCapa.devNumber}
-                    onChange={(e) => setNewCapa({ ...newCapa, devNumber: e.target.value })}
-                    className="w-full bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs text-slate-800 focus:ring-1 focus:ring-rose-500"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-[10px] font-bold text-slate-600 block">Tingkat Keparahan (Severity)</label>
-                  <select
-                    value={newCapa.severity}
-                    onChange={(e) => setNewCapa({ ...newCapa, severity: e.target.value as any })}
-                    className="w-full bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs text-slate-800 focus:ring-1 focus:ring-rose-500"
-                  >
-                    <option value="MINOR">MINOR (Berdampak rendah pada sistem mutu)</option>
-                    <option value="MAJOR">MAJOR (Berdampak sedang pada parameter proses)</option>
-                    <option value="CRITICAL">CRITICAL (Mempengaruhi keamanan & mutu produk akhir)</option>
-                  </select>
-                </div>
-                <div className="sm:col-span-2 space-y-1">
-                  <label className="text-[10px] font-bold text-slate-600 block">Deskripsi Kerusakan / Temuan Deviasi</label>
-                  <textarea
-                    required
-                    placeholder="Contoh: Terjadi kebocoran pipa suplai purified water..."
-                    value={newCapa.description}
-                    onChange={(e) => setNewCapa({ ...newCapa, description: e.target.value })}
-                    className="w-full bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs text-slate-800 focus:ring-1 focus:ring-rose-500 h-16 resize-none"
-                  />
-                </div>
-                <div className="sm:col-span-2 space-y-1">
-                  <label className="text-[10px] font-bold text-slate-600 block">Root Cause Analysis (RCA / 5 Whys)</label>
-                  <textarea
-                    required
-                    placeholder="Mengapa pipa bocor? Karena tekanan AC overload akibat katup tersumbat..."
-                    value={newCapa.rootCause}
-                    onChange={(e) => setNewCapa({ ...newCapa, rootCause: e.target.value })}
-                    className="w-full bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs text-slate-800 focus:ring-1 focus:ring-rose-500 h-16 resize-none"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-[10px] font-bold text-slate-600 block">Tindakan Koreksi (Corrective Action)</label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="Contoh: Menghentikan pipa sementara, mengelas pipa rusak"
-                    value={newCapa.correctiveAction}
-                    onChange={(e) => setNewCapa({ ...newCapa, correctiveAction: e.target.value })}
-                    className="w-full bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs text-slate-800 focus:ring-1 focus:ring-rose-500"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-[10px] font-bold text-slate-600 block">Tindakan Pencegahan (Preventive Action)</label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="Contoh: Menambahkan pressure sensor otomatis pada pipa"
-                    value={newCapa.preventiveAction}
-                    onChange={(e) => setNewCapa({ ...newCapa, preventiveAction: e.target.value })}
-                    className="w-full bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs text-slate-800 focus:ring-1 focus:ring-rose-500"
-                  />
-                </div>
-                <div className="sm:col-span-2 flex justify-end gap-2 pt-2">
-                  <button
-                    type="button"
-                    onClick={() => setShowCapaForm(false)}
-                    className="border border-slate-200 text-slate-600 hover:bg-slate-100 text-xs font-bold px-3 py-1.5 rounded-lg"
-                  >
-                    Batal
-                  </button>
-                  <button
-                    type="submit"
-                    className="bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold px-4 py-1.5 rounded-lg"
-                  >
-                    Simpan Laporan CAPA
-                  </button>
-                </div>
-              </form>
-            )}
-
-            {/* List CAPA Records */}
-            <div className="space-y-4">
-              {capaRecords
-                .filter(c => searchQuery === '' || c.devNumber.toLowerCase().includes(searchQuery.toLowerCase()) || c.description.toLowerCase().includes(searchQuery.toLowerCase()))
-                .map((c) => (
-                  <div
-                    key={c.id}
-                    className={`bg-white p-4 rounded-xl border border-slate-200 shadow-3xs space-y-3 relative overflow-hidden ${
-                      c.severity === 'CRITICAL'
-                        ? 'border-l-4 border-l-rose-500'
-                        : c.severity === 'MAJOR'
-                        ? 'border-l-4 border-l-amber-500'
-                        : 'border-l-4 border-l-slate-400'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-4 flex-wrap">
-                      <div className="flex items-center gap-2">
-                        <span className="bg-slate-100 text-slate-700 text-[10px] font-bold px-2 py-0.5 rounded-md">{c.id}</span>
-                        <span className="font-mono text-[10px] text-slate-500 font-bold">{c.devNumber}</span>
-                        <span
-                          className={`px-2 py-0.5 rounded-md text-[8px] font-extrabold ${
-                            c.severity === 'CRITICAL'
-                              ? 'bg-rose-100 text-rose-800'
-                              : c.severity === 'MAJOR'
-                              ? 'bg-amber-100 text-amber-800'
-                              : 'bg-slate-100 text-slate-700'
-                          }`}
-                        >
-                          {c.severity}
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <span className="text-[10px] text-slate-400 font-semibold">Tutup: {formatDateDDMMMYYYY(c.targetDate)}</span>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setCapaRecords(prev => prev.map(item => item.id === c.id ? { ...item, status: item.status === 'OPEN' ? 'CLOSED' : 'OPEN' } : item));
-                          }}
-                          className={`px-2 py-0.5 rounded-md text-[9px] font-black cursor-pointer transition-all ${
-                            c.status === 'CLOSED'
-                              ? 'bg-emerald-100 text-emerald-800'
-                              : 'bg-amber-100 text-amber-800 animate-pulse'
-                          }`}
-                        >
-                          {c.status === 'CLOSED' ? 'CLOSED (Selesai)' : 'OPEN (Berjalan)'}
-                        </button>
-                      </div>
-                    </div>
-                    <div className="space-y-1.5">
-                      <p className="text-xs text-slate-800 font-bold leading-snug">{c.description}</p>
-                      <div className="bg-slate-50/50 p-2.5 rounded-lg border border-slate-100 text-[11px] grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        <div className="space-y-0.5">
-                          <span className="text-[9px] font-bold text-slate-400 uppercase">Akar Masalah (RCA):</span>
-                          <p className="text-slate-600 font-medium leading-relaxed italic">{c.rootCause}</p>
-                        </div>
-                        <div className="space-y-0.5">
-                          <span className="text-[9px] font-bold text-slate-400 uppercase">Tindakan CAPA:</span>
-                          <p className="text-slate-700 font-semibold leading-relaxed">
-                            <span className="text-rose-600">Koreksi:</span> {c.correctiveAction} <br />
-                            <span className="text-emerald-700">Pencegahan:</span> {c.preventiveAction}
-                          </p>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                ))}
-            </div>
+          <div className="p-4">
+            <CapaControlModule
+              currentUser={{
+                nik: user?.nik || 'QC-STAFF',
+                name: user?.name || 'Staff QA/QC',
+                role: user?.role || 'staff',
+                department: user?.department || 'quality',
+              }}
+              onNavigateSource={(src) => setCurrentTab(src === 'DEVIATION' ? 'deviations' : 'complaints')}
+            />
           </div>
         )}
 

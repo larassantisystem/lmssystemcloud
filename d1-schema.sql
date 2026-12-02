@@ -36,6 +36,8 @@ CREATE TABLE IF NOT EXISTS warehouse_grn (
   seal_condition TEXT,
   packaging_condition TEXT,
   coa_attachment TEXT,
+  coa_drive_file_id TEXT,
+  coa_drive_view_link TEXT,
   msds_attachment TEXT,
   halal_attachment TEXT,
   received_by TEXT DEFAULT 'Staf Gudang',
@@ -420,3 +422,42 @@ CREATE INDEX IF NOT EXISTS idx_complaints_status ON quality_complaints(status);
 CREATE INDEX IF NOT EXISTS idx_complaints_source ON quality_complaints(source_type);
 CREATE INDEX IF NOT EXISTS idx_complaints_created ON quality_complaints(created_at DESC);
 
+-- 14. PUSAT KONTROL CAPA TERPUSAT (CORRECTIVE & PREVENTIVE ACTION)
+CREATE TABLE IF NOT EXISTS capa_actions (
+  id TEXT PRIMARY KEY,
+  capa_number TEXT UNIQUE NOT NULL,
+  source_type TEXT NOT NULL DEFAULT 'DIRECT', -- 'DEVIATION' | 'COMPLAINT' | 'DIRECT'
+  source_id TEXT,
+  source_number TEXT,
+  source_title TEXT,
+  action_type TEXT NOT NULL DEFAULT 'CORRECTIVE', -- 'CORRECTIVE' | 'PREVENTIVE'
+  severity TEXT NOT NULL DEFAULT 'MAJOR', -- 'MINOR' | 'MAJOR' | 'CRITICAL'
+  title TEXT NOT NULL,
+  description TEXT NOT NULL,
+  root_cause_summary TEXT,
+  department TEXT NOT NULL DEFAULT 'production',
+  assignee_nik TEXT NOT NULL,
+  assignee_name TEXT NOT NULL,
+  due_date TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'OPEN', -- 'OPEN' | 'IN_PROGRESS' | 'COMPLETED' | 'VERIFIED'
+  progress_notes TEXT,
+  completion_notes TEXT,
+  evidence_files_json TEXT DEFAULT '[]',
+  rejection_reason TEXT,
+  revision_count INTEGER DEFAULT 0,
+  effectiveness_notes TEXT,
+  verified_by_nik TEXT,
+  verified_by_name TEXT,
+  verified_at TEXT,
+  completed_at TEXT,
+  created_by_nik TEXT,
+  created_by_name TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_capa_number ON capa_actions(capa_number);
+CREATE INDEX IF NOT EXISTS idx_capa_source ON capa_actions(source_type, source_id);
+CREATE INDEX IF NOT EXISTS idx_capa_status ON capa_actions(status);
+CREATE INDEX IF NOT EXISTS idx_capa_assignee_nik ON capa_actions(assignee_nik);
+CREATE INDEX IF NOT EXISTS idx_capa_due_date ON capa_actions(due_date);

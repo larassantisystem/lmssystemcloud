@@ -5,6 +5,8 @@ import { stockService } from '../../features/warehouse/stockService';
 import { formulaService } from '../../features/rnd/formula/formulaService';
 import { complaintService } from '../../features/quality/services/complaintService';
 import { isComplaintOverdue } from '../../features/quality/types/complaintTypes';
+import { capaService } from '../../features/quality/services/capaService';
+import { getCapaOverdueDays } from '../../features/quality/types/capaTypes';
 
 export interface DepartmentNotificationItem {
   id: string;
@@ -30,6 +32,7 @@ export interface DepartmentNotificationCounts {
   rnd: number;
   admin: number;
   complaints?: number;
+  capa?: number;
 }
 
 let inMemoryReadNotificationIds: string[] = [];
@@ -56,12 +59,13 @@ export const departmentNotificationService = {
 
     try {
       // 1. Fetch system state in parallel (hemat egress: tidak perlu query stockLots lengkap)
-      const [qcReports, grnRecords, qcEventNotifs, formulations, complaintsList] = await Promise.all([
+      const [qcReports, grnRecords, qcEventNotifs, formulations, complaintsList, capaList] = await Promise.all([
         qualityService.getReports().catch(() => []),
         warehouseService.getGrnRecords().catch(() => []),
         Promise.resolve(qualityService.getNotifications()),
         formulaService.getFormulations().catch(() => []),
         complaintService.getComplaints().catch(() => []),
+        capaService.getCapas().catch(() => []),
       ]);
 
       // --- 1. QC Broadcast & Event Notifications (e.g. QM Revert to Lab, Release, Reject) ---
@@ -361,6 +365,71 @@ export const departmentNotificationService = {
             });
         });
       }
+
+      // --- 10. Centralized CAPA Control Center Notifications (PIC, Overdue, QA Verification) ---
+      const activeCapas = (capaList || []).filter((c) => c.status !== 'VERIFIED');
+      if (activeCapas.length > 0) {
+        const overdueCapas = activeCapas.filter((c) => getCapaOverdueDays(c) > 0);
+        const waitingQaCapas = activeCapas.filter((c) => c.status === 'COMPLETED');
+
+        // Summary badge notification on CAPA module
+        items.push({
+          id: `capa-control-summary-${activeCapas.length}-${overdueCapas.length}-${waitingQaCapas.length}`,
+          department: 'capa',
+          title:
+            overdueCapas.length > 0
+              ? `ALERT CAPA TERLAMBAT: ${overdueCapas.length} Tindakan Lewat Tenggat`
+              : `${activeCapas.length} Tindakan CAPA Aktif Berjalan`,
+          message: `${overdueCapas.length} terlambat · ${waitingQaCapas.length} menunggu verifikasi QA · Klik untuk pantau Kontrol CAPA.`,
+          urgency: overdueCapas.length > 0 ? 'critical' : waitingQaCapas.length > 0 ? 'warning' : 'info',
+          timestamp: new Date().toISOString(),
+          isRead: readIds.includes(`capa-control-summary-${activeCapas.length}-${overdueCapas.length}-${waitingQaCapas.length}`),
+          actionLabel: 'Buka Kontrol CAPA',
+          linkTo: { tab: 'capa' },
+        });
+
+        // Per-item alerts routed to PIC department and QA verification
+        activeCapas.forEach((c) => {
+          const overdueDays = getCapaOverdueDays(c);
+          const picDept = (c.department || 'production') as Department;
+
+          if (c.status === 'OPEN' || c.status === 'IN_PROGRESS') {
+            const picNotifId = `capa-pic-${c.id}-${c.status}-${overdueDays > 0 ? 'od' : 'ok'}`;
+            items.push({
+              id: picNotifId,
+              department: picDept,
+              title:
+                overdueDays > 0
+                  ? `CAPA TERLAMBAT ${overdueDays} HARI (${c.capaNumber})`
+                  : c.rejectionReason
+                  ? `REVISI CAPA DARI QA (${c.capaNumber})`
+                  : `TUGAS CAPA PIC (${c.capaNumber}): ${c.assigneeName}`,
+              message: `${c.title} · Target selesai ${c.dueDate}${
+                c.rejectionReason ? ` · Catatan revisi QA: "${c.rejectionReason}"` : ''
+              }`,
+              urgency: overdueDays > 0 ? 'critical' : c.rejectionReason ? 'warning' : 'info',
+              timestamp: c.updatedAt || c.createdAt,
+              isRead: readIds.includes(picNotifId),
+              actionLabel: 'Kerjakan di Menu CAPA',
+              linkTo: { tab: 'capa' },
+            });
+          } else if (c.status === 'COMPLETED') {
+            const qaNotifId = `capa-qa-${c.id}-${c.completedAt || c.updatedAt}`;
+            items.push({
+              id: qaNotifId,
+              department: 'quality',
+              subTab: 'capa',
+              title: `VERIFIKASI QA CAPA (${c.capaNumber}): ${c.title}`,
+              message: `PIC ${c.assigneeName} telah menyelesaikan tindakan CAPA ini. Mohon verifikasi efektivitas & tutup CAPA.`,
+              urgency: overdueDays > 0 ? 'critical' : 'warning',
+              timestamp: c.completedAt || c.updatedAt,
+              isRead: readIds.includes(qaNotifId),
+              actionLabel: 'Verifikasi di Menu CAPA',
+              linkTo: { tab: 'capa' },
+            });
+          }
+        });
+      }
     } catch (err) {
       console.error('Error computing departmental notifications:', err);
     }
@@ -388,6 +457,13 @@ export const departmentNotificationService = {
         if (user.department === n.department) {
           return true;
         }
+        // Global CAPA summary visible to QA, Management, Admin, and department Managers/Supervisors
+        if (
+          n.department === 'capa' &&
+          (user.department === 'quality' || user.role === 'manager' || user.role === 'supervisor')
+        ) {
+          return true;
+        }
         // Specific access grant
         if (user.specificAccess?.some((p) => p.moduleId === n.department)) {
           return true;
@@ -409,6 +485,7 @@ export const departmentNotificationService = {
       rnd: unread.filter((n) => n.department === 'rnd').length,
       admin: unread.filter((n) => n.department === 'admin').length,
       complaints: unread.filter((n) => n.department === 'complaints').length,
+      capa: unread.filter((n) => n.department === 'capa').length,
     };
 
     return counts;

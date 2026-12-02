@@ -193,8 +193,11 @@ async function executeWithSchemaAdaptiveRetry(
 
     // Extract column name from error:
     // e.g. "Could not find the 'batch_number' column of 'warehouse_grn' in the schema cache"
+    // or SQLite/Cloudflare D1: "table warehouse_grn has no column named coa_drive_file_id: SQLITE_ERROR"
     const match =
       errMsg.match(/Could not find the ['"]([^'"]+)['"] column/i) ||
+      errMsg.match(/has no column named\s+['"]?([a-zA-Z0-9_]+)['"]?/i) ||
+      errMsg.match(/no such column:\s*['"]?([a-zA-Z0-9_]+)['"]?/i) ||
       errMsg.match(/column ['"]([^'"]+)['"]/i) ||
       errMsg.match(/['"]([^'"]+)['"] column/i);
 
@@ -586,7 +589,7 @@ export const warehouseService = {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ 
-              sql: 'SELECT id, grn_number, material_type, material_code, material_name, manufacturer, distributor, delivery_note_number, purchase_order_number, supplier_batch_number, batch_number, internal_lot_number, received_date, expiration_date, quantity_received, unit, container_count, container_type, qc_status, notes, created_at FROM warehouse_grn ORDER BY created_at DESC LIMIT 2000', 
+              sql: 'SELECT id, grn_number, material_type, material_code, material_name, manufacturer, distributor, delivery_note_number, purchase_order_number, supplier_batch_number, batch_number, internal_lot_number, received_date, expiration_date, quantity_received, unit, container_count, container_type, qc_status, coa_attachment, coa_drive_file_id, coa_drive_view_link, notes, created_at FROM warehouse_grn ORDER BY created_at DESC LIMIT 2000', 
               params: [] 
             })
           });
@@ -1158,6 +1161,12 @@ export const warehouseService = {
           sampled_by: updatedRecord.sampledBy || null,
           samplingDateTime: updatedRecord.samplingDateTime || null,
           sampling_date_time: updatedRecord.samplingDateTime || null,
+          coaAttachment: updatedRecord.coaAttachment || null,
+          coa_attachment: updatedRecord.coaAttachment || null,
+          coaDriveFileId: updatedRecord.coaDriveFileId || null,
+          coa_drive_file_id: updatedRecord.coaDriveFileId || null,
+          coaDriveViewLink: updatedRecord.coaDriveViewLink || null,
+          coa_drive_view_link: updatedRecord.coaDriveViewLink || null,
         }),
       }).catch(() => {});
     } catch {}

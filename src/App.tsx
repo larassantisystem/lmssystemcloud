@@ -13,6 +13,7 @@ import { WarehouseModule } from './features/warehouse/components/WarehouseModule
 import { QualityModule } from './features/quality/components/QualityModule';
 import { PublicCoaVerificationPage } from './features/quality/components/PublicCoaVerificationPage';
 import { DeviationModule } from './features/quality/components/deviations/DeviationModule';
+import { CapaControlModule } from './features/quality/components/capa/CapaControlModule';
 import { ComplaintModule } from './features/quality/components/complaints/ComplaintModule';
 import { PpicModule } from './features/ppic/PpicModule';
 import { authService } from './core/auth/authService';
@@ -52,6 +53,7 @@ const MainAppContent: React.FC = () => {
     | 'retained'
     | 'stability'
     | 'sop'
+    | 'deviations'
     | 'capa'
     | 'complaints'
   >('queue');
@@ -74,6 +76,23 @@ const MainAppContent: React.FC = () => {
       }
     }
   }, [isAuthenticated]);
+
+  // Cross-module navigation helper (e.g., from Deviation/Complaint -> Menu CAPA)
+  React.useEffect(() => {
+    const handleCrossNavigate = (e: Event) => {
+      const custom = e as CustomEvent<{ tab?: Department | 'dashboard'; subTab?: string }>;
+      const targetTab = custom.detail?.tab;
+      const targetSubTab = custom.detail?.subTab;
+      if (targetTab) {
+        setActiveTab(targetTab);
+      }
+      if (targetSubTab && targetTab === 'quality') {
+        setActiveQualitySubTab(targetSubTab as any);
+      }
+    };
+    window.addEventListener('navigate-to-module', handleCrossNavigate);
+    return () => window.removeEventListener('navigate-to-module', handleCrossNavigate);
+  }, []);
 
   // Jika diakses melalui scan QR Code label (?coa=...), langsung tampilkan sertifikat CoA resmi tanpa terhalang login
   if (scannedCoaQuery) {
@@ -218,6 +237,23 @@ const MainAppContent: React.FC = () => {
         </div>
       )}
 
+      {activeTab === 'capa' && (
+        <div className="max-w-7xl mx-auto space-y-4">
+          <CapaControlModule
+            currentUser={
+              user ||
+              authService.getCurrentUser() || {
+                nik: 'USER',
+                name: 'User',
+                role: 'staff',
+                department: 'production',
+              }
+            }
+            onNavigateSource={(src) => setActiveTab(src === 'DEVIATION' ? 'deviations' : 'complaints')}
+          />
+        </div>
+      )}
+
       {activeTab === 'complaints' && (
         <div className="max-w-7xl mx-auto space-y-4">
           <ComplaintModule
@@ -236,7 +272,7 @@ const MainAppContent: React.FC = () => {
         </div>
       )}
 
-      {activeTab !== 'rnd' && activeTab !== 'admin' && activeTab !== 'warehouse' && activeTab !== 'quality' && activeTab !== 'deviations' && activeTab !== 'complaints' && activeTab !== 'ppic' && activeTab !== 'dashboard' && (
+      {activeTab !== 'rnd' && activeTab !== 'admin' && activeTab !== 'warehouse' && activeTab !== 'quality' && activeTab !== 'deviations' && activeTab !== 'capa' && activeTab !== 'complaints' && activeTab !== 'ppic' && activeTab !== 'dashboard' && (
         <div className="max-w-4xl mx-auto py-16 text-center space-y-6">
           <div className="w-20 h-20 rounded-3xl bg-white border border-slate-200 flex items-center justify-center mx-auto shadow-xs text-slate-700">
             {activeTab === 'ppic' && <CalendarDays className="w-9 h-9 text-blue-700" />}

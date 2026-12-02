@@ -195,6 +195,7 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({
     sales: false,
     admin: false,
     deviations: false,
+    capa: false,
     complaints: false,
   });
 
@@ -296,18 +297,26 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({
           label: '📑 4. Document Control & Keluhan',
           subItems: [
             { id: 'sop', label: '4.1 Daftar SOP Aktif', icon: <FileText className="w-3.5 h-3.5 text-slate-700" /> },
-            { id: 'capa', label: '4.2 Riwayat Deviasi & CAPA', icon: <ClipboardList className="w-3.5 h-3.5 text-rose-600" /> },
-            { id: 'complaints', label: '4.3 Complaint Handling', icon: <Info className="w-3.5 h-3.5 text-blue-600" /> },
+            { id: 'deviations', label: '4.2 Pelaporan Deviasi', icon: <ShieldCheck className="w-3.5 h-3.5 text-orange-600" /> },
+            { id: 'capa', label: '4.3 Kontrol CAPA', icon: <ClipboardList className="w-3.5 h-3.5 text-blue-600" /> },
+            { id: 'complaints', label: '4.4 Complaint Handling', icon: <Info className="w-3.5 h-3.5 text-rose-600" /> },
           ]
         }
       ]
     },
     {
       id: 'deviations',
-      name: 'Deviasi & CAPA',
+      name: 'Pelaporan Deviasi',
       shortName: 'Deviasi',
-      description: 'Penyimpangan Mutu & CAPA Lintas Departemen',
-      icon: <ShieldCheck className="w-4 h-4 text-rose-700" />,
+      description: 'Form Penyimpangan Mutu & Kajian Dampak',
+      icon: <ShieldCheck className="w-4 h-4 text-orange-600" />,
+    },
+    {
+      id: 'capa',
+      name: 'Kontrol CAPA',
+      shortName: 'CAPA',
+      description: 'Tindakan Korektif & Preventif Terpusat',
+      icon: <ClipboardList className="w-4 h-4 text-blue-700" />,
     },
     {
       id: 'complaints',
