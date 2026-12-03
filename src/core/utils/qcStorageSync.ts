@@ -106,22 +106,33 @@ export function unpackGrnNotes(rawNotes?: string | null): { userNotes: string; q
  * Syncs a QC report directly to Cloudflare D1 / SQLite qc_inspection_reports table.
  */
 export async function syncQcReportToD1(report: QcInspectionReport): Promise<boolean> {
-  try {
-    const res = await fetch('/api/qc', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(report),
-    });
-    if (!res.ok) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetch('/api/qc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(report),
+      });
+      if (res.ok) {
+        return true;
+      }
       const errData = await res.json().catch(() => ({}));
+      if (res.status >= 500 && attempt === 0) {
+        await new Promise((r) => setTimeout(r, 400));
+        continue;
+      }
       console.warn('[syncQcReportToD1] Failed to sync report to /api/qc:', errData);
       return false;
+    } catch (e) {
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 400));
+        continue;
+      }
+      console.warn('[syncQcReportToD1] Network exception syncing report:', e);
+      return false;
     }
-    return true;
-  } catch (e) {
-    console.warn('[syncQcReportToD1] Network exception syncing report:', e);
-    return false;
   }
+  return false;
 }
 
 /**

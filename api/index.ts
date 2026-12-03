@@ -87,14 +87,45 @@ async function executeD1Query(sql: string, params: any[] = []): Promise<{ result
   }
 
   const cfUrl = `https://api.cloudflare.com/client/v4/accounts/${cf.accountId}/d1/database/${cf.databaseId}/query`;
-  const cfRes = await fetch(cfUrl, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${cf.apiToken}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({ sql, params }),
-  });
+  const bodyStr = JSON.stringify({ sql, params: params.map((p) => (p === undefined ? null : p)) });
+  let lastNetworkErr: any = null;
+  let cfRes: globalThis.Response | null = null;
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      cfRes = await fetch(cfUrl, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${cf.apiToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: bodyStr,
+        signal: AbortSignal.timeout(20000),
+      });
+      if (cfRes.status >= 500 || cfRes.status === 429) {
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
+          continue;
+        }
+      }
+      lastNetworkErr = null;
+      break;
+    } catch (fetchErr: any) {
+      lastNetworkErr = fetchErr;
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
+        continue;
+      }
+    }
+  }
+
+  if (lastNetworkErr || !cfRes) {
+    const causeCode = lastNetworkErr?.cause?.code || lastNetworkErr?.code || '';
+    const causeMsg = lastNetworkErr?.cause?.message || lastNetworkErr?.message || 'Unknown network error';
+    throw new Error(
+      `Cloudflare D1 connection failed (${causeCode ? `${causeCode}: ` : ''}${causeMsg})`
+    );
+  }
 
   const cfData: any = await cfRes.json().catch(() => ({}));
   if (!cfRes.ok || !cfData?.success) {
@@ -521,6 +552,244 @@ export default async function handler(req: any, res: any) {
       return res.status(200).json({ data: results });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Failed to load profiles' });
+    }
+  }
+
+  // 4b. QC INSPECTION REPORTS (/api/qc & /api/qc/draft)
+  if (pathname === '/api/qc' && method === 'GET') {
+    try {
+      const id = url.searchParams.get('id');
+      if (id) {
+        const { results } = await executeD1Query(
+          'SELECT * FROM qc_inspection_reports WHERE id = ? OR grn_number = ? OR lot_internal_number = ? LIMIT 1',
+          [id, id, id]
+        );
+        if (!results.length) return res.status(404).json({ error: 'QC Report not found' });
+        return res.status(200).json({ data: results[0] });
+      }
+      const { results } = await executeD1Query(
+        'SELECT * FROM qc_inspection_reports ORDER BY created_at DESC LIMIT 500'
+      );
+      return res.status(200).json({ data: results });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to load QC reports' });
+    }
+  }
+
+  if (pathname === '/api/qc' && method === 'POST') {
+    try {
+      const b = await parseRequestJsonBody(req);
+      const grnRef = b.grnId || b.grn_id;
+      const newId =
+        b.id ||
+        (grnRef
+          ? String(grnRef).startsWith('qc-rep-')
+            ? String(grnRef)
+            : `qc-rep-${grnRef}`
+          : `qc-rep-${Date.now()}`);
+      const sql = `
+        INSERT INTO qc_inspection_reports (
+          id, grn_id, grn_number, report_number, lot_internal_number, material_code,
+          material_name, material_type, batch_number, quantity_received, unit,
+          container_count, container_type, manufacturer, distributor, received_date,
+          expiry_date, retest_date, storage_conditions, status, decision, parameters_json,
+          sampling_plan_json, sampled_containers, sampled_by, sampling_date_time,
+          actual_sample_size, actual_sample_unit, staff_decision, staff_notes,
+          staff_signature_json, qm_decision, qm_notes, qm_deviation_number, qm_signature_json,
+          ai_assessment, revert_reason, reverted_by, reverted_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+        ON CONFLICT(id) DO UPDATE SET
+          grn_id = COALESCE(excluded.grn_id, qc_inspection_reports.grn_id),
+          grn_number = COALESCE(excluded.grn_number, qc_inspection_reports.grn_number),
+          report_number = COALESCE(excluded.report_number, qc_inspection_reports.report_number),
+          lot_internal_number = COALESCE(excluded.lot_internal_number, qc_inspection_reports.lot_internal_number),
+          material_code = COALESCE(excluded.material_code, qc_inspection_reports.material_code),
+          material_name = COALESCE(excluded.material_name, qc_inspection_reports.material_name),
+          material_type = COALESCE(excluded.material_type, qc_inspection_reports.material_type),
+          batch_number = COALESCE(excluded.batch_number, qc_inspection_reports.batch_number),
+          quantity_received = COALESCE(excluded.quantity_received, qc_inspection_reports.quantity_received),
+          unit = COALESCE(excluded.unit, qc_inspection_reports.unit),
+          container_count = COALESCE(excluded.container_count, qc_inspection_reports.container_count),
+          container_type = COALESCE(excluded.container_type, qc_inspection_reports.container_type),
+          manufacturer = COALESCE(excluded.manufacturer, qc_inspection_reports.manufacturer),
+          distributor = COALESCE(excluded.distributor, qc_inspection_reports.distributor),
+          received_date = COALESCE(excluded.received_date, qc_inspection_reports.received_date),
+          expiry_date = COALESCE(excluded.expiry_date, qc_inspection_reports.expiry_date),
+          retest_date = COALESCE(excluded.retest_date, qc_inspection_reports.retest_date),
+          storage_conditions = COALESCE(excluded.storage_conditions, qc_inspection_reports.storage_conditions),
+          status = COALESCE(excluded.status, qc_inspection_reports.status),
+          decision = COALESCE(excluded.decision, qc_inspection_reports.decision),
+          parameters_json = COALESCE(excluded.parameters_json, qc_inspection_reports.parameters_json),
+          sampling_plan_json = COALESCE(excluded.sampling_plan_json, qc_inspection_reports.sampling_plan_json),
+          sampled_containers = COALESCE(excluded.sampled_containers, qc_inspection_reports.sampled_containers),
+          sampled_by = COALESCE(excluded.sampled_by, qc_inspection_reports.sampled_by),
+          sampling_date_time = COALESCE(excluded.sampling_date_time, qc_inspection_reports.sampling_date_time),
+          actual_sample_size = COALESCE(excluded.actual_sample_size, qc_inspection_reports.actual_sample_size),
+          actual_sample_unit = COALESCE(excluded.actual_sample_unit, qc_inspection_reports.actual_sample_unit),
+          staff_decision = COALESCE(excluded.staff_decision, qc_inspection_reports.staff_decision),
+          staff_notes = COALESCE(excluded.staff_notes, qc_inspection_reports.staff_notes),
+          staff_signature_json = COALESCE(excluded.staff_signature_json, qc_inspection_reports.staff_signature_json),
+          qm_decision = COALESCE(excluded.qm_decision, qc_inspection_reports.qm_decision),
+          qm_notes = COALESCE(excluded.qm_notes, qc_inspection_reports.qm_notes),
+          qm_deviation_number = COALESCE(excluded.qm_deviation_number, qc_inspection_reports.qm_deviation_number),
+          qm_signature_json = COALESCE(excluded.qm_signature_json, qc_inspection_reports.qm_signature_json),
+          ai_assessment = COALESCE(excluded.ai_assessment, qc_inspection_reports.ai_assessment),
+          revert_reason = COALESCE(excluded.revert_reason, qc_inspection_reports.revert_reason),
+          reverted_by = COALESCE(excluded.reverted_by, qc_inspection_reports.reverted_by),
+          reverted_at = COALESCE(excluded.reverted_at, qc_inspection_reports.reverted_at),
+          updated_at = datetime('now')
+      `;
+      const paramsJson = typeof b.parameters === 'string' ? b.parameters : JSON.stringify(b.parameters || []);
+      const samplingJson =
+        typeof b.samplingPlan === 'string'
+          ? b.samplingPlan
+          : JSON.stringify(b.samplingPlan || b.samplingInfo || {});
+      const staffSigJson =
+        typeof b.staffSignature === 'string' ? b.staffSignature : JSON.stringify(b.staffSignature || {});
+      const qmSigJson =
+        typeof b.qmSignature === 'string' ? b.qmSignature : JSON.stringify(b.qmSignature || {});
+      const aiJson =
+        typeof b.aiAssessment === 'string'
+          ? b.aiAssessment
+          : b.aiAssessment
+            ? JSON.stringify(b.aiAssessment)
+            : null;
+
+      await executeD1Query(sql, [
+        newId,
+        b.grnId || b.grn_id || null,
+        b.grnNumber || b.grn_number || null,
+        b.reportNumber || b.report_number || b.lotInternalNumber || b.lot_internal_number || null,
+        b.lotInternalNumber || b.lot_internal_number || null,
+        b.materialCode || b.material_code || null,
+        b.materialName || b.material_name || null,
+        b.materialType || b.material_type || 'raw',
+        b.batchNumber || b.batch_number || null,
+        Number(b.quantityReceived || b.quantity_received || 0),
+        b.unit || 'kg',
+        Number(b.containerCount || b.container_count || 1),
+        b.containerType || b.container_type || 'Drum / Zak',
+        b.manufacturer || null,
+        b.distributor || null,
+        b.receivedDate || b.received_date || null,
+        b.expiryDate || b.expiry_date || null,
+        b.retestDate || b.retest_date || null,
+        b.storageConditions || b.storage_conditions || null,
+        b.status || 'QUARANTINE',
+        b.decision || null,
+        paramsJson,
+        samplingJson,
+        b.sampledContainers || b.sampled_containers || null,
+        b.sampledBy || b.sampled_by || null,
+        b.samplingDateTime || b.sampling_date_time || null,
+        Number(b.actualSampleSize || b.actual_sample_size || 0) || null,
+        b.actualSampleUnit || b.actual_sample_unit || null,
+        b.staffDecision || b.staff_decision || null,
+        b.staffNotes || b.staff_notes || null,
+        staffSigJson,
+        b.qmDecision || b.qm_decision || null,
+        b.qmNotes || b.qm_notes || null,
+        b.qmDeviationNumber || b.qm_deviation_number || null,
+        qmSigJson,
+        aiJson,
+        b.revertReason || b.revert_reason || null,
+        b.revertedBy || b.reverted_by || null,
+        b.revertedAt || b.reverted_at || null,
+      ]);
+      return res.status(201).json({ success: true, id: newId });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to sync QC report' });
+    }
+  }
+
+  if (pathname === '/api/qc/draft' && method === 'POST') {
+    try {
+      const b = await parseRequestJsonBody(req);
+      const targetId =
+        b.id ||
+        (b.grnId ? (String(b.grnId).startsWith('qc-rep-') ? String(b.grnId) : `qc-rep-${b.grnId}`) : null);
+      const grnNumber = b.grnNumber || b.grn_number;
+      const lotNumber = b.lotInternalNumber || b.lot_internal_number;
+
+      if (!targetId && !grnNumber && !lotNumber) {
+        return res.status(400).json({ error: 'Missing report identifier for draft saving' });
+      }
+
+      const { results } = await executeD1Query(
+        'SELECT * FROM qc_inspection_reports WHERE id = ? OR grn_number = ? OR lot_internal_number = ? LIMIT 1',
+        [targetId || '', grnNumber || '', lotNumber || '']
+      );
+      const existing = results[0];
+      const finalId = existing?.id || targetId || `qc-rep-${Date.now()}`;
+      const incomingParams = Array.isArray(b.parameters)
+        ? b.parameters
+        : typeof b.parameters === 'string'
+          ? JSON.parse(b.parameters || '[]')
+          : [];
+      const paramsJson = JSON.stringify(incomingParams);
+
+      if (existing) {
+        await executeD1Query(
+          `UPDATE qc_inspection_reports SET
+            parameters_json = ?,
+            staff_notes = COALESCE(?, staff_notes),
+            staff_decision = COALESCE(?, staff_decision),
+            actual_sample_size = COALESCE(?, actual_sample_size),
+            actual_sample_unit = COALESCE(?, actual_sample_unit),
+            retest_date = COALESCE(?, retest_date),
+            sampled_containers = COALESCE(?, sampled_containers),
+            sampling_date_time = COALESCE(?, sampling_date_time),
+            updated_at = datetime('now')
+          WHERE id = ?`,
+          [
+            paramsJson,
+            b.staffNotes !== undefined ? b.staffNotes : null,
+            b.staffDecision || null,
+            b.actualSampleSize !== undefined && b.actualSampleSize !== null && !isNaN(Number(b.actualSampleSize))
+              ? Number(b.actualSampleSize)
+              : null,
+            b.actualSampleUnit || null,
+            b.retestDate || null,
+            b.sampledContainers || null,
+            b.samplingDateTime || null,
+            finalId,
+          ]
+        );
+      } else {
+        await executeD1Query(
+          `INSERT INTO qc_inspection_reports (
+            id, grn_id, grn_number, lot_internal_number, report_number, material_code, material_name,
+            material_type, status, parameters_json, staff_notes, staff_decision,
+            actual_sample_size, actual_sample_unit, retest_date, sampled_containers,
+            sampling_date_time, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))`,
+          [
+            finalId,
+            b.grnId || null,
+            grnNumber || 'UNKNOWN',
+            lotNumber || 'UNKNOWN',
+            lotNumber || 'UNKNOWN',
+            b.materialCode || 'UNKNOWN',
+            b.materialName || 'UNKNOWN',
+            b.materialType || 'raw',
+            'QUALITY_CONTROL_PROCESS',
+            paramsJson,
+            b.staffNotes || null,
+            b.staffDecision || 'RELEASE',
+            b.actualSampleSize !== undefined && b.actualSampleSize !== null && !isNaN(Number(b.actualSampleSize))
+              ? Number(b.actualSampleSize)
+              : null,
+            b.actualSampleUnit || 'gram',
+            b.retestDate || null,
+            b.sampledContainers || null,
+            b.samplingDateTime || null,
+          ]
+        );
+      }
+
+      return res.status(200).json({ success: true, id: finalId, savedAt: new Date().toISOString() });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to save QC draft' });
     }
   }
 

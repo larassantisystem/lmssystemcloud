@@ -22,6 +22,22 @@ import {
   COMPLAINT_VALIDITY_LABELS,
   COMPLAINT_RESOLUTION_LABELS,
 } from '../../features/quality/types/complaintTypes';
+import {
+  DeviationReport,
+  DEVIATION_CATEGORY_LABELS,
+  DEVIATION_STATUS_LABELS,
+  getDeviationAgeDays,
+  getDeviationDepartmentLabel,
+  getDeviationReviewProgress,
+  getDeviationSlaDays,
+  isDepartmentImpactCompleted,
+} from '../../features/quality/types/deviationTypes';
+import {
+  CAPA_ACTION_TYPE_LABELS,
+  CAPA_DEPARTMENT_LABELS,
+  CAPA_STATUS_LABELS,
+  CapaActionRecord,
+} from '../../features/quality/types/capaTypes';
 
 export interface OfficialPdfPayload {
   blob: Blob;
@@ -2003,3 +2019,282 @@ googleDriveService.subscribeAuthState((state) => {
     autoScanTriggeredForSession = false;
   }
 });
+
+// ============================================================================
+// OFFICIAL CPKB DEVIATION & INVESTIGATION REPORT PDF GENERATOR
+// ============================================================================
+
+export async function generateDeviationReportPdf(
+  deviation: DeviationReport,
+  linkedCapas: CapaActionRecord[] = []
+): Promise<OfficialPdfPayload> {
+  const verifyUrl = `https://larassanti.co.id/quality/deviation?no=${encodeURIComponent(deviation.deviationNumber)}`;
+  const [logoDataUrl, qrDataUrl] = await Promise.all([loadLogoDataUrl(), createQrDataUrl(verifyUrl)]);
+
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const margin = 12;
+  const contentWidth = pageWidth - margin * 2;
+
+  let y = drawCompanyHeader(doc, {
+    logoDataUrl,
+    docNumber: 'L-DQA-004-01',
+    effectiveDate: '01-OKT-2026',
+    replacesDocNumber: 'L-DQA-004-00',
+    docTitle: 'LAPORAN PENYIMPANGAN MUTU & INVESTIGASI DEVIASI CPKB',
+    subTitle: `NO. DEVIASI: ${deviation.deviationNumber} • STATUS: ${DEVIATION_STATUS_LABELS[deviation.status] || deviation.status}`,
+    accentRgb: [194, 65, 12],
+  });
+
+  const ageDays = getDeviationAgeDays(deviation);
+  const slaDays = getDeviationSlaDays(deviation.severity);
+  const reviewProg = getDeviationReviewProgress(deviation);
+
+  // I. Identitas Penyimpangan & Batch Terdampak
+  autoTable(doc, {
+    startY: y,
+    margin: { left: margin, right: margin },
+    theme: 'grid',
+    styles: { fontSize: 7.4, cellPadding: 1.9, textColor: [15, 23, 42], lineColor: [203, 213, 225] },
+    headStyles: { fillColor: [241, 245, 249], textColor: [15, 23, 42], fontStyle: 'bold' },
+    head: [[{ content: 'I. IDENTITAS PENYIMPANGAN & MATERIAL / BATCH TERDAMPAK', colSpan: 4 }]],
+    body: [
+      [
+        { content: 'Nomor Deviasi', styles: { fontStyle: 'bold', textColor: [71, 85, 105] } },
+        { content: deviation.deviationNumber, styles: { fontStyle: 'bold' } },
+        { content: 'Tanggal Laporan', styles: { fontStyle: 'bold', textColor: [71, 85, 105] } },
+        { content: formatDateDDMMMYYYY(deviation.createdAt) },
+      ],
+      [
+        { content: 'Topik Penyimpangan', styles: { fontStyle: 'bold', textColor: [71, 85, 105] } },
+        { content: deviation.title || '-', colSpan: 3, styles: { fontStyle: 'bold' } },
+      ],
+      [
+        { content: 'Kategori Masalah', styles: { fontStyle: 'bold', textColor: [71, 85, 105] } },
+        { content: DEVIATION_CATEGORY_LABELS[deviation.category] || deviation.category },
+        { content: 'Tingkat Keparahan', styles: { fontStyle: 'bold', textColor: [71, 85, 105] } },
+        { content: `${deviation.severity} (Target SLA ${slaDays} hari • Umur ${ageDays} hari)`, styles: { fontStyle: 'bold' } },
+      ],
+      [
+        { content: 'Pelapor / Dept Asal', styles: { fontStyle: 'bold', textColor: [71, 85, 105] } },
+        { content: `${deviation.initiatorName} (${deviation.initiatorNik}) • ${getDeviationDepartmentLabel(deviation.department)}` },
+        { content: 'No. Batch / Lot', styles: { fontStyle: 'bold', textColor: [71, 85, 105] } },
+        { content: deviation.batchNumber || '-', styles: { fontStyle: 'bold' } },
+      ],
+      [
+        { content: 'Material / Produk', styles: { fontStyle: 'bold', textColor: [71, 85, 105] } },
+        {
+          content: [deviation.materialCode, deviation.materialName].filter(Boolean).join(' - ') || '-',
+          colSpan: 3,
+        },
+      ],
+      [
+        { content: 'Kronologi Kejadian', styles: { fontStyle: 'bold', textColor: [71, 85, 105] } },
+        { content: deviation.description || '-', colSpan: 3 },
+      ],
+    ],
+    columnStyles: {
+      0: { cellWidth: 34 },
+      1: { cellWidth: 62 },
+      2: { cellWidth: 34 },
+      3: { cellWidth: contentWidth - 130 },
+    },
+  });
+
+  y = ((doc as any).lastAutoTable?.finalY || y + 40) + 4;
+
+  // II. Matriks Kajian Lintas Departemen
+  const impactByDept = new Map<string, any>();
+  (deviation.impacts || []).forEach((imp) => {
+    const k = String(imp.department || '').trim().toLowerCase();
+    if (k && isDepartmentImpactCompleted(imp)) {
+      impactByDept.set(k, imp);
+    }
+  });
+
+  const deptRows = reviewProg.targetDepartments.map((deptKey, idx) => {
+    const imp = impactByDept.get(deptKey);
+    if (!imp) {
+      return [
+        String(idx + 1),
+        getDeviationDepartmentLabel(deptKey),
+        'Menunggu Kajian',
+        '-',
+        'Belum ada hasil kajian departemen.',
+      ];
+    }
+    return [
+      String(idx + 1),
+      getDeviationDepartmentLabel(deptKey),
+      imp.hasImpact ? 'Ada Dampak' : 'Tidak Ada Dampak',
+      `${imp.reviewedBy || '-'}${imp.reviewDate ? `\n(${formatDateDDMMMYYYY(imp.reviewDate)})` : ''}`,
+      imp.impactDescription || '-',
+    ];
+  });
+
+  autoTable(doc, {
+    startY: y,
+    margin: { left: margin, right: margin },
+    theme: 'grid',
+    styles: { fontSize: 7.2, cellPadding: 1.8, textColor: [15, 23, 42], lineColor: [203, 213, 225] },
+    headStyles: { fillColor: [241, 245, 249], textColor: [15, 23, 42], fontStyle: 'bold' },
+    head: [
+      [{ content: `II. KAJIAN DAMPAK LINTAS DEPARTEMEN (${reviewProg.completedCount}/${reviewProg.totalCount} Selesai)`, colSpan: 5 }],
+      ['No', 'Departemen Peninjau', 'Keputusan Dampak', 'Peninjau & Tgl', 'Uraian Kajian Teknis / Risiko'],
+    ],
+    body: deptRows.length > 0 ? deptRows : [['1', '-', '-', '-', 'Belum ada departemen peninjau ditugaskan.']],
+    columnStyles: {
+      0: { cellWidth: 9, halign: 'center' },
+      1: { cellWidth: 32, fontStyle: 'bold' },
+      2: { cellWidth: 28 },
+      3: { cellWidth: 34 },
+      4: { cellWidth: contentWidth - 103 },
+    },
+  });
+
+  y = ((doc as any).lastAutoTable?.finalY || y + 36) + 4;
+
+  // III. Analisa Akar Masalah (RCA)
+  const rc = deviation.rootCause;
+  const rcaRows = rc
+    ? [
+        ['Metode & Kategori 5M', `${rc.method || '5_WHYS'} • Kategori: ${rc.category || '-'}`],
+        ['Pernyataan Masalah', rc.problemStatement || deviation.description || '-'],
+        ['Why 1', rc.why1 || '-'],
+        ['Why 2', rc.why2 || '-'],
+        ['Why 3', rc.why3 || '-'],
+        ['Why 4', rc.why4 || '-'],
+        ['Why 5 (Root Cause)', rc.why5 || '-'],
+        ['Kesimpulan Akar Masalah', rc.summary || '-'],
+      ]
+    : [['Status Analisa RCA', 'Analisa akar masalah belum dilengkapi.']];
+
+  autoTable(doc, {
+    startY: y,
+    margin: { left: margin, right: margin },
+    theme: 'grid',
+    styles: { fontSize: 7.2, cellPadding: 1.8, textColor: [15, 23, 42], lineColor: [203, 213, 225] },
+    headStyles: { fillColor: [241, 245, 249], textColor: [15, 23, 42], fontStyle: 'bold' },
+    head: [[{ content: 'III. ANALISA AKAR MASALAH (ROOT CAUSE ANALYSIS)', colSpan: 2 }]],
+    body: rcaRows,
+    columnStyles: {
+      0: { cellWidth: 42, fontStyle: 'bold', textColor: [71, 85, 105] },
+      1: { cellWidth: contentWidth - 42 },
+    },
+  });
+
+  y = ((doc as any).lastAutoTable?.finalY || y + 40) + 4;
+
+  // IV. Daftar Tindakan Corrective & Preventive (CAPA) Tertaut
+  const capaRows =
+    linkedCapas.length > 0
+      ? linkedCapas.map((c, idx) => [
+          String(idx + 1),
+          `${c.capaNumber}\n(${CAPA_ACTION_TYPE_LABELS[c.actionType] || c.actionType})`,
+          `${c.title}\n${c.description}`,
+          `${c.assigneeName}\n(${CAPA_DEPARTMENT_LABELS[c.department] || c.department})`,
+          formatDateDDMMMYYYY(c.dueDate),
+          CAPA_STATUS_LABELS[c.status] || c.status,
+        ])
+      : [['-', '-', 'Belum ada tindakan CAPA yang ditambahkan dari deviasi ini.', '-', '-', '-']];
+
+  autoTable(doc, {
+    startY: y,
+    margin: { left: margin, right: margin },
+    theme: 'grid',
+    styles: { fontSize: 7.1, cellPadding: 1.8, textColor: [15, 23, 42], lineColor: [203, 213, 225] },
+    headStyles: { fillColor: [241, 245, 249], textColor: [15, 23, 42], fontStyle: 'bold' },
+    head: [
+      [{ content: `IV. TINDAKAN CORRECTIVE & PREVENTIVE (CAPA) TERTAUT (${linkedCapas.length} Item)`, colSpan: 6 }],
+      ['No', 'Kode & Jenis', 'Rencana Tindakan', 'PIC & Dept', 'Target', 'Status'],
+    ],
+    body: capaRows,
+    columnStyles: {
+      0: { cellWidth: 9, halign: 'center' },
+      1: { cellWidth: 28, fontStyle: 'bold' },
+      2: { cellWidth: contentWidth - 117 },
+      3: { cellWidth: 32 },
+      4: { cellWidth: 22 },
+      5: { cellWidth: 26, fontStyle: 'bold' },
+    },
+  });
+
+  y = ((doc as any).lastAutoTable?.finalY || y + 36) + 5;
+  y = ensurePageSpace(doc, y, 36);
+
+  // V. Otorisasi Penutupan & QR Verifikasi
+  const sigHeight = 32;
+  const halfWidth = contentWidth / 2;
+  doc.setFillColor(255, 255, 255);
+  doc.setDrawColor(203, 213, 225);
+  doc.roundedRect(margin, y, contentWidth, sigHeight, 2, 2, 'FD');
+  doc.line(margin + halfWidth, y, margin + halfWidth, y + sigHeight);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7);
+  doc.setTextColor(71, 85, 105);
+  doc.text('DIBUAT & DILAPORKAN OLEH:', margin + 3.5, y + 5);
+  doc.setFontSize(8.5);
+  doc.setTextColor(15, 23, 42);
+  doc.text(deviation.initiatorName || 'Pelapor', margin + 3.5, y + 15);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7);
+  doc.setTextColor(71, 85, 105);
+  doc.text(`NIK: ${deviation.initiatorNik} • ${getDeviationDepartmentLabel(deviation.department)}`, margin + 3.5, y + 20);
+  doc.text(`Tgl Lapor: ${formatDateDDMMMYYYY(deviation.createdAt)}`, margin + 3.5, y + 25);
+
+  const rightX = margin + halfWidth + 3.5;
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7);
+  doc.setTextColor(71, 85, 105);
+  doc.text('VERIFIKASI & PENUTUPAN (QUALITY MANAGER):', rightX, y + 5);
+
+  if (deviation.status === 'CLOSED') {
+    doc.setFontSize(8.5);
+    doc.setTextColor(6, 95, 70);
+    doc.text(deviation.closedBy || 'Quality Manager', rightX, y + 15);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7);
+    doc.setTextColor(71, 85, 105);
+    doc.text('Status: RESMI DITUTUP (CLOSED)', rightX, y + 20);
+    doc.text(
+      `Tgl Tutup: ${deviation.closedAt ? formatDateDDMMMYYYY(deviation.closedAt) : '-'}`,
+      rightX,
+      y + 25
+    );
+  } else {
+    doc.setFontSize(8);
+    doc.setTextColor(180, 83, 9);
+    doc.text('Menunggu Penyelesaian & Verifikasi Akhir', rightX, y + 16);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7);
+    doc.setTextColor(71, 85, 105);
+    doc.text(`Status Saat Ini: ${DEVIATION_STATUS_LABELS[deviation.status] || deviation.status}`, rightX, y + 22);
+  }
+
+  if (qrDataUrl) {
+    try {
+      doc.addImage(qrDataUrl, 'PNG', margin + contentWidth - 21, y + 5, 18, 18, undefined, 'FAST');
+    } catch {}
+  }
+
+  drawFooter(
+    doc,
+    `DOKUMEN PENYIMPANGAN CPKB #${deviation.deviationNumber} • PT. Larassanti Makmur Sejahtera`,
+    'Form: L-DQA-004-01 • Audit Mutu Terpadu'
+  );
+
+  const fileName = `Laporan_Deviasi_CPKB_${sanitizeFilePart(deviation.deviationNumber)}_${sanitizeFilePart(
+    deviation.batchNumber || deviation.category,
+    'DEV'
+  )}.pdf`;
+
+  return {
+    blob: doc.output('blob'),
+    fileName,
+    folderCategory: 'regulatory',
+    description: `Laporan Resmi Penyimpangan Mutu & Investigasi Deviasi CPKB (${deviation.deviationNumber}) - ${deviation.title}`,
+    documentLabel: `Deviasi ${deviation.deviationNumber}`,
+  };
+}
+

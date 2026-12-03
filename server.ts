@@ -889,17 +889,49 @@ async function executeD1Query(
 
   if (isRemoteCloudflareConfigured()) {
     const cfUrl = `https://api.cloudflare.com/client/v4/accounts/${activeCfConfig.accountId}/d1/database/${activeCfConfig.databaseId}/query`;
-    const res = await fetch(cfUrl, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${activeCfConfig.apiToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ sql, params }),
-    });
-    const cfData: any = await res.json();
-    if (!cfData.success) {
-      throw new Error(cfData.errors?.[0]?.message || 'Cloudflare D1 API request failed');
+    const bodyStr = JSON.stringify({ sql, params: params.map((p) => (p === undefined ? null : p)) });
+    let lastNetworkErr: any = null;
+    let res: globalThis.Response | null = null;
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        res = await fetch(cfUrl, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${activeCfConfig.apiToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: bodyStr,
+          signal: AbortSignal.timeout(20000),
+        });
+        if (res.status >= 500 || res.status === 429) {
+          if (attempt < 2) {
+            await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
+            continue;
+          }
+        }
+        lastNetworkErr = null;
+        break;
+      } catch (fetchErr: any) {
+        lastNetworkErr = fetchErr;
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
+          continue;
+        }
+      }
+    }
+
+    if (lastNetworkErr || !res) {
+      const causeCode = lastNetworkErr?.cause?.code || lastNetworkErr?.code || '';
+      const causeMsg = lastNetworkErr?.cause?.message || lastNetworkErr?.message || 'Unknown network error';
+      throw new Error(
+        `Cloudflare D1 connection failed (${causeCode ? `${causeCode}: ` : ''}${causeMsg})`
+      );
+    }
+
+    const cfData: any = await res.json().catch(() => ({}));
+    if (!res.ok || !cfData?.success) {
+      throw new Error(cfData?.errors?.[0]?.message || `Cloudflare D1 API request failed (HTTP ${res.status})`);
     }
     const resultObj = cfData.result?.[0] || {};
     queryResult = {
@@ -1235,8 +1267,7 @@ async function autoMigrateDatabase() {
   console.log('[D1 Migration] Schema verification completed successfully.');
 }
 
-// Kick off schema check
-autoMigrateDatabase().catch(err => console.error('[D1 Migration] Error:', err));
+// Schema migration runs right after HTTP server binds port 3000 (see startServer)
 
 // -------------------------------------------------------------
 // API ROUTES (Zero localStorage - 100% Real Database Persistence)
@@ -2850,8 +2881,9 @@ app.get('/api/qc', async (req: Request, res: Response) => {
 
 app.post('/api/qc', async (req: Request, res: Response) => {
   try {
-    const b = req.body;
-    const newId = b.id || (b.grn_id ? (b.grn_id.startsWith('qc-rep-') ? b.grn_id : `qc-rep-${b.grn_id}`) : `qc-rep-${Date.now()}`);
+    const b = req.body || {};
+    const grnRef = b.grnId || b.grn_id;
+    const newId = b.id || (grnRef ? (String(grnRef).startsWith('qc-rep-') ? String(grnRef) : `qc-rep-${grnRef}`) : `qc-rep-${Date.now()}`);
     const sql = `
       INSERT INTO qc_inspection_reports (
         id, grn_id, grn_number, report_number, lot_internal_number, material_code,
@@ -2911,8 +2943,8 @@ app.post('/api/qc', async (req: Request, res: Response) => {
     const aiJson = typeof b.aiAssessment === 'string' ? b.aiAssessment : (b.aiAssessment ? JSON.stringify(b.aiAssessment) : null);
 
     await executeD1Query(sql, [
-      newId, b.grnId || b.grn_id || null, b.grnNumber || b.grn_number, b.reportNumber || b.report_number || b.lotInternalNumber || b.lot_internal_number || null,
-      b.lotInternalNumber || b.lot_internal_number, b.materialCode || b.material_code, b.materialName || b.material_name,
+      newId, b.grnId || b.grn_id || null, b.grnNumber || b.grn_number || null, b.reportNumber || b.report_number || b.lotInternalNumber || b.lot_internal_number || null,
+      b.lotInternalNumber || b.lot_internal_number || null, b.materialCode || b.material_code || null, b.materialName || b.material_name || null,
       b.materialType || b.material_type || 'raw', b.batchNumber || b.batch_number || null, Number(b.quantityReceived || b.quantity_received || 0),
       b.unit || 'kg', Number(b.containerCount || b.container_count || 1), b.containerType || b.container_type || 'Drum / Zak',
       b.manufacturer || null, b.distributor || null, b.receivedDate || b.received_date || null,
@@ -3899,6 +3931,7 @@ async function startServer() {
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`[LMS DDMP] Server listening on port ${PORT} (Node ${process.version})`);
     console.log(`[LMS DDMP] Cloudflare D1 Storage Engine Active (Zero localStorage)`);
+    autoMigrateDatabase().catch((err) => console.error('[D1 Migration] Error:', err));
   });
 }
 

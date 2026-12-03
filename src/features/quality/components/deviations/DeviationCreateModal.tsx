@@ -81,11 +81,7 @@ export const DeviationCreateModal: React.FC<DeviationCreateModalProps> = ({
         initiatorName: currentUser.name || 'User Pelapor',
         initiatorNik: currentUser.nik || 'USER',
         status: 'DRAFT',
-        impacts: targetDepartments.map((d) => ({
-          department: d,
-          hasImpact: false,
-          impactDescription: '',
-        })),
+        impacts: [],
         capaActions: [],
       });
 
@@ -218,7 +214,7 @@ export const DeviationCreateModal: React.FC<DeviationCreateModalProps> = ({
           </div>
 
           <div>
-            <label className="block font-bold text-slate-700 mb-1.5">Departemen Terkait yang Perlu Kajian (*Cross-Functional*)</label>
+            <label className="block font-bold text-slate-700 mb-1.5">Departemen Terkait yang Wajib Mengkaji (Cross-Functional)</label>
             <div className="flex flex-wrap gap-2">
               {[
                 { id: 'production', label: 'Produksi' },
@@ -226,6 +222,9 @@ export const DeviationCreateModal: React.FC<DeviationCreateModalProps> = ({
                 { id: 'quality', label: 'Quality (QC/QA)' },
                 { id: 'engineering', label: 'Teknik' },
                 { id: 'rnd', label: 'RnD' },
+                { id: 'ppic', label: 'PPIC' },
+                { id: 'procurement', label: 'Procurement' },
+                { id: 'sales', label: 'Sales / Marketing' },
               ].map((dept) => {
                 const isSelected = targetDepartments.includes(dept.id);
                 return (

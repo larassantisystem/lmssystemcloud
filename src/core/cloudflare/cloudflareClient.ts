@@ -28,13 +28,13 @@ class CloudflareD1Client {
     try {
       // All queries are routed via the server-side proxy (${this.apiBase}/d1/query)
       // to avoid client-side browser CORS restrictions and securely handle credentials.
-      let response: Response | null = null;
+      const backoffMs = [600, 1000, 1500, 2000];
+      const maxAttempts = backoffMs.length + 1;
       let lastError: any = null;
 
-      // Retry up to 2 times if server is warming up
-      for (let attempt = 0; attempt < 3; attempt++) {
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
         try {
-          response = await fetch(`${this.apiBase}/d1/query`, {
+          const response = await fetch(`${this.apiBase}/d1/query`, {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
@@ -43,18 +43,24 @@ class CloudflareD1Client {
             body: JSON.stringify({ sql, params }),
           });
 
-          const contentType = response.headers.get('content-type') || '';
+          const contentType = (response.headers.get('content-type') || '').toLowerCase();
           if (!response.ok || !contentType.includes('application/json')) {
             const errorText = await response.text();
-            if (errorText.startsWith('<!doctype') || errorText.startsWith('<html')) {
-              // Server is still initializing, wait and retry
-              if (attempt < 2) {
-                await new Promise((r) => setTimeout(r, 600));
+            const trimmedLower = errorText.trim().toLowerCase();
+            const isHtmlInit = trimmedLower.startsWith('<!doctype') || trimmedLower.startsWith('<html');
+            const isGatewayWarmup = response.status === 502 || response.status === 503 || response.status === 504;
+
+            if (isHtmlInit || isGatewayWarmup) {
+              if (attempt < maxAttempts - 1) {
+                await new Promise((r) => setTimeout(r, backoffMs[attempt]));
                 continue;
               }
-              throw new Error(`Server backend sedang menginisialisasi. Mohon refresh beberapa saat lagi.`);
+              throw new Error('Server backend sedang menginisialisasi. Mohon refresh beberapa saat lagi.');
             }
-            throw new Error(`Cloudflare D1 Error (${response.status}): ${errorText}`);
+
+            const nonRetryableErr: any = new Error(`Cloudflare D1 Error (${response.status}): ${errorText}`);
+            nonRetryableErr.nonRetryable = true;
+            throw nonRetryableErr;
           }
 
           const data = await response.json();
@@ -65,8 +71,11 @@ class CloudflareD1Client {
           };
         } catch (fetchErr: any) {
           lastError = fetchErr;
-          if (attempt < 2) {
-            await new Promise((r) => setTimeout(r, 600));
+          if (fetchErr?.nonRetryable) {
+            throw fetchErr;
+          }
+          if (attempt < maxAttempts - 1) {
+            await new Promise((r) => setTimeout(r, backoffMs[attempt]));
             continue;
           }
         }
