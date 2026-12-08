@@ -91,7 +91,14 @@ export const GrnDetailModal: React.FC<GrnDetailModalProps> = ({
     setIsUploadingDrive(true);
     try {
       const payload = await generateGrnReportPdf(record);
-      await uploadOfficialPdfPayload(payload, { interactiveAuth: true });
+      await uploadOfficialPdfPayload(payload, {
+        interactiveAuth: true,
+        queueMeta: {
+          docType: 'grn',
+          sourceId: record.id || record.grnNumber,
+          docNumber: record.grnNumber,
+        },
+      });
     } finally {
       setIsUploadingDrive(false);
     }

@@ -263,6 +263,8 @@ CREATE TABLE IF NOT EXISTS deviations (
   impacts TEXT,
   root_cause TEXT,
   capa_actions TEXT,
+  schema_version INTEGER DEFAULT 1,
+  workflow_json TEXT DEFAULT '{}',
   immediate_action TEXT,
   corrective_action TEXT,
   preventive_action TEXT,
@@ -461,3 +463,33 @@ CREATE INDEX IF NOT EXISTS idx_capa_source ON capa_actions(source_type, source_i
 CREATE INDEX IF NOT EXISTS idx_capa_status ON capa_actions(status);
 CREATE INDEX IF NOT EXISTS idx_capa_assignee_nik ON capa_actions(assignee_nik);
 CREATE INDEX IF NOT EXISTS idx_capa_due_date ON capa_actions(due_date);
+
+-- 15. KONFIGURASI SISTEM TERPUSAT (ROTASI TOKEN DRIVE SERVER)
+CREATE TABLE IF NOT EXISTS app_system_config (
+  config_key TEXT PRIMARY KEY,
+  config_value TEXT NOT NULL,
+  env_fingerprint TEXT,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- 16. ANTREAN ARSIP PDF GOOGLE DRIVE PERSISTEN
+CREATE TABLE IF NOT EXISTS drive_archive_queue (
+  id TEXT PRIMARY KEY,
+  doc_type TEXT NOT NULL, -- 'qc' | 'ipc' | 'grn' | 'complaint_report' | 'complaint_response' | 'deviation'
+  source_id TEXT NOT NULL,
+  doc_number TEXT NOT NULL,
+  file_name TEXT NOT NULL,
+  folder_category TEXT NOT NULL DEFAULT 'regulatory',
+  parent_folder_id TEXT,
+  status TEXT NOT NULL DEFAULT 'QUEUED', -- 'QUEUED' | 'PROCESSING' | 'ARCHIVED' | 'FAILED'
+  retry_count INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  created_by TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  archived_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_drive_queue_status ON drive_archive_queue(status, created_at ASC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_drive_queue_doc ON drive_archive_queue(doc_type, source_id, file_name);
+

@@ -191,7 +191,14 @@ export const QcInspectionReportPdfModal: React.FC<QcInspectionReportPdfModalProp
     setIsUploadingDrive(true);
     try {
       const payload = await generateQcReportPdf(report);
-      await uploadOfficialPdfPayload(payload, { interactiveAuth: true });
+      await uploadOfficialPdfPayload(payload, {
+        interactiveAuth: true,
+        queueMeta: {
+          docType: 'qc',
+          sourceId: report.id || report.lotInternalNumber || report.grnNumber,
+          docNumber: report.lotInternalNumber || report.reportNumber || report.grnNumber,
+        },
+      });
     } finally {
       setIsUploadingDrive(false);
     }

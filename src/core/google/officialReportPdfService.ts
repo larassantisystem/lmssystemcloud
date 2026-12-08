@@ -6,6 +6,8 @@ import {
   CpkbFolderKey,
   DriveFileItem,
   DriveAuthError,
+  DriveArchiveDocType,
+  DriveArchiveQueueItem,
 } from './googleDriveService';
 import { QcInspectionReport } from '../../features/quality/types/qcTypes';
 import { normalizeLotNumber } from '../../features/quality/utils/qcNumbering';
@@ -16,11 +18,20 @@ import { formatDateDDMMMYYYY } from '../../utils/dateUtils';
 import { qualityService } from '../../features/quality/qualityService';
 import { ipcBulkService } from '../../features/quality/services/ipcBulkService';
 import { productService } from '../../features/rnd/products/productService';
+import { warehouseService } from '../../features/warehouse/warehouseService';
+import { complaintService } from '../../features/quality/services/complaintService';
+import { deviationService } from '../../features/quality/services/deviationService';
+import { capaService } from '../../features/quality/services/capaService';
+import { departmentNotificationService } from '../notifications/departmentNotificationService';
 import {
   QualityComplaintRecord,
+  COMPLAINT_CHANNEL_LABELS,
+  COMPLAINT_CUSTOMER_TYPE_LABELS,
   COMPLAINT_SOURCE_LABELS,
+  COMPLAINT_STATUS_LABELS,
   COMPLAINT_VALIDITY_LABELS,
   COMPLAINT_RESOLUTION_LABELS,
+  INVESTIGATION_TASK_STATUS_LABELS,
 } from '../../features/quality/types/complaintTypes';
 import {
   DeviationReport,
@@ -31,6 +42,7 @@ import {
   getDeviationReviewProgress,
   getDeviationSlaDays,
   isDepartmentImpactCompleted,
+  isDeviationV2,
 } from '../../features/quality/types/deviationTypes';
 import {
   CAPA_ACTION_TYPE_LABELS,
@@ -38,6 +50,12 @@ import {
   CAPA_STATUS_LABELS,
   CapaActionRecord,
 } from '../../features/quality/types/capaTypes';
+
+export interface DriveArchiveQueueMeta {
+  docType: DriveArchiveDocType;
+  sourceId: string;
+  docNumber: string;
+}
 
 export interface OfficialPdfPayload {
   blob: Blob;
@@ -53,10 +71,11 @@ export interface AutoUploadJobEvent {
   fileName: string;
   documentLabel: string;
   folderCategory: CpkbFolderKey;
-  status: 'uploading' | 'success' | 'needs_action' | 'error';
+  status: 'uploading' | 'success' | 'queued' | 'needs_action' | 'error';
   message: string;
   webViewLink?: string;
   payload: OfficialPdfPayload;
+  queueMeta?: DriveArchiveQueueMeta;
   createdAt: number;
 }
 
@@ -1234,8 +1253,8 @@ export async function generateConsolidatedGrnArchivePdf(
 
 export async function uploadOfficialPdfPayload(
   payload: OfficialPdfPayload,
-  options: { interactiveAuth?: boolean; jobId?: string } = {}
-): Promise<{ ok: boolean; file?: DriveFileItem; cancelled?: boolean; errorMessage?: string }> {
+  options: { interactiveAuth?: boolean; jobId?: string; queueMeta?: DriveArchiveQueueMeta } = {}
+): Promise<{ ok: boolean; file?: DriveFileItem; queued?: boolean; cancelled?: boolean; errorMessage?: string }> {
   const jobId = options.jobId || `pdf-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
   upsertJob({
@@ -1246,6 +1265,7 @@ export async function uploadOfficialPdfPayload(
     status: 'uploading',
     message: `Mengunggah PDF resmi "${payload.fileName}" ke Google Drive...`,
     payload,
+    queueMeta: options.queueMeta,
     createdAt: Date.now(),
   });
 
@@ -1270,6 +1290,7 @@ export async function uploadOfficialPdfPayload(
       message: `PDF resmi "${uploaded.name || payload.fileName}" berhasil diunggah otomatis ke Google Drive.`,
       webViewLink: proxyPreviewUrl,
       payload,
+      queueMeta: options.queueMeta,
       createdAt: Date.now(),
     });
 
@@ -1277,40 +1298,66 @@ export async function uploadOfficialPdfPayload(
   } catch (err: any) {
     const isCancelled =
       err?.isCancelled || err?.code === 'AUTH_CANCELLED' || err?.code === 'auth/popup-closed-by-user';
-    const isNeedsAction =
-      isCancelled ||
-      (err instanceof DriveAuthError &&
-        [
-          'AUTH_REQUIRED',
-          'TOKEN_EXPIRED',
-          'POPUP_BLOCKED',
-          'UNAUTHORIZED_DOMAIN',
-          'DRIVE_NOT_CONFIGURED',
-          'REFRESH_TOKEN_INVALID',
-          'APP_AUTH_REQUIRED',
-        ].includes(err.code));
+    const isDriveConnIssue =
+      err instanceof DriveAuthError &&
+      [
+        'AUTH_REQUIRED',
+        'TOKEN_EXPIRED',
+        'DRIVE_NOT_CONFIGURED',
+        'REFRESH_TOKEN_INVALID',
+      ].includes(err.code);
+    const isNetworkIssue =
+      /network|failed to fetch|timeout|502|503|504/i.test(String(err?.message || ''));
 
+    const shouldQueue = Boolean(options.queueMeta && (isDriveConnIssue || isNetworkIssue));
     const msg = err?.message || 'Gagal mengunggah PDF resmi ke Google Drive.';
+
+    let queuedPersisted = false;
+    if (shouldQueue && options.queueMeta) {
+      const queuedItem = await googleDriveService
+        .enqueueArchiveItem({
+          docType: options.queueMeta.docType,
+          sourceId: options.queueMeta.sourceId,
+          docNumber: options.queueMeta.docNumber,
+          fileName: payload.fileName,
+          folderCategory: payload.folderCategory,
+          parentFolderId: payload.parentFolderId || null,
+          lastError: msg,
+        })
+        .catch(() => null);
+      queuedPersisted = Boolean(queuedItem);
+      departmentNotificationService.invalidateCache();
+    }
 
     upsertJob({
       id: jobId,
       fileName: payload.fileName,
       documentLabel: payload.documentLabel,
       folderCategory: payload.folderCategory,
-      status: isNeedsAction ? 'needs_action' : 'error',
-      message: msg,
+      status: queuedPersisted ? 'queued' : isDriveConnIssue || isCancelled ? 'needs_action' : 'error',
+      message: queuedPersisted
+        ? `Koneksi Google Drive terputus — PDF "${payload.fileName}" masuk antrean pengarsipan otomatis.`
+        : msg,
       payload,
+      queueMeta: options.queueMeta,
       createdAt: Date.now(),
     });
 
-    return { ok: false, cancelled: isCancelled, errorMessage: msg };
+    return { ok: false, queued: queuedPersisted, cancelled: isCancelled, errorMessage: msg };
   }
 }
 
 export async function autoArchiveQcReportPdf(report: QcInspectionReport) {
   try {
     const payload = await generateQcReportPdf(report);
-    return await uploadOfficialPdfPayload(payload, { interactiveAuth: true });
+    return await uploadOfficialPdfPayload(payload, {
+      interactiveAuth: true,
+      queueMeta: {
+        docType: 'qc',
+        sourceId: report.id || report.lotInternalNumber || report.grnNumber,
+        docNumber: normalizeLotNumber(report.lotInternalNumber || report.reportNumber || report.grnNumber),
+      },
+    });
   } catch (err: any) {
     console.warn('[OfficialPDF] Failed generating/uploading QC PDF:', err);
     return { ok: false, errorMessage: err?.message || 'Gagal membuat PDF CoA.' };
@@ -1323,7 +1370,14 @@ export async function autoArchiveIpcReportPdf(
 ) {
   try {
     const payload = await generateIpcReportPdf(batch, productSpec);
-    return await uploadOfficialPdfPayload(payload, { interactiveAuth: true });
+    return await uploadOfficialPdfPayload(payload, {
+      interactiveAuth: true,
+      queueMeta: {
+        docType: 'ipc',
+        sourceId: batch.id || batch.batchNo,
+        docNumber: batch.batchNo,
+      },
+    });
   } catch (err: any) {
     console.warn('[OfficialPDF] Failed generating/uploading IPC PDF:', err);
     return { ok: false, errorMessage: err?.message || 'Gagal membuat PDF IPC.' };
@@ -1333,7 +1387,14 @@ export async function autoArchiveIpcReportPdf(
 export async function autoArchiveGrnReportPdf(record: GrnRecord) {
   try {
     const payload = await generateGrnReportPdf(record);
-    return await uploadOfficialPdfPayload(payload, { interactiveAuth: true });
+    return await uploadOfficialPdfPayload(payload, {
+      interactiveAuth: true,
+      queueMeta: {
+        docType: 'grn',
+        sourceId: record.id || record.grnNumber,
+        docNumber: record.grnNumber,
+      },
+    });
   } catch (err: any) {
     console.warn('[OfficialPDF] Failed generating/uploading GRN PDF:', err);
     return { ok: false, errorMessage: err?.message || 'Gagal membuat PDF GRN.' };
@@ -1342,7 +1403,8 @@ export async function autoArchiveGrnReportPdf(record: GrnRecord) {
 
 export async function generateComplaintReportPdf(
   complaint: QualityComplaintRecord,
-  parentFolderId?: string
+  parentFolderId?: string,
+  linkedCapas: CapaActionRecord[] = []
 ): Promise<OfficialPdfPayload> {
   const logoDataUrl = await loadLogoDataUrl();
   const qrDataUrl = await createQrDataUrl(
@@ -1358,24 +1420,28 @@ export async function generateComplaintReportPdf(
     logoDataUrl,
     docNumber: 'FRM-QA-CMP-001',
     effectiveDate: formatDateDDMMMYYYY(complaint.closedAt || complaint.updatedAt || new Date().toISOString()),
-    replacesDocNumber: 'SOP-QA-014 (Rev. 02)',
+    replacesDocNumber: 'SOP-QA-014 (Rev. 03 - 10 Tahap CPKB)',
     docTitle: 'LAPORAN PENANGANAN KELUHAN & INVESTIGASI CPKB',
-    subTitle: `Tiket: ${complaint.complaintNumber} • Jalur: ${COMPLAINT_SOURCE_LABELS[complaint.sourceType]} • Kekritisan: ${complaint.severity}`,
+    subTitle: `No. Komplain: ${complaint.complaintNumber} • Status: ${COMPLAINT_STATUS_LABELS[complaint.status]} • Risiko: ${complaint.severity}`,
     accentRgb: complaint.severity === 'CRITICAL' ? [185, 28, 28] : [30, 64, 175],
   });
 
-  // Section 1: Identitas Keluhan & Ketertelusuran Batch
+  // Step 1: Identitas Pelanggan & Produk
+  const custTypeLabel = COMPLAINT_CUSTOMER_TYPE_LABELS[complaint.customerType] || complaint.customerType;
+  const chLabel = COMPLAINT_CHANNEL_LABELS[complaint.complaintChannel] || complaint.complaintChannel;
+  const qaAss = complaint.investigation.qaAssessment;
+
   autoTable(doc, {
     startY: y,
     margin: { left: margin, right: margin },
     theme: 'grid',
     styles: { fontSize: 7.5, cellPadding: 2.2, textColor: [15, 23, 42] },
     headStyles: { fillColor: [241, 245, 249], textColor: [15, 23, 42], fontStyle: 'bold' },
-    head: [['INFORMASI PELAPOR & KELUHAN', 'KETERTELUSURAN PRODUK & BATCH']],
+    head: [['STEP 1 — INFORMASI PELANGGAN & KELUHAN', 'STEP 2 — QA ASSESSMENT & SAMPEL FISIK']],
     body: [
       [
-        `Pelapor: ${complaint.reporterName} (${complaint.reporterContact || '-'})\nPerusahaan / Kanal: ${complaint.customerCompany || '-'} (${complaint.salesChannel || '-'})\nKategori: ${complaint.complaintCategory}\nTanggal Masuk: ${formatDateDDMMMYYYY(complaint.createdAt)}`,
-        `Produk: ${complaint.productName} (${complaint.productCode || '-'})\nNo. Batch: ${complaint.batchNumber}\nQty Terdampak: ${complaint.affectedQty} ${complaint.affectedUnit}\nRef. IPC / Retained: ${complaint.linkedIpcRef || '-'} / ${complaint.investigation.batchAudit.retainedSampleRack || '-'}`,
+        `Pelanggan: ${complaint.customerName} (${custTypeLabel})\nContact Person: ${complaint.contactPerson}\nKontak: ${complaint.phoneOrEmail || '-'} | Kanal: ${chLabel}\nTgl Terima: ${formatDateDDMMMYYYY(complaint.receivedDate || complaint.createdAt)}\nProduk: ${complaint.productName} (${complaint.productCode || '-'})`,
+        `Validasi Info Awal: ${qaAss?.infoValidated ? 'TERVALIDASI QA' : 'Belum Divalidasi'}\nKategori Mutu: ${qaAss?.verifiedCategory || complaint.complaintCategory}\nTingkat Risiko: ${qaAss?.riskLevel || complaint.severity}\nSampel Fisik: ${complaint.physicalSampleReceived ? `Diterima (${formatDateDDMMMYYYY(complaint.physicalSampleReceivedDate || '')})` : 'Belum / Tidak Diterima'}\nPenilai QA: ${qaAss?.assessedByName || '-'}`,
       ],
       [
         {
@@ -1388,83 +1454,91 @@ export async function generateComplaintReportPdf(
 
   y = (doc as any).lastAutoTable.finalY + 4;
 
-  // Section 2: Efek Samping / Cosmetovigilance (if ADVERSE_EVENT)
-  if (complaint.sourceType === 'ADVERSE_EVENT' && complaint.adverseEvent) {
-    autoTable(doc, {
-      startY: y,
-      margin: { left: margin, right: margin },
-      theme: 'grid',
-      styles: { fontSize: 7.5, cellPadding: 2.2 },
-      headStyles: { fillColor: [254, 226, 226], textColor: [153, 27, 27], fontStyle: 'bold' },
-      head: [['DATA KEJADIAN TIDAK DIINGINKAN (COSMETOVIGILANCE CPKB)']],
-      body: [
-        [
-          `Gejala Klinis: ${complaint.adverseEvent.symptoms || '-'}\nDurasi Pemakaian / Onset: ${complaint.adverseEvent.onsetDuration || '-'} | Perlu Penanganan Medis: ${complaint.adverseEvent.medicalAttentionRequired ? 'YA' : 'TIDAK'}\nPelaporan BPOM: ${complaint.adverseEvent.bpomCosmetovigilanceRequired ? `WAJIB (Ref: ${complaint.adverseEvent.bpomReportNumber || 'Proses'})` : 'Tidak Diperlukan'}`,
-        ],
-      ],
-    });
-    y = (doc as any).lastAutoTable.finalY + 4;
-  }
-
-  // Section 3: Uji Laboratorium Komparatif (Spec Awal vs Retained vs Retur)
-  const compRows = (complaint.investigation.comparativeParameters || []).map((p) => [
-    p.parameterName + (p.unit && p.unit !== '-' ? ` (${p.unit})` : ''),
-    p.initialSpecValue || '-',
-    (p.retainedSampleResult || '-') + (p.isOosRetained ? ' [OOS]' : ''),
-    (p.returnedSampleResult || '-') + (p.isOosReturned ? ' [OOS]' : ''),
-    p.isOosRetained || p.isOosReturned ? 'MENYIMPANG' : 'SESUAI',
+  // Multi-Batch Table
+  const batchRows = (complaint.affectedBatches || []).map((b, idx) => [
+    String(idx + 1),
+    b.batchNumber || '-',
+    b.productionDate ? formatDateDDMMMYYYY(b.productionDate) : '-',
+    b.expiredDate ? formatDateDDMMMYYYY(b.expiredDate) : '-',
+    `${b.quantityComplained || 0} ${b.unit || 'Pcs'}`,
+    b.quantityDistributed !== undefined ? `${b.quantityDistributed} ${b.unit || 'Pcs'}` : '-',
   ]);
 
   autoTable(doc, {
     startY: y,
     margin: { left: margin, right: margin },
     theme: 'grid',
-    styles: { fontSize: 7, cellPadding: 2 },
+    styles: { fontSize: 7, cellPadding: 1.8 },
     headStyles: { fillColor: [15, 23, 42], textColor: [255, 255, 255], fontStyle: 'bold' },
-    head: [['Parameter Uji', 'Spec Rilis Awal', 'Retained Sample (QA)', 'Sampel Retur Klien', 'Status']],
-    body: compRows.length > 0 ? compRows : [['Belum ada parameter uji komparatif', '-', '-', '-', '-']],
+    head: [['No', 'Nomor Batch Terdampak', 'Tgl Produksi', 'Tgl Kedaluwarsa', 'Qty Keluhan', 'Qty Terdistribusi']],
+    body: batchRows.length > 0 ? batchRows : [['1', complaint.batchNumber, '-', '-', `${complaint.affectedQty} ${complaint.affectedUnit}`, '-']],
   });
 
-  y = (doc as any).lastAutoTable.finalY + 3;
-  doc.setFontSize(7.5);
-  doc.setFont('helvetica', 'bold');
-  doc.text(`Kesimpulan Uji Lab (${complaint.investigation.labAnalystName || 'Analis QC'}):`, margin, y + 3);
-  doc.setFont('helvetica', 'normal');
-  const labLines = doc.splitTextToSize(complaint.investigation.labConclusion || '-', contentWidth);
-  doc.text(labLines, margin, y + 7);
-  y += 7 + labLines.length * 3.5 + 3;
+  y = (doc as any).lastAutoTable.finalY + 4;
 
-  // Section 4: Root Cause Analysis (5-Why + Fishbone 5M) & Review Lintas Divisi
+  // Step 3: Containment
+  const cont = complaint.investigation.containment;
+  const batchAct = complaint.batchActions;
+  autoTable(doc, {
+    startY: y,
+    margin: { left: margin, right: margin },
+    theme: 'grid',
+    styles: { fontSize: 7.2, cellPadding: 2 },
+    headStyles: { fillColor: [254, 243, 199], textColor: [146, 64, 14], fontStyle: 'bold' },
+    head: [['STEP 3 — CONTAINMENT & PENGAMANAN STOK']],
+    body: [
+      [
+        `Kebutuhan Containment: ${cont?.containmentRequired ? 'DIPERLUKAN' : 'Tidak Diperlukan / Opsional'} | Karantina Gudang: ${batchAct.quarantineTriggered ? `AKTIF (${batchAct.quarantineLotRef || complaint.batchNumber})` : 'Tidak Aktif'} | Recall: ${batchAct.recallActivated ? `AKTIF (${batchAct.recallScope || '-'})` : 'Tidak'}\nRencana & Koordinasi: ${cont?.containmentActionPlan || '-'} ${cont?.coordinationNotes ? `(${cont.coordinationNotes})` : ''}`,
+      ],
+    ],
+  });
+
+  y = (doc as any).lastAutoTable.finalY + 4;
+
+  // Step 4-6: Multi-Department Investigation Tasks & QA Review
+  const taskRows = (complaint.investigation.investigationTasks || []).map((t) => [
+    t.departmentLabel,
+    t.title,
+    INVESTIGATION_TASK_STATUS_LABELS[t.status] || t.status,
+    t.findings || '-',
+    t.qaReviewNote || (t.status === 'APPROVED' ? 'Disetujui QA' : '-'),
+  ]);
+
+  autoTable(doc, {
+    startY: y,
+    margin: { left: margin, right: margin },
+    theme: 'grid',
+    styles: { fontSize: 7, cellPadding: 1.9 },
+    headStyles: { fillColor: [15, 23, 42], textColor: [255, 255, 255], fontStyle: 'bold' },
+    head: [['Departemen', 'Tugas Investigasi (Step 4)', 'Status Tugas', 'Hasil Pemeriksaan (Step 5)', 'Review QA (Step 6)']],
+    body: taskRows.length > 0 ? taskRows : [['-', 'Belum ada tugas investigasi departemen', '-', '-', '-']],
+  });
+
+  y = (doc as any).lastAutoTable.finalY + 4;
+
+  // Step 7-8: Root Cause Analysis & CAPA
   const fw = complaint.investigation.rootCauseFiveWhys;
   const fb = complaint.investigation.fishbone5M;
-  const fiveWhyText = [
-    fw.why1 ? `Why 1: ${fw.why1}` : '',
-    fw.why2 ? `Why 2: ${fw.why2}` : '',
-    fw.why3 ? `Why 3: ${fw.why3}` : '',
-    fw.why4 ? `Why 4: ${fw.why4}` : '',
-    fw.why5 ? `Why 5: ${fw.why5}` : '',
-  ]
-    .filter(Boolean)
-    .join('\n') || '-';
+  const fiveWhyText =
+    [
+      fw.why1 ? `Why 1: ${fw.why1}` : '',
+      fw.why2 ? `Why 2: ${fw.why2}` : '',
+      fw.why3 ? `Why 3: ${fw.why3}` : '',
+      fw.why4 ? `Why 4: ${fw.why4}` : '',
+      fw.why5 ? `Why 5: ${fw.why5}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n') || '-';
 
-  const fishboneText = [
-    `Faktor Dominan: ${fb.primaryFactor}`,
-    fb.man ? `Man: ${fb.man}` : '',
-    fb.machine ? `Machine: ${fb.machine}` : '',
-    fb.material ? `Material: ${fb.material}` : '',
-    fb.method ? `Method: ${fb.method}` : '',
-    fb.environment ? `Environment: ${fb.environment}` : '',
-  ]
-    .filter(Boolean)
-    .join(' | ');
-
-  const deptReviewsText =
-    (complaint.investigation.departmentReviews || [])
-      .map(
-        (r) =>
-          `${r.departmentLabel} (${r.status}): ${r.responseNotes || r.questionPrompt}${r.respondedByName ? ` — ${r.respondedByName}` : ''}`
-      )
-      .join('\n') || 'Tidak ada permintaan review departemen tambahan.';
+  const capaSummaryText =
+    linkedCapas.length > 0
+      ? linkedCapas
+          .map(
+            (c) =>
+              `• ${c.capaNumber} [${CAPA_ACTION_TYPE_LABELS[c.actionType]}]: ${c.title} — PIC ${c.assigneeName} (${CAPA_DEPARTMENT_LABELS[c.department] || c.department}, Target ${c.dueDate}) [${CAPA_STATUS_LABELS[c.status]}]`
+          )
+          .join('\n')
+      : 'Belum ada tindakan CAPA terdaftar.';
 
   autoTable(doc, {
     startY: y,
@@ -1472,78 +1546,263 @@ export async function generateComplaintReportPdf(
     theme: 'grid',
     styles: { fontSize: 7, cellPadding: 2 },
     headStyles: { fillColor: [241, 245, 249], textColor: [15, 23, 42], fontStyle: 'bold' },
-    head: [['ANALISIS AKAR MASALAH (5-WHY & FISHBONE 5M)', 'REVIEW LINTAS DEPARTEMEN & RINGKASAN TEKNIS']],
+    head: [['STEP 7 — AKAR PENYEBAB (5-WHY & FISHBONE 5M)', 'STEP 7 & 8 — RENCANA & IMPLEMENTASI CAPA']],
     body: [
       [
-        `5-Why:\n${fiveWhyText}\n\nFishbone 5M:\n${fishboneText}`,
-        `Ringkasan Teknis QA:\n${complaint.investigation.technicalSummary || '-'}\n\nReview Departemen:\n${deptReviewsText}`,
+        `Faktor Dominan: ${fb.primaryFactor}\nRingkasan Teknis: ${complaint.investigation.technicalSummary || fw.summary || '-'}\n${fiveWhyText}`,
+        capaSummaryText,
       ],
     ],
   });
 
   y = (doc as any).lastAutoTable.finalY + 4;
 
-  // Section 5: Putusan Validitas, Pengendalian Batch & Otorisasi
-  const batchAct = complaint.batchActions;
-  const actionSummary = [
-    `Validitas: ${COMPLAINT_VALIDITY_LABELS[complaint.validityDecision]}`,
-    `Resolusi Pelanggan: ${COMPLAINT_RESOLUTION_LABELS[complaint.customerResolution]}`,
-    `Karantina Sisa Stok: ${batchAct.quarantineTriggered ? `AKTIF (${batchAct.quarantineLotRef || complaint.batchNumber})` : 'Tidak Diperlukan'}`,
-    `Tautan Deviasi / CAPA: ${complaint.linkedDeviationNumber || '-'}`,
-    `Protokol Recall: ${batchAct.recallActivated ? `AKTIF (${batchAct.recallScope || '-'})` : 'Tidak'}`,
-  ].join('\n');
-
+  // Step 9 & 10: Effectiveness Verification & Customer Response + Closure
+  const eff = complaint.investigation.effectivenessVerification;
+  const resp = complaint.investigation.customerResponse;
   autoTable(doc, {
     startY: y,
     margin: { left: margin, right: margin },
     theme: 'grid',
-    styles: { fontSize: 7.5, cellPadding: 2.2 },
+    styles: { fontSize: 7.2, cellPadding: 2.2 },
     headStyles: { fillColor: [236, 253, 245], textColor: [6, 95, 70], fontStyle: 'bold' },
-    head: [['KEPUTUSAN FINAL & PENGENDALIAN RISIKO BATCH', 'OTORISASI PENUTUPAN & QR VERIFIKASI']],
+    head: [['STEP 9 — VERIFIKASI EFEKTIVITAS QA', 'STEP 10 — TANGGAPAN PELANGGAN & PENUTUPAN']],
     body: [
       [
-        `${actionSummary}\nCatatan Resolusi: ${complaint.resolutionNotes || '-'}`,
-        `Dibuat Oleh: ${complaint.createdByName || '-'}\nDiinvestigasi QA: ${complaint.investigatedByName || complaint.investigation.labAnalystName || '-'}\nDisahkan Quality Manager: ${complaint.approvedByName || '-'} (${complaint.approvedByNik || '-'})\nStatus: ${complaint.status} (${complaint.closedAt ? formatDateDDMMMYYYY(complaint.closedAt) : 'Draft'})`,
+        `Kriteria Keberhasilan: ${eff?.criteria || '-'}\nHasil Evaluasi QA: ${eff?.evaluationResult || '-'}\nKesimpulan: ${eff?.isEffective === true ? 'EFEKTIF' : eff?.isEffective === false ? 'BELUM EFEKTIF' : 'Belum Dievaluasi'}\nVerifikator: ${eff?.verifiedByName || '-'}`,
+        `Validitas: ${COMPLAINT_VALIDITY_LABELS[complaint.validityDecision]}\nResolusi Pelanggan: ${COMPLAINT_RESOLUTION_LABELS[complaint.customerResolution]}\nRingkasan Tanggapan: ${resp?.responseSummary || complaint.resolutionNotes || '-'}\nPersetujuan Akhir: ${resp?.finalApproverName || complaint.approvedByName || '-'} (${complaint.closedAt ? formatDateDDMMMYYYY(complaint.closedAt) : 'Aktif'})`,
       ],
     ],
   });
 
   if (qrDataUrl) {
     try {
-      const boxY = Math.min((doc as any).lastAutoTable.finalY + 3, 260);
+      const boxY = Math.min((doc as any).lastAutoTable.finalY + 4, 260);
       doc.addImage(qrDataUrl, 'PNG', pageWidth - margin - 22, boxY, 20, 20);
       doc.setFontSize(6.5);
       doc.setTextColor(100, 116, 139);
-      doc.text(`Verifikasi Dokumen CPKB: ${complaint.complaintNumber}`, margin, boxY + 6);
+      doc.text(`Verifikasi Resmi Dokumen CPKB: ${complaint.complaintNumber}`, margin, boxY + 6);
     } catch {}
   }
 
   const safeTicket = sanitizeFilePart(complaint.complaintNumber, 'COMP');
   const safeProd = sanitizeFilePart(complaint.productName, 'Produk').slice(0, 32);
-  const fileName = `Laporan_Keluhan_Investigasi_${safeTicket}_${safeProd}.pdf`;
+  const fileName = `Laporan_Investigasi_CPKB_${safeTicket}_${safeProd}.pdf`;
 
   return {
     blob: doc.output('blob'),
     fileName,
     folderCategory: 'regulatory',
     parentFolderId,
-    description: `Laporan Resmi Penanganan Keluhan & Investigasi CPKB ${complaint.complaintNumber} - ${complaint.productName} (Batch ${complaint.batchNumber})`,
-    documentLabel: `Laporan Keluhan ${complaint.complaintNumber}`,
+    description: `Laporan Investigasi Keluhan 10 Tahap CPKB ${complaint.complaintNumber} - ${complaint.productName}`,
+    documentLabel: `Laporan Investigasi ${complaint.complaintNumber}`,
+  };
+}
+
+export async function generateCustomerResponsePdf(
+  complaint: QualityComplaintRecord,
+  parentFolderId?: string
+): Promise<OfficialPdfPayload> {
+  const logoDataUrl = await loadLogoDataUrl();
+  const qrDataUrl = await createQrDataUrl(
+    `https://larassanti.co.id/quality/complaints/response?no=${encodeURIComponent(complaint.complaintNumber)}`
+  );
+
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const margin = 14;
+  const contentWidth = pageWidth - margin * 2;
+
+  let y = drawCompanyHeader(doc, {
+    logoDataUrl,
+    docNumber: 'FRM-QA-CMP-RESP-001',
+    effectiveDate: formatDateDDMMMYYYY(
+      complaint.investigation.customerResponse?.responseDate ||
+        complaint.closedAt ||
+        new Date().toISOString()
+    ),
+    replacesDocNumber: `Ref: ${complaint.complaintNumber}`,
+    docTitle: 'SURAT TANGGAPAN RESMI KELUHAN PELANGGAN',
+    subTitle: `Quality Assurance Department · PT Larassanti Makmur Sejahtera`,
+    accentRgb: [15, 23, 42],
+  });
+
+  // Addressee Block
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9);
+  doc.setTextColor(15, 23, 42);
+  doc.text(`Kepada Yth,`, margin, y + 2);
+  doc.setFont('helvetica', 'bold');
+  doc.text(`${complaint.customerName || '-'}`, margin, y + 7);
+  doc.setFont('helvetica', 'normal');
+  doc.text(`U.p. Bapak/Ibu ${complaint.contactPerson || '-'} (${complaint.phoneOrEmail || '-'})`, margin, y + 12);
+  doc.text(
+    `Perihal: Tanggapan Resmi Penanganan Keluhan No. ${complaint.complaintNumber} — ${complaint.productName}`,
+    margin,
+    y + 19
+  );
+  y += 24;
+
+  // Batch Summary Table
+  const batchRows = (complaint.affectedBatches || []).map((b, i) => [
+    String(i + 1),
+    b.batchNumber || '-',
+    b.productionDate ? formatDateDDMMMYYYY(b.productionDate) : '-',
+    b.expiredDate ? formatDateDDMMMYYYY(b.expiredDate) : '-',
+    `${b.quantityComplained || 0} ${b.unit || 'Pcs'}`,
+  ]);
+
+  autoTable(doc, {
+    startY: y,
+    margin: { left: margin, right: margin },
+    theme: 'grid',
+    styles: { fontSize: 8, cellPadding: 2.2 },
+    headStyles: { fillColor: [241, 245, 249], textColor: [15, 23, 42], fontStyle: 'bold' },
+    head: [['No', 'Nomor Batch', 'Tgl Produksi', 'Tgl Kedaluwarsa', 'Kuantitas Keluhan']],
+    body: batchRows.length > 0 ? batchRows : [['1', complaint.batchNumber, '-', '-', `${complaint.affectedQty} ${complaint.affectedUnit}`]],
+  });
+
+  y = (doc as any).lastAutoTable.finalY + 6;
+
+  // Body Sections
+  const resp = complaint.investigation.customerResponse;
+  const sections: Array<{ title: string; body: string }> = [
+    {
+      title: '1. Ringkasan Keluhan Diterima',
+      body: `Kami telah menerima laporan keluhan pada tanggal ${formatDateDDMMMYYYY(complaint.receivedDate || complaint.createdAt)} melalui ${COMPLAINT_CHANNEL_LABELS[complaint.complaintChannel] || complaint.complaintChannel} terkait produk ${complaint.productName} (${complaint.productCode || '-'}) dengan kategori "${complaint.complaintCategory}". Uraian: ${complaint.complaintDescription}`,
+    },
+    {
+      title: '2. Hasil Evaluasi & Investigasi Tim Quality Assurance',
+      body:
+        complaint.investigation.technicalSummary ||
+        complaint.investigation.rootCauseFiveWhys.summary ||
+        complaint.investigation.labConclusion ||
+        `Tim QA dan departemen terkait telah menyelesaikan peninjauan batch serta dokumentasi produksi untuk kasus ${complaint.complaintNumber}. Status validitas: ${COMPLAINT_VALIDITY_LABELS[complaint.validityDecision]}.`,
+    },
+    {
+      title: '3. Tindakan Pengamanan, Perbaikan & Tanggapan Resmi',
+      body:
+        resp?.responseSummary ||
+        complaint.resolutionNotes ||
+        `Keputusan tindak lanjut pelanggan: ${COMPLAINT_RESOLUTION_LABELS[complaint.customerResolution]}.`,
+    },
+  ];
+
+  sections.forEach((sec) => {
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9);
+    doc.setTextColor(15, 23, 42);
+    doc.text(sec.title, margin, y);
+    y += 4.5;
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8.5);
+    const lines = doc.splitTextToSize(sec.body, contentWidth);
+    doc.text(lines, margin, y);
+    y += lines.length * 4 + 4;
+  });
+
+  // Closing & Signature
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.5);
+  const closingLines = doc.splitTextToSize(
+    'Demikian surat tanggapan resmi ini kami sampaikan sebagai bentuk komitmen mutu dan kepatuhan standar CPKB PT Larassanti Makmur Sejahtera. Atas perhatian dan kerja sama Anda, kami ucapkan terima kasih.',
+    contentWidth
+  );
+  doc.text(closingLines, margin, y + 2);
+  y += closingLines.length * 4 + 10;
+
+  doc.setFont('helvetica', 'bold');
+  doc.text('Hormat kami,', margin, y);
+  doc.text('Quality Assurance / Quality Manager', margin, y + 5);
+  doc.text(
+    `${resp?.finalApproverName || complaint.approvedByName || complaint.investigatedByName || 'Quality Assurance Team'}`,
+    margin,
+    y + 20
+  );
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7.5);
+  doc.text(
+    `Resolusi: ${COMPLAINT_RESOLUTION_LABELS[complaint.customerResolution]}`,
+    margin,
+    y + 25
+  );
+
+  if (qrDataUrl) {
+    try {
+      doc.addImage(qrDataUrl, 'PNG', pageWidth - margin - 24, y, 22, 22);
+      doc.setFontSize(6.5);
+      doc.setTextColor(100, 116, 139);
+      doc.text('Verifikasi Surat Resmi', pageWidth - margin - 24, y + 25);
+    } catch {}
+  }
+
+  const safeTicket = sanitizeFilePart(complaint.complaintNumber, 'COMP');
+  const safeCust = sanitizeFilePart(complaint.customerName, 'Pelanggan').slice(0, 24);
+  const fileName = `Surat_Tanggapan_Pelanggan_${safeTicket}_${safeCust}.pdf`;
+
+  return {
+    blob: doc.output('blob'),
+    fileName,
+    folderCategory: 'regulatory',
+    parentFolderId,
+    description: `Surat Tanggapan Resmi Pelanggan ${complaint.complaintNumber} - ${complaint.customerName}`,
+    documentLabel: `Surat Tanggapan ${complaint.complaintNumber}`,
   };
 }
 
 export async function autoArchiveComplaintReportPdf(
-  complaint: QualityComplaintRecord
-): Promise<{ ok: boolean; file?: DriveFileItem; cancelled?: boolean; errorMessage?: string }> {
+  complaint: QualityComplaintRecord,
+  linkedCapas: CapaActionRecord[] = []
+): Promise<{ ok: boolean; file?: DriveFileItem; queued?: boolean; cancelled?: boolean; errorMessage?: string }> {
   try {
-    const folderId = await googleDriveService.ensureComplaintFolderId(complaint.complaintNumber);
-    const payload = await generateComplaintReportPdf(complaint, folderId);
-    return await uploadOfficialPdfPayload(payload, { interactiveAuth: true });
+    let folderId: string | undefined;
+    try {
+      folderId = await googleDriveService.ensureComplaintFolderId(complaint.complaintNumber);
+    } catch {
+      folderId = undefined;
+    }
+    const payload = await generateComplaintReportPdf(complaint, folderId, linkedCapas);
+    return await uploadOfficialPdfPayload(payload, {
+      interactiveAuth: true,
+      queueMeta: {
+        docType: 'complaint_report',
+        sourceId: complaint.id || complaint.complaintNumber,
+        docNumber: complaint.complaintNumber,
+      },
+    });
   } catch (err: any) {
     console.warn('[OfficialPDF] Failed generating/uploading Complaint PDF:', err);
     return {
       ok: false,
       errorMessage: err?.message || 'Gagal mengarsipkan PDF Laporan Keluhan ke Google Drive.',
+    };
+  }
+}
+
+export async function autoArchiveCustomerResponsePdf(
+  complaint: QualityComplaintRecord
+): Promise<{ ok: boolean; file?: DriveFileItem; queued?: boolean; cancelled?: boolean; errorMessage?: string }> {
+  try {
+    let folderId: string | undefined;
+    try {
+      folderId = await googleDriveService.ensureComplaintFolderId(complaint.complaintNumber);
+    } catch {
+      folderId = undefined;
+    }
+    const payload = await generateCustomerResponsePdf(complaint, folderId);
+    return await uploadOfficialPdfPayload(payload, {
+      interactiveAuth: true,
+      queueMeta: {
+        docType: 'complaint_response',
+        sourceId: complaint.id || complaint.complaintNumber,
+        docNumber: complaint.complaintNumber,
+      },
+    });
+  } catch (err: any) {
+    console.warn('[OfficialPDF] Failed generating/uploading Customer Response PDF:', err);
+    return {
+      ok: false,
+      errorMessage: err?.message || 'Gagal mengarsipkan PDF Surat Tanggapan Pelanggan ke Google Drive.',
     };
   }
 }
@@ -2010,12 +2269,179 @@ export async function startBatchSyncApprovedReports(params?: {
   }
 }
 
-// Automatically scan once per browser session when Google Drive becomes connected
+let isFlushingArchiveQueue = false;
+
+async function buildPayloadForQueueItem(item: DriveArchiveQueueItem): Promise<OfficialPdfPayload | null> {
+  if (item.doc_type === 'qc') {
+    let report = await qualityService.getReportById(item.source_id).catch(() => null);
+    if (!report) {
+      const allReports = await qualityService.getReports().catch(() => []);
+      report =
+        allReports.find((r) => r.id === item.source_id || r.lotInternalNumber === item.doc_number || r.grnNumber === item.doc_number) ||
+        null;
+    }
+    return report ? generateQcReportPdf(report) : null;
+  }
+
+  if (item.doc_type === 'ipc') {
+    const [batches, allProducts] = await Promise.all([
+      ipcBulkService.getBatches().catch(() => [] as IpcBulkTest[]),
+      productService.getProducts().catch(() => [] as Product[]),
+    ]);
+    const batch = batches.find((b) => b.id === item.source_id || b.batchNo === item.doc_number);
+    if (!batch) return null;
+    const matchedProduct =
+      allProducts.find((p) => batch.productCode && (p.productCode || p.code) === batch.productCode) ||
+      allProducts.find((p) => p.name === batch.productName) ||
+      null;
+    return generateIpcReportPdf(batch, matchedProduct);
+  }
+
+  if (item.doc_type === 'grn') {
+    const records = await warehouseService.getGrnRecords().catch(() => [] as GrnRecord[]);
+    const rec = records.find((r) => r.id === item.source_id || r.grnNumber === item.doc_number);
+    return rec ? generateGrnReportPdf(rec) : null;
+  }
+
+  if (item.doc_type === 'complaint_report' || item.doc_type === 'complaint_response') {
+    const complaints = await complaintService.getComplaints().catch(() => []);
+    const comp = complaints.find((c) => c.id === item.source_id || c.complaintNumber === item.doc_number);
+    if (!comp) return null;
+    const folderId = item.parent_folder_id || (await googleDriveService.ensureComplaintFolderId(comp.complaintNumber));
+    if (item.doc_type === 'complaint_response') {
+      return generateCustomerResponsePdf(comp, folderId);
+    }
+    const capas = await capaService.getCapasBySource('COMPLAINT', comp.id).catch(() => []);
+    return generateComplaintReportPdf(comp, folderId, capas);
+  }
+
+  if (item.doc_type === 'deviation') {
+    const deviations = await deviationService.getDeviations().catch(() => []);
+    const dev = deviations.find((d) => d.id === item.source_id || d.deviationNumber === item.doc_number);
+    if (!dev) return null;
+    const folderId = item.parent_folder_id || (await googleDriveService.ensureDeviationFolderId(dev.deviationNumber));
+    const capas = await capaService.getCapasBySource('DEVIATION', dev.id).catch(() => []);
+    const payload = await generateDeviationReportPdf(dev, capas);
+    payload.parentFolderId = folderId;
+    return payload;
+  }
+
+  return null;
+}
+
+export async function flushPendingDriveArchiveQueue(): Promise<{
+  processed: number;
+  archived: number;
+  failed: number;
+}> {
+  if (isFlushingArchiveQueue) {
+    return { processed: 0, archived: 0, failed: 0 };
+  }
+  isFlushingArchiveQueue = true;
+
+  let processed = 0;
+  let archived = 0;
+  let failed = 0;
+
+  try {
+    if (!googleDriveService.isConnected()) {
+      const status = await googleDriveService.refreshServerStatus();
+      if (!status.connected) {
+        return { processed: 0, archived: 0, failed: 0 };
+      }
+    }
+
+    const { items } = await googleDriveService.getArchiveQueue(false).catch(() => ({
+      items: [] as DriveArchiveQueueItem[],
+      summary: { queued: 0, processing: 0, failed: 0, archived: 0 },
+    }));
+
+    const pendingItems = items.filter((i) => i.status !== 'ARCHIVED' && (i.retry_count || 0) < 5);
+    if (pendingItems.length === 0) {
+      return { processed: 0, archived: 0, failed: 0 };
+    }
+
+    for (const item of pendingItems) {
+      processed++;
+      await googleDriveService.updateArchiveQueueItem(item.id, { status: 'PROCESSING' });
+
+      try {
+        const payload = await buildPayloadForQueueItem(item);
+        if (!payload) {
+          await googleDriveService.updateArchiveQueueItem(item.id, {
+            status: 'FAILED',
+            incrementRetry: true,
+            lastError: `Dokumen sumber ${item.doc_number} tidak ditemukan lagi di Cloudflare D1.`,
+          });
+          failed++;
+          continue;
+        }
+
+        const uploaded = await googleDriveService.uploadFile(
+          payload.fileName,
+          'application/pdf',
+          payload.blob,
+          payload.parentFolderId,
+          payload.folderCategory,
+          payload.description
+        );
+
+        await googleDriveService.updateArchiveQueueItem(item.id, { status: 'ARCHIVED', lastError: null });
+        archived++;
+
+        // Clear matching queued toast job if still visible
+        const matchingJob = activeJobs.find(
+          (j) =>
+            j.status === 'queued' &&
+            (j.fileName === payload.fileName || j.queueMeta?.sourceId === item.source_id)
+        );
+        if (matchingJob) {
+          upsertJob({
+            ...matchingJob,
+            status: 'success',
+            webViewLink: googleDriveService.getFilePreviewUrl(uploaded.id),
+            message: `Antrean pulih: PDF "${uploaded.name || payload.fileName}" berhasil diunggah ke Google Drive.`,
+          });
+        }
+      } catch (err: any) {
+        const isAuthOrNet =
+          (err instanceof DriveAuthError &&
+            ['DRIVE_NOT_CONFIGURED', 'REFRESH_TOKEN_INVALID', 'APP_AUTH_REQUIRED'].includes(err.code)) ||
+          /network|failed to fetch|timeout|502|503|504/i.test(String(err?.message || ''));
+
+        await googleDriveService.updateArchiveQueueItem(item.id, {
+          status: isAuthOrNet ? 'QUEUED' : 'FAILED',
+          incrementRetry: !isAuthOrNet,
+          lastError: err?.message || 'Gagal mengunggah ulang dokumen antrean.',
+        });
+        failed++;
+
+        if (isAuthOrNet) {
+          break;
+        }
+      }
+
+      await sleep(150);
+    }
+
+    if (archived > 0) {
+      departmentNotificationService.invalidateCache();
+    }
+    return { processed, archived, failed };
+  } finally {
+    isFlushingArchiveQueue = false;
+  }
+}
+
+// Automatically flush queued PDFs & scan approved reports once Google Drive becomes connected
 googleDriveService.subscribeAuthState((state) => {
-  if (state.isConnected && !autoScanTriggeredForSession && batchSyncState.status === 'idle') {
-    autoScanTriggeredForSession = true;
-    void scanMissingApprovedReports({ interactiveAuth: false });
-  } else if (!state.isConnected) {
+  if (state.isConnected) {
+    void flushPendingDriveArchiveQueue();
+    if (!autoScanTriggeredForSession && batchSyncState.status === 'idle') {
+      autoScanTriggeredForSession = true;
+      void scanMissingApprovedReports({ interactiveAuth: false });
+    }
+  } else {
     autoScanTriggeredForSession = false;
   }
 });
@@ -2049,6 +2475,59 @@ export async function generateDeviationReportPdf(
   const ageDays = getDeviationAgeDays(deviation);
   const slaDays = getDeviationSlaDays(deviation.severity);
   const reviewProg = getDeviationReviewProgress(deviation);
+  const v2Wf = isDeviationV2(deviation) ? deviation.workflowData : undefined;
+
+  const identityBody: any[] = [
+    [
+      { content: 'Nomor Deviasi', styles: { fontStyle: 'bold', textColor: [71, 85, 105] } },
+      { content: deviation.deviationNumber, styles: { fontStyle: 'bold' } },
+      { content: 'Tanggal Laporan', styles: { fontStyle: 'bold', textColor: [71, 85, 105] } },
+      { content: formatDateDDMMMYYYY(deviation.createdAt) },
+    ],
+    [
+      { content: 'Topik Penyimpangan', styles: { fontStyle: 'bold', textColor: [71, 85, 105] } },
+      { content: deviation.title || '-', colSpan: 3, styles: { fontStyle: 'bold' } },
+    ],
+    [
+      { content: 'Kategori Masalah', styles: { fontStyle: 'bold', textColor: [71, 85, 105] } },
+      { content: DEVIATION_CATEGORY_LABELS[deviation.category] || deviation.category },
+      { content: 'Tingkat Keparahan', styles: { fontStyle: 'bold', textColor: [71, 85, 105] } },
+      { content: `${deviation.severity} (Target SLA ${slaDays} hari • Umur ${ageDays} hari)`, styles: { fontStyle: 'bold' } },
+    ],
+    [
+      { content: 'Pelapor / Dept Asal', styles: { fontStyle: 'bold', textColor: [71, 85, 105] } },
+      { content: `${deviation.initiatorName} (${deviation.initiatorNik}) • ${getDeviationDepartmentLabel(deviation.department)}` },
+      { content: 'No. Batch / Lot', styles: { fontStyle: 'bold', textColor: [71, 85, 105] } },
+      { content: deviation.batchNumber || '-', styles: { fontStyle: 'bold' } },
+    ],
+    [
+      { content: 'Material / Produk', styles: { fontStyle: 'bold', textColor: [71, 85, 105] } },
+      {
+        content: [deviation.materialCode, deviation.materialName].filter(Boolean).join(' - ') || '-',
+        colSpan: 3,
+      },
+    ],
+    [
+      { content: 'Kronologi Kejadian', styles: { fontStyle: 'bold', textColor: [71, 85, 105] } },
+      { content: deviation.description || '-', colSpan: 3 },
+    ],
+  ];
+
+  if (v2Wf) {
+    identityBody.push([
+      { content: 'Tindakan Segera', styles: { fontStyle: 'bold', textColor: [71, 85, 105] } },
+      { content: v2Wf.immediateAction || '-', colSpan: 3 },
+    ]);
+    identityBody.push([
+      { content: 'Karantina Batch Gudang', styles: { fontStyle: 'bold', textColor: [71, 85, 105] } },
+      {
+        content: v2Wf.batchQuarantine.executed
+          ? `HOLD AKTIF (${v2Wf.batchQuarantine.lotRef || '-'}) — ${v2Wf.batchQuarantine.holdNote || ''}`
+          : 'Tidak memerlukan karantina / belum diaktifkan',
+        colSpan: 3,
+      },
+    ]);
+  }
 
   // I. Identitas Penyimpangan & Batch Terdampak
   autoTable(doc, {
@@ -2058,41 +2537,7 @@ export async function generateDeviationReportPdf(
     styles: { fontSize: 7.4, cellPadding: 1.9, textColor: [15, 23, 42], lineColor: [203, 213, 225] },
     headStyles: { fillColor: [241, 245, 249], textColor: [15, 23, 42], fontStyle: 'bold' },
     head: [[{ content: 'I. IDENTITAS PENYIMPANGAN & MATERIAL / BATCH TERDAMPAK', colSpan: 4 }]],
-    body: [
-      [
-        { content: 'Nomor Deviasi', styles: { fontStyle: 'bold', textColor: [71, 85, 105] } },
-        { content: deviation.deviationNumber, styles: { fontStyle: 'bold' } },
-        { content: 'Tanggal Laporan', styles: { fontStyle: 'bold', textColor: [71, 85, 105] } },
-        { content: formatDateDDMMMYYYY(deviation.createdAt) },
-      ],
-      [
-        { content: 'Topik Penyimpangan', styles: { fontStyle: 'bold', textColor: [71, 85, 105] } },
-        { content: deviation.title || '-', colSpan: 3, styles: { fontStyle: 'bold' } },
-      ],
-      [
-        { content: 'Kategori Masalah', styles: { fontStyle: 'bold', textColor: [71, 85, 105] } },
-        { content: DEVIATION_CATEGORY_LABELS[deviation.category] || deviation.category },
-        { content: 'Tingkat Keparahan', styles: { fontStyle: 'bold', textColor: [71, 85, 105] } },
-        { content: `${deviation.severity} (Target SLA ${slaDays} hari • Umur ${ageDays} hari)`, styles: { fontStyle: 'bold' } },
-      ],
-      [
-        { content: 'Pelapor / Dept Asal', styles: { fontStyle: 'bold', textColor: [71, 85, 105] } },
-        { content: `${deviation.initiatorName} (${deviation.initiatorNik}) • ${getDeviationDepartmentLabel(deviation.department)}` },
-        { content: 'No. Batch / Lot', styles: { fontStyle: 'bold', textColor: [71, 85, 105] } },
-        { content: deviation.batchNumber || '-', styles: { fontStyle: 'bold' } },
-      ],
-      [
-        { content: 'Material / Produk', styles: { fontStyle: 'bold', textColor: [71, 85, 105] } },
-        {
-          content: [deviation.materialCode, deviation.materialName].filter(Boolean).join(' - ') || '-',
-          colSpan: 3,
-        },
-      ],
-      [
-        { content: 'Kronologi Kejadian', styles: { fontStyle: 'bold', textColor: [71, 85, 105] } },
-        { content: deviation.description || '-', colSpan: 3 },
-      ],
-    ],
+    body: identityBody,
     columnStyles: {
       0: { cellWidth: 34 },
       1: { cellWidth: 62 },
@@ -2220,6 +2665,35 @@ export async function generateDeviationReportPdf(
   });
 
   y = ((doc as any).lastAutoTable?.finalY || y + 36) + 5;
+
+  if (v2Wf && (v2Wf.effectiveness.criteria || v2Wf.effectiveness.resultSummary)) {
+    autoTable(doc, {
+      startY: y,
+      margin: { left: margin, right: margin },
+      theme: 'grid',
+      styles: { fontSize: 7.2, cellPadding: 1.8, textColor: [15, 23, 42], lineColor: [203, 213, 225] },
+      headStyles: { fillColor: [241, 245, 249], textColor: [15, 23, 42], fontStyle: 'bold' },
+      head: [[{ content: 'V. VERIFIKASI EFEKTIVITAS TINDAKAN CAPA', colSpan: 2 }]],
+      body: [
+        ['Kriteria Keberhasilan', v2Wf.effectiveness.criteria || '-'],
+        ['Hasil Evaluasi QA / QM', v2Wf.effectiveness.resultSummary || '-'],
+        [
+          'Status Efektivitas',
+          v2Wf.effectiveness.isEffective === true
+            ? 'Efektif (Terverifikasi)'
+            : v2Wf.effectiveness.isEffective === false
+            ? 'Belum Efektif (Perlu Tindak Lanjut)'
+            : 'Menunggu Evaluasi',
+        ],
+      ],
+      columnStyles: {
+        0: { cellWidth: 42, fontStyle: 'bold', textColor: [71, 85, 105] },
+        1: { cellWidth: contentWidth - 42 },
+      },
+    });
+    y = ((doc as any).lastAutoTable?.finalY || y + 25) + 5;
+  }
+
   y = ensurePageSpace(doc, y, 36);
 
   // V. Otorisasi Penutupan & QR Verifikasi
@@ -2297,4 +2771,37 @@ export async function generateDeviationReportPdf(
     documentLabel: `Deviasi ${deviation.deviationNumber}`,
   };
 }
+
+export async function autoArchiveDeviationReportPdf(
+  deviation: DeviationReport,
+  linkedCapas: CapaActionRecord[] = []
+): Promise<{ ok: boolean; file?: DriveFileItem; queued?: boolean; cancelled?: boolean; errorMessage?: string }> {
+  try {
+    let folderId: string | undefined;
+    try {
+      folderId = await googleDriveService.ensureDeviationFolderId(deviation.deviationNumber);
+    } catch {
+      folderId = undefined;
+    }
+    const payload = await generateDeviationReportPdf(deviation, linkedCapas);
+    if (folderId) {
+      payload.parentFolderId = folderId;
+    }
+    return await uploadOfficialPdfPayload(payload, {
+      interactiveAuth: true,
+      queueMeta: {
+        docType: 'deviation',
+        sourceId: deviation.id || deviation.deviationNumber,
+        docNumber: deviation.deviationNumber,
+      },
+    });
+  } catch (err: any) {
+    console.warn('[OfficialPDF] Failed generating/uploading Deviation PDF:', err);
+    return {
+      ok: false,
+      errorMessage: err?.message || 'Gagal mengarsipkan PDF Laporan Deviasi ke Google Drive.',
+    };
+  }
+}
+
 

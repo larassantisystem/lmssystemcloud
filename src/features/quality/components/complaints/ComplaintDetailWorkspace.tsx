@@ -3,40 +3,52 @@ import {
   ArrowLeft,
   ArrowUpRight,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Download,
   ExternalLink,
   FileText,
-  FlaskConical,
-  GitBranch,
+  History,
   Loader2,
   Lock,
   Plus,
+  RotateCcw,
   ShieldAlert,
-  Trash2,
   Upload,
-  Users,
   AlertTriangle,
 } from 'lucide-react';
 import {
+  COMPLAINT_CATEGORIES,
+  COMPLAINT_CHANNEL_LABELS,
+  COMPLAINT_CUSTOMER_TYPE_LABELS,
+  COMPLAINT_EVIDENCE_ROLE_LABELS,
   COMPLAINT_RESOLUTION_LABELS,
   COMPLAINT_SEVERITY_LABELS,
-  COMPLAINT_SOURCE_LABELS,
   COMPLAINT_STATUS_LABELS,
   COMPLAINT_VALIDITY_LABELS,
-  ComparativeLabParameter,
   ComplaintCustomerResolution,
   ComplaintEvidenceFile,
+  ComplaintEvidenceRole,
   ComplaintInvestigationData,
+  ComplaintSeverity,
+  ComplaintStatus,
   ComplaintValidityDecision,
-  CrossDeptReviewItem,
+  INVESTIGATION_DEPARTMENT_LABELS,
+  INVESTIGATION_TASK_STATUS_LABELS,
+  InvestigationDepartment,
+  InvestigationTaskItem,
   QualityComplaintRecord,
+  TEN_STEP_DEFINITIONS,
+  isComplaintOverdue,
 } from '../../types/complaintTypes';
 import { complaintService } from '../../services/complaintService';
 import { googleDriveService } from '../../../../core/google/googleDriveService';
 import {
   autoArchiveComplaintReportPdf,
+  autoArchiveCustomerResponsePdf,
   downloadPdfBlob,
   generateComplaintReportPdf,
+  generateCustomerResponsePdf,
 } from '../../../../core/google/officialReportPdfService';
 import { isQualityManager } from '../../../../core/auth/permissionGuard';
 import { UserProfile } from '../../../../types';
@@ -44,11 +56,14 @@ import { formatDateDDMMMYYYY } from '../../../../utils/dateUtils';
 import { capaService } from '../../services/capaService';
 import {
   CAPA_ACTION_TYPE_LABELS,
+  CAPA_DEPARTMENT_LABELS,
   CAPA_STATUS_LABELS,
   CapaActionRecord,
+  CapaActionType,
   getCapaOverdueDays,
 } from '../../types/capaTypes';
 import { CapaCreateModal } from '../capa/CapaCreateModal';
+import { RcaCapaAiAssistantPanel } from '../shared/RcaCapaAiAssistantPanel';
 
 interface ComplaintDetailWorkspaceProps {
   complaint: QualityComplaintRecord;
@@ -57,8 +72,29 @@ interface ComplaintDetailWorkspaceProps {
   onUpdated: (updated: QualityComplaintRecord) => void;
 }
 
-type InvestigationStepTab = 'batch-evidence' | 'comparative-lab' | 'rca-review' | 'decision-approval';
-type RcaSubTab = 'five-whys' | 'fishbone' | 'dept-review';
+function getDefaultOpenStepForStatus(status: ComplaintStatus): number {
+  switch (status) {
+    case 'NEW_COMPLAINT':
+      return 2;
+    case 'QA_ASSESSMENT':
+      return 2;
+    case 'CONTAINMENT':
+      return 3;
+    case 'INVESTIGATION':
+      return 4;
+    case 'ROOT_CAUSE_CAPA':
+      return 7;
+    case 'CAPA_IMPLEMENTATION':
+      return 8;
+    case 'EFFECTIVENESS_VERIFICATION':
+      return 9;
+    case 'CLOSED':
+    case 'REJECTED':
+      return 10;
+    default:
+      return 1;
+  }
+}
 
 export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> = ({
   complaint,
@@ -66,28 +102,34 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
   onBack,
   onUpdated,
 }) => {
-  const [activeStep, setActiveStep] = useState<InvestigationStepTab>('batch-evidence');
-  const [rcaSubTab, setRcaSubTab] = useState<RcaSubTab>('five-whys');
+  const [expandedStep, setExpandedStep] = useState<number>(() =>
+    getDefaultOpenStepForStatus(complaint.status)
+  );
+  const [showTimeline, setShowTimeline] = useState(false);
 
-  // Local editable investigation state synced from complaint prop
+  // Local editable copy of investigation synced when complaint changes
   const [inv, setInv] = useState<ComplaintInvestigationData>(() =>
     JSON.parse(JSON.stringify(complaint.investigation))
   );
-  const [validityDecision, setValidityDecision] = useState<ComplaintValidityDecision>(
-    complaint.validityDecision
-  );
-  const [customerResolution, setCustomerResolution] = useState<ComplaintCustomerResolution>(
-    complaint.customerResolution
-  );
-  const [resolutionNotes, setResolutionNotes] = useState<string>(complaint.resolutionNotes || '');
-  const [bpomReportNumber, setBpomReportNumber] = useState<string>(
-    complaint.adverseEvent?.bpomReportNumber || ''
-  );
 
-  // Batch Recall fields
-  const [recallActivated, setRecallActivated] = useState<boolean>(
-    complaint.batchActions.recallActivated
-  );
+  useEffect(() => {
+    setInv(JSON.parse(JSON.stringify(complaint.investigation)));
+    setValidityDecision(complaint.validityDecision);
+    setCustomerResolution(complaint.customerResolution);
+    setResolutionNotes(complaint.resolutionNotes || '');
+    setRecallActivated(complaint.batchActions.recallActivated);
+    setRecallScope(complaint.batchActions.recallScope || '');
+    setRecallUnitsTotal(complaint.batchActions.recallUnitsTotal || complaint.affectedQty || 0);
+    setRecallUnitsRecovered(complaint.batchActions.recallUnitsRecovered || 0);
+    setRecallNotes(complaint.batchActions.recallNotes || '');
+  }, [complaint]);
+
+  // Step 1 extra upload role
+  const [step1UploadRole, setStep1UploadRole] = useState<ComplaintEvidenceRole>('SUPPORTING_DOC');
+
+  // Step 3 Containment & Recall
+  const [quarantineNote, setQuarantineNote] = useState(complaint.batchActions.quarantineQtyNote || '');
+  const [recallActivated, setRecallActivated] = useState<boolean>(complaint.batchActions.recallActivated);
   const [recallScope, setRecallScope] = useState<string>(complaint.batchActions.recallScope || '');
   const [recallUnitsTotal, setRecallUnitsTotal] = useState<number>(
     complaint.batchActions.recallUnitsTotal || complaint.affectedQty || 0
@@ -97,29 +139,50 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
   );
   const [recallNotes, setRecallNotes] = useState<string>(complaint.batchActions.recallNotes || '');
 
-  // Cross-dept review builder
-  const [newReviewDept, setNewReviewDept] = useState<'production' | 'warehouse' | 'rnd'>('production');
-  const [newReviewPrompt, setNewReviewPrompt] = useState('');
-  const [deptResponses, setDeptResponses] = useState<Record<string, string>>({});
+  // Step 4 Investigation Assignment Builder
+  const [taskDept, setTaskDept] = useState<InvestigationDepartment>('quality');
+  const [taskTitle, setTaskTitle] = useState('');
+  const [taskInstruction, setTaskInstruction] = useState('');
+  const [taskDueDate, setTaskDueDate] = useState(() =>
+    new Date(Date.now() + 2 * 86400000).toISOString().slice(0, 10)
+  );
 
-  // Quarantine prompt
-  const [quarantineNote, setQuarantineNote] = useState('');
-  const [showQuarantineBox, setShowQuarantineBox] = useState(false);
+  // Step 5 Submission drafts per task
+  const [taskFindingsDrafts, setTaskFindingsDrafts] = useState<Record<string, string>>({});
+  const [uploadingTaskId, setUploadingTaskId] = useState<string | null>(null);
 
-  // Evidence upload role
-  const [evidenceRole, setEvidenceRole] =
-    useState<ComplaintEvidenceFile['evidenceRole']>('RETURNED_SAMPLE');
+  // Step 6 QA Review notes per task
+  const [qaReviewNoteDrafts, setQaReviewNoteDrafts] = useState<Record<string, string>>({});
 
-  // Busy states & feedback
-  const [saving, setSaving] = useState(false);
-  const [uploadingFile, setUploadingFile] = useState(false);
-  const [pdfBusy, setPdfBusy] = useState(false);
-  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
-
-  // Linked CAPAs (direct + via linkedDeviationId)
+  // Step 7 & 8 CAPA
   const [linkedCapas, setLinkedCapas] = useState<CapaActionRecord[]>([]);
   const [loadingCapas, setLoadingCapas] = useState(false);
   const [showCreateCapaModal, setShowCreateCapaModal] = useState(false);
+  const [capaDraftPreset, setCapaDraftPreset] = useState<{
+    actionType?: CapaActionType;
+    title?: string;
+    description?: string;
+    department?: string;
+    dueDate?: string;
+  } | null>(null);
+
+  // Step 10 Customer Response & Closure
+  const [validityDecision, setValidityDecision] = useState<ComplaintValidityDecision>(
+    complaint.validityDecision
+  );
+  const [customerResolution, setCustomerResolution] = useState<ComplaintCustomerResolution>(
+    complaint.customerResolution
+  );
+  const [resolutionNotes, setResolutionNotes] = useState<string>(complaint.resolutionNotes || '');
+
+  // UI feedback
+  const [savingKey, setSavingKey] = useState<string | null>(null);
+  const saving = savingKey !== null;
+  const [uploadingFile, setUploadingFile] = useState(false);
+  const [pdfBusyKey, setPdfBusyKey] = useState<string | null>(null);
+  const pdfBusy = pdfBusyKey !== null;
+  const [lastSavedNotice, setLastSavedNotice] = useState<{ step: number; text: string } | null>(null);
+  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   const loadLinkedCapas = async (forceRefresh = false) => {
     setLoadingCapas(true);
@@ -144,8 +207,32 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
     return () => window.removeEventListener('capa_actions_updated', onCapaUpdated);
   }, [complaint.id, complaint.linkedDeviationId]);
 
+  const isClosed = complaint.status === 'CLOSED' || complaint.status === 'REJECTED';
+  const userDept = currentUser.department;
+  const userIsAdminOrQa = currentUser.role === 'admin' || userDept === 'quality';
+  const userIsQm = isQualityManager(currentUser);
+  const overdue = isComplaintOverdue(complaint);
+
+  const tasks = inv.investigationTasks || [];
+  const approvedTasksCount = tasks.filter((t) => t.status === 'APPROVED').length;
+  const submittedTasksCount = tasks.filter((t) => t.status === 'SUBMITTED').length;
+  const returnedTasksCount = tasks.filter((t) => t.status === 'RETURNED').length;
+
+  const verifiedCapasCount = linkedCapas.filter((c) => c.status === 'VERIFIED').length;
   const pendingCapas = linkedCapas.filter((c) => c.status !== 'VERIFIED');
-  const hasUnverifiedCapas = pendingCapas.length > 0;
+
+  const showToast = (type: 'success' | 'error', text: string, step?: number) => {
+    setFeedback({ type, text });
+    if (type === 'success' && step) {
+      setLastSavedNotice({ step, text });
+      setTimeout(() => {
+        setLastSavedNotice((prev) => (prev?.step === step && prev?.text === text ? null : prev));
+      }, 6000);
+    }
+    setTimeout(() => {
+      setFeedback((prev) => (prev?.text === text ? null : prev));
+    }, 6000);
+  };
 
   const openCentralCapaMenu = () => {
     if (typeof window !== 'undefined') {
@@ -153,18 +240,51 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
     }
   };
 
-  const isClosed = complaint.status === 'CLOSED';
-  const userDept = currentUser.department;
-  const userIsAdminOrQa = currentUser.role === 'admin' || userDept === 'quality';
-  const userIsQm = isQualityManager(currentUser);
-
-  const showToast = (type: 'success' | 'error', text: string) => {
-    setFeedback({ type, text });
-    setTimeout(() => setFeedback(null), 6000);
+  const openCapaByNumber = (capa: CapaActionRecord) => {
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('navigate-to-module', {
+          detail: {
+            tab: 'capa',
+            capaId: capa.id,
+            capaNumber: capa.capaNumber,
+          },
+        })
+      );
+    }
   };
 
-  // Evidence upload directly to server Google Drive proxy
-  const handleUploadMoreEvidence = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  // Manual Main Case Status switcher (independent from tasks/CAPAs)
+  const handleChangeMainStatus = async (nextStatus: ComplaintStatus) => {
+    if (nextStatus === complaint.status) return;
+    setSavingKey('main-status');
+    try {
+      const updated = await complaintService.updateComplaint(
+        complaint.id,
+        {
+          status: nextStatus,
+          closedAt: nextStatus === 'CLOSED' || nextStatus === 'REJECTED' ? new Date().toISOString() : undefined,
+        },
+        {
+          actorName: currentUser.name,
+          actorNik: currentUser.nik,
+          actorDepartment: currentUser.department,
+          actionTitle: `Status Kasus Utama Diubah ke ${COMPLAINT_STATUS_LABELS[nextStatus]}`,
+          detail: `Diperbarui oleh ${currentUser.name} (${currentUser.department}).`,
+          stage: 'QA_ASSESSMENT',
+        }
+      );
+      onUpdated(updated);
+      showToast('success', `Status kasus utama diperbarui ke ${COMPLAINT_STATUS_LABELS[nextStatus]}.`);
+    } catch (err: any) {
+      showToast('error', err?.message || 'Gagal memperbarui status kasus utama.');
+    } finally {
+      setSavingKey(null);
+    }
+  };
+
+  // Step 1: Additional evidence upload
+  const handleStep1Upload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
@@ -173,10 +293,13 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
       const uploaded = await googleDriveService.uploadComplaintEvidenceFile(
         file,
         complaint.complaintNumber,
-        evidenceRole,
+        step1UploadRole,
         currentUser.name
       );
-      const nextFiles = [uploaded, ...complaint.evidenceFiles];
+      const nextFiles: ComplaintEvidenceFile[] = [
+        { ...uploaded, evidenceRole: step1UploadRole },
+        ...complaint.evidenceFiles,
+      ];
       const updated = await complaintService.updateComplaint(
         complaint.id,
         { evidenceFiles: nextFiles },
@@ -184,29 +307,349 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
           actorName: currentUser.name,
           actorNik: currentUser.nik,
           actorDepartment: currentUser.department,
-          actionTitle: `Upload Lampiran (${evidenceRole})`,
+          actionTitle: `Upload Bukti (${COMPLAINT_EVIDENCE_ROLE_LABELS[step1UploadRole]})`,
           detail: `File "${uploaded.fileName}" diunggah ke Google Drive.`,
-          stage: 'BATCH_AUDIT',
+          stage: 'NEW_COMPLAINT',
         }
       );
       onUpdated(updated);
-      showToast('success', `Lampiran "${uploaded.fileName}" tersimpan di Google Drive.`);
+      showToast('success', `Bukti "${uploaded.fileName}" berhasil diunggah ke Google Drive.`);
     } catch (err: any) {
-      showToast('error', err?.message || 'Gagal mengunggah file lampiran ke Google Drive.');
+      showToast('error', err?.message || 'Gagal mengunggah bukti ke Google Drive.');
     } finally {
       setUploadingFile(false);
     }
   };
 
-  // Save Stage 2A: Batch Audit & Returned Sample Receipt
-  const handleSaveBatchAudit = async () => {
-    setSaving(true);
+  // Step 2: QA Assessment Save
+  const handleSaveQaAssessment = async () => {
+    setSavingKey('qa-assessment');
+    try {
+      const qa = inv.qaAssessment;
+      const nextRisk: ComplaintSeverity = qa.riskLevel || complaint.severity;
+      const nextSourceType = qa.isAdverseEvent ? 'ADVERSE_EVENT' : complaint.sourceType === 'ADVERSE_EVENT' ? 'MAKLON_B2B' : complaint.sourceType;
+      const nextInv: ComplaintInvestigationData = {
+        ...inv,
+        qaAssessment: {
+          ...qa,
+          assessedByName: currentUser.name,
+          assessedByNik: currentUser.nik,
+          assessedAt: new Date().toISOString(),
+        },
+      };
+      const updated = await complaintService.updateComplaint(
+        complaint.id,
+        {
+          investigation: nextInv,
+          severity: nextRisk,
+          sourceType: nextSourceType,
+          complaintCategory: qa.verifiedCategory || complaint.complaintCategory,
+          status: complaint.status === 'NEW_COMPLAINT' ? 'QA_ASSESSMENT' : complaint.status,
+        },
+        {
+          actorName: currentUser.name,
+          actorNik: currentUser.nik,
+          actorDepartment: currentUser.department,
+          actionTitle: 'Step 2 — QA Assessment Disimpan',
+          detail: `Validasi Info: ${qa.infoValidated ? 'Tervalidasi' : 'Belum'} · Kategori: ${qa.verifiedCategory || complaint.complaintCategory} · Risiko: ${nextRisk}.`,
+          stage: 'QA_ASSESSMENT',
+        }
+      );
+      onUpdated(updated);
+      showToast('success', 'QA Assessment (Step 2) tersimpan.', 2);
+    } catch (err: any) {
+      showToast('error', err?.message || 'Gagal menyimpan QA Assessment.');
+    } finally {
+      setSavingKey(null);
+    }
+  };
+
+  // Step 3: Containment Save & Warehouse Quarantine
+  const handleSaveContainment = async () => {
+    setSavingKey('containment');
     try {
       const nextInv: ComplaintInvestigationData = {
         ...inv,
-        batchAudit: {
-          ...inv.batchAudit,
-          verifiedBy: currentUser.name,
+        containment: {
+          ...inv.containment,
+          coordinatedByName: currentUser.name,
+          coordinatedAt: new Date().toISOString(),
+        },
+      };
+      const updated = await complaintService.updateComplaint(
+        complaint.id,
+        {
+          investigation: nextInv,
+          batchActions: {
+            ...complaint.batchActions,
+            recallActivated,
+            recallScope: recallActivated ? recallScope : undefined,
+            recallUnitsTotal: recallActivated ? recallUnitsTotal : undefined,
+            recallUnitsRecovered: recallActivated ? recallUnitsRecovered : undefined,
+            recallNoticeDate: recallActivated
+              ? complaint.batchActions.recallNoticeDate || new Date().toISOString()
+              : undefined,
+            recallNotes: recallActivated ? recallNotes : undefined,
+          },
+          status:
+            complaint.status === 'NEW_COMPLAINT' || complaint.status === 'QA_ASSESSMENT'
+              ? 'CONTAINMENT'
+              : complaint.status,
+        },
+        {
+          actorName: currentUser.name,
+          actorNik: currentUser.nik,
+          actorDepartment: currentUser.department,
+          actionTitle: 'Step 3 — Rencana & Koordinasi Containment Disimpan',
+          detail: `Containment Diperlukan: ${inv.containment.containmentRequired ? 'Ya' : 'Tidak'} · Recall: ${recallActivated ? 'Aktif' : 'Tidak'}.`,
+          stage: 'CONTAINMENT',
+        }
+      );
+      onUpdated(updated);
+      showToast('success', 'Containment (Step 3) tersimpan.', 3);
+    } catch (err: any) {
+      showToast('error', err?.message || 'Gagal menyimpan containment.');
+    } finally {
+      setSavingKey(null);
+    }
+  };
+
+  const handleTriggerWarehouseHold = async () => {
+    setSavingKey('warehouse-hold');
+    try {
+      const updated = await complaintService.triggerBatchQuarantine(
+        complaint,
+        quarantineNote,
+        currentUser
+      );
+      onUpdated(updated);
+      showToast('success', `Karantina stok batch ${complaint.batchNumber} berhasil dicatat di Gudang & IPC.`, 3);
+    } catch (err: any) {
+      showToast('error', err?.message || 'Gagal mengaktifkan karantina stok batch.');
+    } finally {
+      setSavingKey(null);
+    }
+  };
+
+  // Step 4: Assign Department Investigation Task
+  const handleAssignTask = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!taskTitle.trim() || !taskInstruction.trim()) {
+      showToast('error', 'Judul tugas dan instruksi investigasi wajib diisi.');
+      return;
+    }
+    setSavingKey('assign-task');
+    try {
+      const updated = await complaintService.addInvestigationTask(
+        complaint,
+        {
+          department: taskDept,
+          title: taskTitle,
+          instruction: taskInstruction,
+          dueDate: taskDueDate,
+        },
+        currentUser
+      );
+      onUpdated(updated);
+      setTaskTitle('');
+      setTaskInstruction('');
+      showToast(
+        'success',
+        `Tugas investigasi dikirim ke ${INVESTIGATION_DEPARTMENT_LABELS[taskDept]} dengan notifikasi otomatis.`,
+        4
+      );
+    } catch (err: any) {
+      showToast('error', err?.message || 'Gagal menugaskan investigasi.');
+    } finally {
+      setSavingKey(null);
+    }
+  };
+
+  // Step 5: Department Task Start / Upload Evidence / Submit
+  const handleTaskStartProgress = async (task: InvestigationTaskItem) => {
+    setSavingKey(`task-start-${task.id}`);
+    try {
+      const updated = await complaintService.updateInvestigationTask(
+        complaint,
+        task.id,
+        { status: 'IN_PROGRESS' },
+        `Tugas Investigasi Dimulai (${task.departmentLabel})`,
+        `${currentUser.name} mulai mengerjakan "${task.title}".`,
+        currentUser
+      );
+      onUpdated(updated);
+      showToast('success', `Tugas ${task.departmentLabel} ditandai sedang dikerjakan.`, 5);
+    } catch (err: any) {
+      showToast('error', err?.message || 'Gagal memperbarui status tugas.');
+    } finally {
+      setSavingKey(null);
+    }
+  };
+
+  const handleTaskEvidenceUpload = async (
+    task: InvestigationTaskItem,
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setUploadingTaskId(task.id);
+    try {
+      const uploaded = await googleDriveService.uploadComplaintEvidenceFile(
+        file,
+        complaint.complaintNumber,
+        'INVESTIGATION_EVIDENCE',
+        currentUser.name
+      );
+      const nextFile: ComplaintEvidenceFile = {
+        ...uploaded,
+        evidenceRole: 'INVESTIGATION_EVIDENCE',
+        taskId: task.id,
+      };
+      const updated = await complaintService.updateInvestigationTask(
+        complaint,
+        task.id,
+        { evidenceFiles: [nextFile, ...(task.evidenceFiles || [])] },
+        `Unggah Bukti Investigasi (${task.departmentLabel})`,
+        `File "${uploaded.fileName}" dilampirkan pada tugas "${task.title}".`,
+        currentUser
+      );
+      onUpdated(updated);
+      showToast('success', `Bukti "${uploaded.fileName}" diunggah ke Google Drive.`);
+    } catch (err: any) {
+      showToast('error', err?.message || 'Gagal mengunggah bukti investigasi.');
+    } finally {
+      setUploadingTaskId(null);
+    }
+  };
+
+  const handleSubmitTaskFindings = async (task: InvestigationTaskItem) => {
+    const findingsText = (taskFindingsDrafts[task.id] ?? task.findings ?? '').trim();
+    if (!findingsText) {
+      showToast('error', 'Hasil pemeriksaan investigasi wajib diisi sebelum dikirim.');
+      return;
+    }
+    setSavingKey(`task-submit-${task.id}`);
+    try {
+      const updated = await complaintService.updateInvestigationTask(
+        complaint,
+        task.id,
+        {
+          status: 'SUBMITTED',
+          findings: findingsText,
+          submittedByName: currentUser.name,
+          submittedByNik: currentUser.nik,
+          submittedAt: new Date().toISOString(),
+        },
+        `Step 5 — Hasil Investigasi Dikirim (${task.departmentLabel})`,
+        `${currentUser.name} mengirim hasil "${task.title}" untuk Review QA.`,
+        currentUser
+      );
+      onUpdated(updated);
+      showToast('success', `Hasil investigasi ${task.departmentLabel} dikirim untuk evaluasi QA (Step 6).`, 5);
+    } catch (err: any) {
+      showToast('error', err?.message || 'Gagal mengirim hasil investigasi.');
+    } finally {
+      setSavingKey(null);
+    }
+  };
+
+  // Step 6: QA Investigation Review (Approve or Return)
+  const handleQaReviewTask = async (
+    task: InvestigationTaskItem,
+    decision: 'APPROVED' | 'RETURNED'
+  ) => {
+    const note = (qaReviewNoteDrafts[task.id] ?? task.qaReviewNote ?? '').trim();
+    if (decision === 'RETURNED' && !note) {
+      showToast('error', 'Harap tuliskan catatan revisi sebelum mengembalikan hasil investigasi.');
+      return;
+    }
+    setSavingKey(`task-review-${decision}-${task.id}`);
+    try {
+      const updated = await complaintService.updateInvestigationTask(
+        complaint,
+        task.id,
+        {
+          status: decision,
+          qaReviewerName: currentUser.name,
+          qaReviewedAt: new Date().toISOString(),
+          qaReviewNote: note || (decision === 'APPROVED' ? 'Bukti & analisis memadai' : ''),
+          revisionCount: decision === 'RETURNED' ? (task.revisionCount || 0) + 1 : task.revisionCount || 0,
+        },
+        decision === 'APPROVED'
+          ? `Step 6 — Hasil Investigasi Disetujui QA (${task.departmentLabel})`
+          : `Step 6 — Hasil Investigasi Dikembalikan QA (${task.departmentLabel})`,
+        decision === 'APPROVED'
+          ? `QA menyetujui tugas "${task.title}". ${note ? `Catatan: ${note}` : ''}`
+          : `QA mengembalikan tugas "${task.title}" untuk revisi: "${note}".`,
+        currentUser
+      );
+      onUpdated(updated);
+      showToast(
+        'success',
+        decision === 'APPROVED'
+          ? `Hasil investigasi ${task.departmentLabel} disetujui.`
+          : `Hasil investigasi dikembalikan ke ${task.departmentLabel} dengan notifikasi revisi.`,
+        6
+      );
+    } catch (err: any) {
+      showToast('error', err?.message || 'Gagal menyimpan review QA.');
+    } finally {
+      setSavingKey(null);
+    }
+  };
+
+  // Step 7: Save Root Cause
+  const handleSaveRootCause = async () => {
+    setSavingKey('root-cause');
+    try {
+      const nextStatus: ComplaintStatus =
+        complaint.status === 'NEW_COMPLAINT' ||
+        complaint.status === 'QA_ASSESSMENT' ||
+        complaint.status === 'CONTAINMENT' ||
+        complaint.status === 'INVESTIGATION'
+          ? 'ROOT_CAUSE_CAPA'
+          : complaint.status;
+
+      const updated = await complaintService.updateComplaint(
+        complaint.id,
+        {
+          investigation: inv,
+          status: nextStatus,
+        },
+        {
+          actorName: currentUser.name,
+          actorNik: currentUser.nik,
+          actorDepartment: currentUser.department,
+          actionTitle: 'Step 7 — Analisis Akar Penyebab (5-Why / 5M) Disimpan',
+          detail: inv.technicalSummary || inv.rootCauseFiveWhys.summary || 'Root cause analysis diperbarui.',
+          stage: 'ROOT_CAUSE_CAPA',
+        }
+      );
+      onUpdated(updated);
+      showToast('success', 'Analisis akar penyebab (Step 7) tersimpan.', 7);
+    } catch (err: any) {
+      showToast('error', err?.message || 'Gagal menyimpan akar penyebab.');
+    } finally {
+      setSavingKey(null);
+    }
+  };
+
+  // Step 9: Effectiveness Verification
+  const handleSaveEffectiveness = async () => {
+    const eff = inv.effectivenessVerification;
+    if (!eff.criteria.trim()) {
+      showToast('error', 'Kriteria efektivitas harus ditentukan terlebih dahulu.');
+      return;
+    }
+    setSavingKey('effectiveness');
+    try {
+      const nextInv: ComplaintInvestigationData = {
+        ...inv,
+        effectivenessVerification: {
+          ...eff,
+          verifiedByName: currentUser.name,
+          verifiedByNik: currentUser.nik,
           verifiedAt: new Date().toISOString(),
         },
       };
@@ -214,1755 +657,2121 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
         complaint.id,
         {
           investigation: nextInv,
-          status: complaint.status === 'OPEN' ? 'LAB_INVESTIGATION' : complaint.status,
-          investigatedByName: complaint.investigatedByName || currentUser.name,
-          investigatedByNik: complaint.investigatedByNik || currentUser.nik,
-        },
-        {
-          actorName: currentUser.name,
-          actorNik: currentUser.nik,
-          actorDepartment: currentUser.department,
-          actionTitle: 'Audit Batch & Sampel Retur Diperbarui',
-          detail: `Sampel Retur: ${nextInv.returnedSampleReceived ? 'Diterima' : 'Belum Diterima'}. Catatan BMR/IPC diperbarui.`,
-          stage: 'BATCH_AUDIT',
-        }
-      );
-      setInv(updated.investigation);
-      onUpdated(updated);
-      showToast('success', 'Data audit batch & status sampel retur berhasil disimpan.');
-    } catch (err: any) {
-      showToast('error', err?.message || 'Gagal menyimpan audit batch.');
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  // Stage 2B Comparative Lab parameter helpers
-  const updateLabParam = (
-    idx: number,
-    patch: Partial<ComparativeLabParameter>
-  ) => {
-    setInv((prev) => {
-      const copy = [...prev.comparativeParameters];
-      copy[idx] = { ...copy[idx], ...patch };
-      return { ...prev, comparativeParameters: copy };
-    });
-  };
-
-  const addLabParam = () => {
-    setInv((prev) => ({
-      ...prev,
-      comparativeParameters: [
-        ...prev.comparativeParameters,
-        {
-          id: `cmp-param-${Date.now()}`,
-          parameterName: 'Parameter Tambahan',
-          unit: '-',
-          initialSpecValue: '-',
-          retainedSampleResult: '',
-          returnedSampleResult: '',
-          isOosRetained: false,
-          isOosReturned: false,
-        },
-      ],
-    }));
-  };
-
-  const removeLabParam = (idx: number) => {
-    setInv((prev) => ({
-      ...prev,
-      comparativeParameters: prev.comparativeParameters.filter((_, i) => i !== idx),
-    }));
-  };
-
-  const handleSaveLabComparison = async () => {
-    setSaving(true);
-    try {
-      const nextInv: ComplaintInvestigationData = {
-        ...inv,
-        labAnalystName: currentUser.name,
-        labTestedAt: new Date().toISOString(),
-      };
-      const hasOosRetained = nextInv.comparativeParameters.some((p) => p.isOosRetained);
-      const hasOosReturned = nextInv.comparativeParameters.some((p) => p.isOosReturned);
-      const updated = await complaintService.updateComplaint(
-        complaint.id,
-        {
-          investigation: nextInv,
           status:
-            complaint.status === 'OPEN' || complaint.status === 'LAB_INVESTIGATION'
-              ? 'LAB_INVESTIGATION'
+            complaint.status !== 'CLOSED' && complaint.status !== 'REJECTED'
+              ? 'EFFECTIVENESS_VERIFICATION'
               : complaint.status,
-          investigatedByName: currentUser.name,
-          investigatedByNik: currentUser.nik,
         },
         {
           actorName: currentUser.name,
           actorNik: currentUser.nik,
           actorDepartment: currentUser.department,
-          actionTitle: 'Uji Lab Komparatif Disimpan',
-          detail: `Retained OOS: ${hasOosRetained ? 'YA' : 'Tidak'} | Sampel Retur OOS: ${hasOosReturned ? 'YA' : 'Tidak'}. ${nextInv.labConclusion || ''}`,
-          stage: 'LAB_TEST',
-        }
-      );
-      setInv(updated.investigation);
-      onUpdated(updated);
-      showToast('success', 'Hasil uji komparatif 3-arah tersimpan permanen.');
-    } catch (err: any) {
-      showToast('error', err?.message || 'Gagal menyimpan hasil uji komparatif.');
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  // Stage 2C: Save 5-Why, Fishbone 5M, Technical Summary
-  const handleSaveRca = async () => {
-    setSaving(true);
-    try {
-      const nextInv: ComplaintInvestigationData = {
-        ...inv,
-        rootCauseFiveWhys: {
-          ...inv.rootCauseFiveWhys,
-          category: inv.fishbone5M.primaryFactor,
-          summary: inv.technicalSummary || inv.rootCauseFiveWhys.summary,
-        },
-      };
-      const updated = await complaintService.updateComplaint(
-        complaint.id,
-        {
-          investigation: nextInv,
-          status:
-            nextInv.departmentReviews.some((r) => r.status === 'PENDING')
-              ? 'CROSS_DEPT_REVIEW'
-              : 'WAITING_QM_APPROVAL',
-        },
-        {
-          actorName: currentUser.name,
-          actorNik: currentUser.nik,
-          actorDepartment: currentUser.department,
-          actionTitle: 'Analisis Akar Masalah (5-Why & Fishbone 5M) Disimpan',
-          detail: `Faktor dominan: ${nextInv.fishbone5M.primaryFactor}. ${nextInv.technicalSummary || ''}`,
-          stage: 'RCA_REVIEW',
-        }
-      );
-      setInv(updated.investigation);
-      onUpdated(updated);
-      showToast('success', 'Analisis 5-Why, Fishbone 5M & ringkasan teknis disimpan.');
-    } catch (err: any) {
-      showToast('error', err?.message || 'Gagal menyimpan RCA.');
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  // Stage 2C: Request Review from Production / Warehouse / RnD
-  const handleRequestDeptReview = async () => {
-    if (!newReviewPrompt.trim()) {
-      showToast('error', 'Tuliskan pertanyaan atau hal yang harus diperiksa departemen terkait.');
-      return;
-    }
-    const labels: Record<'production' | 'warehouse' | 'rnd', string> = {
-      production: 'Produksi (Mixing & Filling)',
-      warehouse: 'Warehouse (Gudang & Pengiriman)',
-      rnd: 'R&D (Formula & Kemasan)',
-    };
-    const newItem: CrossDeptReviewItem = {
-      id: `rev-${Date.now()}`,
-      department: newReviewDept,
-      departmentLabel: labels[newReviewDept],
-      status: 'PENDING',
-      requestedBy: `${currentUser.name} (${currentUser.nik})`,
-      requestedAt: new Date().toISOString(),
-      questionPrompt: newReviewPrompt.trim(),
-    };
-    const nextReviews = [...inv.departmentReviews, newItem];
-    const nextInv = { ...inv, departmentReviews: nextReviews };
-
-    setSaving(true);
-    try {
-      const updated = await complaintService.updateComplaint(
-        complaint.id,
-        {
-          investigation: nextInv,
-          status: 'CROSS_DEPT_REVIEW',
-        },
-        {
-          actorName: currentUser.name,
-          actorNik: currentUser.nik,
-          actorDepartment: currentUser.department,
-          actionTitle: `Permintaan Review ke ${labels[newReviewDept]}`,
-          detail: newItem.questionPrompt,
-          stage: 'RCA_REVIEW',
-        }
-      );
-      setInv(updated.investigation);
-      onUpdated(updated);
-      setNewReviewPrompt('');
-      showToast('success', `Permintaan verifikasi dikirim ke tim ${labels[newReviewDept]}.`);
-    } catch (err: any) {
-      showToast('error', err?.message || 'Gagal mengirim permintaan review.');
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  // Stage 2C: Submit Department Review Response
-  const handleSubmitDeptResponse = async (reviewId: string) => {
-    const answer = (deptResponses[reviewId] || '').trim();
-    if (!answer) {
-      showToast('error', 'Isi catatan hasil pemeriksaan departemen terlebih dahulu.');
-      return;
-    }
-
-    const nextReviews: CrossDeptReviewItem[] = inv.departmentReviews.map((r) =>
-      r.id === reviewId
-        ? {
-            ...r,
-            status: 'COMPLETED',
-            responseNotes: answer,
-            respondedByName: currentUser.name,
-            respondedByNik: currentUser.nik,
-            respondedAt: new Date().toISOString(),
-          }
-        : r
-    );
-    const targetRev = nextReviews.find((r) => r.id === reviewId);
-    const allCompleted = nextReviews.every((r) => r.status === 'COMPLETED');
-    const nextInv = { ...inv, departmentReviews: nextReviews };
-
-    setSaving(true);
-    try {
-      const updated = await complaintService.updateComplaint(
-        complaint.id,
-        {
-          investigation: nextInv,
-          status: allCompleted ? 'WAITING_QM_APPROVAL' : 'CROSS_DEPT_REVIEW',
-        },
-        {
-          actorName: currentUser.name,
-          actorNik: currentUser.nik,
-          actorDepartment: currentUser.department,
-          actionTitle: `Tanggapan Review ${targetRev?.departmentLabel || ''}`,
-          detail: answer,
-          stage: 'RCA_REVIEW',
-        }
-      );
-      setInv(updated.investigation);
-      onUpdated(updated);
-      showToast('success', 'Hasil verifikasi departemen berhasil dicatat.');
-    } catch (err: any) {
-      showToast('error', err?.message || 'Gagal menyimpan tanggapan departemen.');
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  // Stage 2D: Trigger Stock Quarantine Hold
-  const handleTriggerQuarantine = async () => {
-    setSaving(true);
-    try {
-      const updated = await complaintService.triggerBatchQuarantine(
-        complaint,
-        quarantineNote.trim() || 'Penahanan stok batch akibat temuan investigasi keluhan.',
-        currentUser
-      );
-      onUpdated(updated);
-      setShowQuarantineBox(false);
-      setQuarantineNote('');
-      showToast('success', `Karantina sisa stok batch ${complaint.batchNumber} berhasil diaktifkan.`);
-    } catch (err: any) {
-      showToast('error', err?.message || 'Gagal mengaktifkan karantina stok batch.');
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  // Stage 2D: Escalate to Deviation & CAPA
-  const handleEscalateCapa = async () => {
-    setSaving(true);
-    try {
-      const res = await complaintService.escalateToDeviationCapa(
-        { ...complaint, investigation: inv },
-        currentUser
-      );
-      onUpdated(res.complaint);
-      showToast('success', `Tiket Deviasi & CAPA ${res.deviationNumber} berhasil dibuat otomatis.`);
-    } catch (err: any) {
-      showToast('error', err?.message || 'Gagal membuat tiket Deviasi & CAPA.');
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  // Stage 2D: Save Resolution / Recall Draft or Finalize QM Approval + Auto PDF to Drive
-  const handleSaveDecisionDraft = async () => {
-    setSaving(true);
-    try {
-      const updated = await complaintService.updateComplaint(
-        complaint.id,
-        {
-          investigation: inv,
-          validityDecision,
-          customerResolution,
-          resolutionNotes,
-          adverseEvent: complaint.adverseEvent
-            ? { ...complaint.adverseEvent, bpomReportNumber }
-            : undefined,
-          batchActions: {
-            ...complaint.batchActions,
-            recallActivated,
-            recallScope,
-            recallUnitsTotal,
-            recallUnitsRecovered,
-            recallNoticeDate: recallActivated
-              ? complaint.batchActions.recallNoticeDate || new Date().toISOString().slice(0, 10)
-              : undefined,
-            recallNotes,
-          },
-          status:
-            complaint.status === 'CLOSED' ? 'CLOSED' : 'WAITING_QM_APPROVAL',
-        },
-        {
-          actorName: currentUser.name,
-          actorNik: currentUser.nik,
-          actorDepartment: currentUser.department,
-          actionTitle: 'Rancangan Putusan & Resolusi Disimpan',
-          detail: `Validitas: ${COMPLAINT_VALIDITY_LABELS[validityDecision]} · Resolusi: ${COMPLAINT_RESOLUTION_LABELS[customerResolution]}`,
-          stage: 'BATCH_ACTION',
+          actionTitle: 'Step 9 — Evaluasi Efektivitas QA Disimpan',
+          detail: `Kesimpulan: ${eff.isEffective === true ? 'EFEKTIF' : eff.isEffective === false ? 'BELUM EFEKTIF' : 'Evaluasi berjalan'} · ${eff.evaluationResult || '-'}`,
+          stage: 'EFFECTIVENESS',
         }
       );
       onUpdated(updated);
-      showToast('success', 'Rancangan putusan diajukan untuk otorisasi Quality Manager.');
+      showToast('success', 'Evaluasi efektivitas (Step 9) tersimpan.', 9);
     } catch (err: any) {
-      showToast('error', err?.message || 'Gagal menyimpan rancangan putusan.');
+      showToast('error', err?.message || 'Gagal menyimpan evaluasi efektivitas.');
     } finally {
-      setSaving(false);
+      setSavingKey(null);
     }
   };
 
-  const handleQmApproveAndClose = async () => {
-    if (!userIsQm) {
-      showToast('error', 'Hanya Quality Manager atau Admin yang berhak mensahkan penutupan akhir.');
-      return;
-    }
-    if (validityDecision === 'PENDING' || customerResolution === 'PENDING') {
-      showToast('error', 'Pilih keputusan validitas dan resolusi pelanggan terlebih dahulu.');
-      return;
-    }
-    if (
-      (complaint.severity === 'CRITICAL' || complaint.sourceType === 'ADVERSE_EVENT') &&
-      (!inv.labConclusion.trim() || !inv.technicalSummary.trim())
-    ) {
-      showToast(
-        'error',
-        'Kasus Critical / Efek Samping KTD wajib melengkapi Kesimpulan Lab (Tahap 2B) dan Ringkasan Teknis RCA (Tahap 2C) sebelum ditutup.'
-      );
-      return;
-    }
-
-    setSaving(true);
+  // Step 10: PDF Exports
+  const handleExportInvestigationPdf = async (archiveToDrive = false) => {
+    setPdfBusyKey(archiveToDrive ? 'pdf-cpkb-archive' : 'pdf-cpkb');
     try {
-      const eligibility = await capaService.checkSourceClosureEligibility(
-        'COMPLAINT',
-        complaint.id,
-        complaint.linkedDeviationId
-      );
-      if (!eligibility.canClose) {
-        showToast(
-          'error',
-          eligibility.reason ||
-            'Keluhan tidak dapat ditutup sebelum seluruh item CAPA terkait berstatus Terverifikasi QA.'
-        );
-        setSaving(false);
+      const payload = await generateComplaintReportPdf(complaint, undefined, linkedCapas);
+      downloadPdfBlob(payload.blob, payload.fileName);
+
+      if (archiveToDrive) {
+        const res = await autoArchiveComplaintReportPdf(complaint, linkedCapas);
+        if (res.ok && res.file) {
+          const updated = await complaintService.updateComplaint(
+            complaint.id,
+            {
+              pdfDriveFileId: res.file.id,
+              pdfDriveUrl: res.file.webViewLink || googleDriveService.getFilePreviewUrl(res.file.id),
+            },
+            {
+              actorName: currentUser.name,
+              actorNik: currentUser.nik,
+              actorDepartment: currentUser.department,
+              actionTitle: 'PDF Laporan Investigasi CPKB Diarsipkan ke Google Drive',
+              detail: `File ${res.file.name} tersimpan di Google Drive.`,
+              stage: 'PDF_ARCHIVE',
+            }
+          );
+          onUpdated(updated);
+          showToast('success', 'Laporan Investigasi CPKB diunduh & diarsipkan ke Google Drive.', 10);
+          return;
+        }
+        if (res.queued) {
+          showToast(
+            'success',
+            'PDF terunduh. Koneksi Google Drive terputus sehingga pengarsipan masuk ke antrean otomatis.',
+            10
+          );
+          return;
+        }
+        showToast('error', res.errorMessage || 'PDF terunduh, tetapi gagal diarsipkan ke Drive.');
         return;
       }
-
-      const closedAt = new Date().toISOString();
-      let updated = await complaintService.updateComplaint(
-        complaint.id,
-        {
-          investigation: inv,
-          validityDecision,
-          customerResolution,
-          resolutionNotes,
-          adverseEvent: complaint.adverseEvent
-            ? { ...complaint.adverseEvent, bpomReportNumber }
-            : undefined,
-          batchActions: {
-            ...complaint.batchActions,
-            recallActivated,
-            recallScope,
-            recallUnitsTotal,
-            recallUnitsRecovered,
-            recallNoticeDate: recallActivated
-              ? complaint.batchActions.recallNoticeDate || closedAt.slice(0, 10)
-              : undefined,
-            recallNotes,
-          },
-          status: 'CLOSED',
-          approvedByName: currentUser.name,
-          approvedByNik: currentUser.nik,
-          closedAt,
-        },
-        {
-          actorName: currentUser.name,
-          actorNik: currentUser.nik,
-          actorDepartment: currentUser.department,
-          actionTitle: 'Otorisasi Quality Manager — Kasus Ditutup (CLOSED)',
-          detail: `Disahkan oleh ${currentUser.name} (${currentUser.nik}). Validitas: ${COMPLAINT_VALIDITY_LABELS[validityDecision]}.`,
-          stage: 'QM_APPROVAL',
-        }
-      );
-
-      // Generate & auto-upload official PDF report to Google Drive
-      setPdfBusy(true);
-      const archiveRes = await autoArchiveComplaintReportPdf(updated);
-      if (archiveRes.ok && archiveRes.file) {
-        updated = await complaintService.updateComplaint(
-          updated.id,
-          {
-            pdfDriveFileId: archiveRes.file.id,
-            pdfDriveUrl: googleDriveService.getFilePreviewUrl(archiveRes.file.id),
-          },
-          {
-            actorName: currentUser.name,
-            actorNik: currentUser.nik,
-            actorDepartment: currentUser.department,
-            actionTitle: 'Laporan PDF Resmi Diarsipkan ke Google Drive',
-            detail: `File "${archiveRes.file.name}" berhasil diunggah ke folder Keluhan Pelanggan & Cosmetovigilance.`,
-            stage: 'PDF_ARCHIVE',
-          }
-        );
-        showToast('success', 'Kasus disahkan QM dan laporan PDF resmi otomatis tersimpan di Google Drive.');
-      } else {
-        showToast(
-          'error',
-          `Kasus ditutup, namun upload PDF Drive gagal: ${archiveRes.errorMessage || 'Periksa koneksi Drive'}`
-        );
-      }
-
-      onUpdated(updated);
+      showToast('success', 'PDF Laporan Investigasi CPKB berhasil diunduh.');
     } catch (err: any) {
-      showToast('error', err?.message || 'Gagal mengesahkan penutupan keluhan.');
+      showToast('error', err?.message || 'Gagal membuat PDF Laporan Investigasi.');
     } finally {
-      setSaving(false);
-      setPdfBusy(false);
+      setPdfBusyKey(null);
     }
   };
 
-  const handleDownloadPdf = async () => {
-    setPdfBusy(true);
+  const handleExportCustomerResponsePdf = async (archiveToDrive = false) => {
+    setPdfBusyKey(archiveToDrive ? 'pdf-resp-archive' : 'pdf-resp');
     try {
-      const payload = await generateComplaintReportPdf({
+      const latestComplaint: QualityComplaintRecord = {
         ...complaint,
-        investigation: inv,
         validityDecision,
         customerResolution,
         resolutionNotes,
-      });
+        investigation: inv,
+      };
+      const payload = await generateCustomerResponsePdf(latestComplaint);
       downloadPdfBlob(payload.blob, payload.fileName);
-    } catch (err: any) {
-      showToast('error', err?.message || 'Gagal membuat file PDF.');
-    } finally {
-      setPdfBusy(false);
-    }
-  };
 
-  const handleManualArchivePdf = async () => {
-    setPdfBusy(true);
-    try {
-      const archiveRes = await autoArchiveComplaintReportPdf(complaint);
-      if (archiveRes.ok && archiveRes.file) {
-        const updated = await complaintService.updateComplaint(
-          complaint.id,
-          {
-            pdfDriveFileId: archiveRes.file.id,
-            pdfDriveUrl: googleDriveService.getFilePreviewUrl(archiveRes.file.id),
-          },
-          {
-            actorName: currentUser.name,
-            actorNik: currentUser.nik,
-            actorDepartment: currentUser.department,
-            actionTitle: 'Arsip Ulang PDF ke Google Drive',
-            detail: `File "${archiveRes.file.name}" berhasil diunggah.`,
-            stage: 'PDF_ARCHIVE',
-          }
-        );
-        onUpdated(updated);
-        showToast('success', 'Laporan PDF resmi berhasil diunggah ke Google Drive.');
-      } else {
-        showToast('error', archiveRes.errorMessage || 'Gagal mengarsipkan PDF.');
+      if (archiveToDrive) {
+        const res = await autoArchiveCustomerResponsePdf(latestComplaint);
+        if (res.ok && res.file) {
+          const nextInv: ComplaintInvestigationData = {
+            ...inv,
+            customerResponse: {
+              ...inv.customerResponse,
+              responsePdfDriveFileId: res.file.id,
+              responsePdfDriveUrl: res.file.webViewLink || googleDriveService.getFilePreviewUrl(res.file.id),
+            },
+          };
+          const updated = await complaintService.updateComplaint(
+            complaint.id,
+            {
+              investigation: nextInv,
+              validityDecision,
+              customerResolution,
+              resolutionNotes,
+            },
+            {
+              actorName: currentUser.name,
+              actorNik: currentUser.nik,
+              actorDepartment: currentUser.department,
+              actionTitle: 'Surat Tanggapan Pelanggan Diarsipkan ke Google Drive',
+              detail: `File ${res.file.name} tersimpan di Google Drive.`,
+              stage: 'PDF_ARCHIVE',
+            }
+          );
+          onUpdated(updated);
+          showToast('success', 'Surat Tanggapan Pelanggan diunduh & diarsipkan ke Google Drive.', 10);
+          return;
+        }
+        if (res.queued) {
+          showToast(
+            'success',
+            'PDF terunduh. Koneksi Google Drive terputus sehingga pengarsipan masuk ke antrean otomatis.',
+            10
+          );
+          return;
+        }
+        showToast('error', res.errorMessage || 'PDF terunduh, tetapi gagal diarsipkan ke Drive.');
+        return;
       }
+      showToast('success', 'PDF Surat Tanggapan Pelanggan berhasil diunduh.');
+    } catch (err: any) {
+      showToast('error', err?.message || 'Gagal membuat PDF Surat Tanggapan Pelanggan.');
     } finally {
-      setPdfBusy(false);
+      setPdfBusyKey(null);
     }
   };
 
-  const oosRetainedCount = inv.comparativeParameters.filter((p) => p.isOosRetained).length;
-  const oosReturnedCount = inv.comparativeParameters.filter((p) => p.isOosReturned).length;
+  // Step 10: Save Customer Response Draft / Final Closure
+  const handleSaveCustomerResponse = async (closeCase: boolean, rejectCase = false) => {
+    if (closeCase && !rejectCase) {
+      if (validityDecision === 'PENDING' || customerResolution === 'PENDING') {
+        showToast('error', 'Pilih putusan validitas dan resolusi pelanggan sebelum menutup kasus.');
+        return;
+      }
+      if (pendingCapas.length > 0) {
+        showToast(
+          'error',
+          `Masih ada ${pendingCapas.length} tindakan CAPA yang belum terverifikasi QA. Verifikasi CAPA terlebih dahulu di Modul CAPA Terpusat.`
+        );
+        return;
+      }
+      if (inv.effectivenessVerification.isEffective !== true) {
+        showToast(
+          'error',
+          'Step 9 (Effectiveness Verification) harus berstatus EFEKTIF sebelum menutup kasus.'
+        );
+        setExpandedStep(9);
+        return;
+      }
+    }
+
+    setSavingKey(rejectCase ? 'closure-reject' : closeCase ? 'closure-close' : 'closure-draft');
+    try {
+      const nowIso = new Date().toISOString();
+      const nextStatus: ComplaintStatus = rejectCase
+        ? 'REJECTED'
+        : closeCase
+        ? 'CLOSED'
+        : complaint.status;
+
+      const nextInv: ComplaintInvestigationData = {
+        ...inv,
+        customerResponse: {
+          ...inv.customerResponse,
+          responseDate: inv.customerResponse.responseDate || nowIso.slice(0, 10),
+          finalApproverName: closeCase || rejectCase ? currentUser.name : inv.customerResponse.finalApproverName,
+          finalApproverNik: closeCase || rejectCase ? currentUser.nik : inv.customerResponse.finalApproverNik,
+          finalApprovedAt: closeCase || rejectCase ? nowIso : inv.customerResponse.finalApprovedAt,
+        },
+      };
+
+      const updated = await complaintService.updateComplaint(
+        complaint.id,
+        {
+          investigation: nextInv,
+          validityDecision,
+          customerResolution,
+          resolutionNotes,
+          status: nextStatus,
+          approvedByName: closeCase || rejectCase ? currentUser.name : complaint.approvedByName,
+          approvedByNik: closeCase || rejectCase ? currentUser.nik : complaint.approvedByNik,
+          closedAt: closeCase || rejectCase ? nowIso : complaint.closedAt,
+        },
+        {
+          actorName: currentUser.name,
+          actorNik: currentUser.nik,
+          actorDepartment: currentUser.department,
+          actionTitle: rejectCase
+            ? 'Step 10 — Kasus Ditutup (Tidak Valid / Rejected)'
+            : closeCase
+            ? 'Step 10 — Persetujuan Akhir & Penutupan Kasus (CLOSED)'
+            : 'Step 10 — Draf Tanggapan Pelanggan Disimpan',
+          detail: `Validitas: ${COMPLAINT_VALIDITY_LABELS[validityDecision]} · Resolusi: ${COMPLAINT_RESOLUTION_LABELS[customerResolution]}.`,
+          stage: 'CLOSURE',
+        }
+      );
+
+      onUpdated(updated);
+      showToast(
+        'success',
+        closeCase
+          ? `Kasus ${complaint.complaintNumber} resmi ditutup.`
+          : rejectCase
+          ? `Kasus ${complaint.complaintNumber} ditandai Tidak Valid / Ditutup.`
+          : 'Tanggapan pelanggan tersimpan.',
+        10
+      );
+    } catch (err: any) {
+      showToast('error', err?.message || 'Gagal menyimpan Step 10.');
+    } finally {
+      setSavingKey(null);
+    }
+  };
+
+  // Compute brief per-step status summary text shown on the 10-step list header
+  const getStepSummaryLabel = (stepNum: number): { text: string; tone: 'emerald' | 'amber' | 'red' | 'slate' } => {
+    switch (stepNum) {
+      case 1:
+        return {
+          text: `${complaint.affectedBatches.length} Batch · ${complaint.evidenceFiles.length} Bukti`,
+          tone: 'emerald',
+        };
+      case 2:
+        return inv.qaAssessment.assessedAt
+          ? { text: `Tervalidasi · Risiko ${inv.qaAssessment.riskLevel}`, tone: 'emerald' }
+          : { text: 'Menunggu QA Assessment', tone: 'amber' };
+      case 3:
+        if (complaint.batchActions.quarantineTriggered || complaint.batchActions.recallActivated) {
+          return { text: 'Pengamanan Stok Aktif', tone: 'red' };
+        }
+        return inv.containment.coordinatedAt
+          ? {
+              text: inv.containment.containmentRequired ? 'Containment Terkoordinasi' : 'Tidak Perlu Hold',
+              tone: 'emerald',
+            }
+          : { text: 'Belum Dievaluasi', tone: 'slate' };
+      case 4:
+        return tasks.length > 0
+          ? { text: `${tasks.length} Tugas Departemen`, tone: 'emerald' }
+          : { text: 'Belum Ada Tugas', tone: 'slate' };
+      case 5:
+        if (tasks.length === 0) return { text: 'Menunggu Penugasan', tone: 'slate' };
+        if (returnedTasksCount > 0) return { text: `${returnedTasksCount} Perlu Revisi`, tone: 'red' };
+        if (approvedTasksCount + submittedTasksCount === tasks.length) {
+          return { text: `${tasks.length}/${tasks.length} Terkirim`, tone: 'emerald' };
+        }
+        return { text: `${approvedTasksCount + submittedTasksCount}/${tasks.length} Terkirim`, tone: 'amber' };
+      case 6:
+        if (tasks.length === 0) return { text: 'Menunggu Tugas', tone: 'slate' };
+        if (approvedTasksCount === tasks.length) return { text: `${approvedTasksCount}/${tasks.length} Disetujui QA`, tone: 'emerald' };
+        if (submittedTasksCount > 0) return { text: `${submittedTasksCount} Menunggu Review QA`, tone: 'amber' };
+        if (returnedTasksCount > 0) return { text: `${returnedTasksCount} Dikembalikan`, tone: 'red' };
+        return { text: `${approvedTasksCount}/${tasks.length} Disetujui`, tone: 'slate' };
+      case 7:
+        return inv.rootCauseFiveWhys.why1 || inv.technicalSummary
+          ? { text: `RCA Tercatat · ${linkedCapas.length} CAPA`, tone: 'emerald' }
+          : { text: `${linkedCapas.length} CAPA`, tone: 'slate' };
+      case 8:
+        if (linkedCapas.length === 0) return { text: 'Belum Ada CAPA', tone: 'slate' };
+        return pendingCapas.length === 0
+          ? { text: `${verifiedCapasCount}/${linkedCapas.length} CAPA Selesai`, tone: 'emerald' }
+          : { text: `${verifiedCapasCount}/${linkedCapas.length} Terverifikasi`, tone: 'amber' };
+      case 9:
+        if (inv.effectivenessVerification.isEffective === true) {
+          return { text: 'Efektif (Terverifikasi QA)', tone: 'emerald' };
+        }
+        if (inv.effectivenessVerification.isEffective === false) {
+          return { text: 'Belum Efektif', tone: 'red' };
+        }
+        return { text: 'Menunggu Verifikasi QA', tone: 'slate' };
+      case 10:
+        if (complaint.status === 'CLOSED') return { text: 'Kasus Ditutup', tone: 'emerald' };
+        if (complaint.status === 'REJECTED') return { text: 'Ditutup (Tidak Valid)', tone: 'slate' };
+        return { text: 'Menunggu Tanggapan & Tutup', tone: 'slate' };
+      default:
+        return { text: '-', tone: 'slate' };
+    }
+  };
 
   return (
-    <div className="space-y-5">
-      {/* Top Action & Context Header */}
-      <div className="bg-white border border-slate-200 rounded-2xl p-5">
+    <div className="space-y-4">
+      {/* Top Bar */}
+      <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-4">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-          <div className="space-y-1.5">
-            <div className="flex items-center gap-3 flex-wrap">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2.5 flex-wrap">
               <button
                 type="button"
                 onClick={onBack}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-medium text-slate-700 cursor-pointer whitespace-nowrap shrink-0"
+                className="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-medium text-slate-700 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
               >
                 <ArrowLeft className="w-3.5 h-3.5" />
-                <span>Kembali ke Daftar</span>
+                <span>Daftar Keluhan</span>
               </button>
-              <h1 className="text-lg font-bold text-slate-900 font-mono tabular-nums">
+              <span className="font-mono font-bold text-base text-slate-900 tabular-nums">
                 {complaint.complaintNumber}
-              </h1>
+              </span>
+              <span className="text-xs text-slate-400">·</span>
               <span
                 className={`text-xs font-semibold ${
                   complaint.status === 'CLOSED'
                     ? 'text-emerald-700'
-                    : complaint.severity === 'CRITICAL'
+                    : overdue || complaint.severity === 'CRITICAL'
                     ? 'text-red-700'
-                    : 'text-amber-700'
+                    : 'text-slate-800'
                 }`}
               >
                 {COMPLAINT_STATUS_LABELS[complaint.status]}
               </span>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
-              <span className="font-semibold text-slate-900">{complaint.productName}</span>
-              <span aria-hidden="true">·</span>
-              <span className="font-mono">Batch {complaint.batchNumber}</span>
-              <span aria-hidden="true">·</span>
-              <span>{COMPLAINT_SOURCE_LABELS[complaint.sourceType]}</span>
-              <span aria-hidden="true">·</span>
-              <span>{COMPLAINT_SEVERITY_LABELS[complaint.severity]}</span>
-              <span aria-hidden="true">·</span>
-              <span className="tabular-nums">Masuk {formatDateDDMMMYYYY(complaint.createdAt)}</span>
+            <div className="text-sm font-bold text-slate-900">
+              {complaint.customerName} · {complaint.productName}{' '}
+              {complaint.productCode ? `(${complaint.productCode})` : ''}
+            </div>
+
+            <div className="text-xs text-slate-500 flex flex-wrap items-center gap-x-2 gap-y-1 font-mono tabular-nums">
+              <span>{COMPLAINT_CUSTOMER_TYPE_LABELS[complaint.customerType]}</span>
+              <span>·</span>
+              <span>{COMPLAINT_CHANNEL_LABELS[complaint.complaintChannel]}</span>
+              <span>·</span>
+              <span>
+                {complaint.affectedBatches.length} Batch ({complaint.batchNumber})
+              </span>
+              <span>·</span>
+              <span>Risiko: {complaint.severity}</span>
+              <span>·</span>
+              <span className={overdue ? 'text-red-700 font-semibold' : ''}>
+                {overdue ? 'Lewat SLA' : `SLA ${formatDateDDMMMYYYY(complaint.slaDueAt)}`}
+              </span>
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5 flex-wrap">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {/* Independent Main Status Selector for QA/Admin */}
+            {userIsAdminOrQa && (
+              <select
+                value={complaint.status}
+                disabled={saving}
+                onChange={(e) => handleChangeMainStatus(e.target.value as ComplaintStatus)}
+                title="Status Kasus Utama (Independen dari status tugas & CAPA)"
+                className="px-3 py-2 text-xs font-medium bg-slate-50 border border-slate-200 rounded-lg text-slate-800 cursor-pointer"
+              >
+                {(Object.keys(COMPLAINT_STATUS_LABELS) as ComplaintStatus[]).map((st) => (
+                  <option key={st} value={st}>
+                    Status Kasus: {COMPLAINT_STATUS_LABELS[st]}
+                  </option>
+                ))}
+              </select>
+            )}
+
             <button
               type="button"
-              onClick={handleDownloadPdf}
+              onClick={() => handleExportCustomerResponsePdf(false)}
               disabled={pdfBusy}
-              className="px-3.5 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+              className="px-3 py-2 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-medium text-slate-700 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-60 disabled:cursor-not-allowed"
             >
-              <Download className="w-3.5 h-3.5" />
-              <span>Unduh PDF</span>
+              {pdfBusyKey === 'pdf-resp' ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+              ) : (
+                <Download className="w-3.5 h-3.5 shrink-0" />
+              )}
+              <span>{pdfBusyKey === 'pdf-resp' ? 'Menyiapkan PDF...' : 'Surat Tanggapan PDF'}</span>
             </button>
-            {complaint.pdfDriveFileId ? (
-              <a
-                href={googleDriveService.getFilePreviewUrl(complaint.pdfDriveFileId)}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="px-3.5 py-2 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-xs font-semibold text-emerald-800 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
-              >
-                <ExternalLink className="w-3.5 h-3.5" />
-                <span>Lihat PDF Arsip Drive</span>
-              </a>
-            ) : (
-              isClosed && (
-                <button
-                  type="button"
-                  onClick={handleManualArchivePdf}
-                  disabled={pdfBusy}
-                  className="px-3.5 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
-                >
-                  {pdfBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
-                  <span>Arsipkan PDF ke Drive</span>
-                </button>
-              )
-            )}
+
+            <button
+              type="button"
+              onClick={() => handleExportInvestigationPdf(false)}
+              disabled={pdfBusy}
+              className="px-3 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-60 disabled:cursor-not-allowed"
+            >
+              {pdfBusyKey === 'pdf-cpkb' ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+              ) : (
+                <FileText className="w-3.5 h-3.5 shrink-0" />
+              )}
+              <span>{pdfBusyKey === 'pdf-cpkb' ? 'Menyiapkan PDF...' : 'Laporan CPKB PDF'}</span>
+            </button>
           </div>
         </div>
 
-        {/* Stepper Tabs */}
-        <div className="mt-5 pt-4 border-t border-slate-200 flex items-center gap-1.5 overflow-x-auto">
-          {(
-            [
-              { id: 'batch-evidence', label: '2A. Audit Batch & Bukti', icon: FileText },
-              { id: 'comparative-lab', label: '2B. Uji Lab Komparatif', icon: FlaskConical },
-              { id: 'rca-review', label: '2C. RCA (5-Why / 5M) & Review Divisi', icon: GitBranch },
-              { id: 'decision-approval', label: '2D. Putusan, Karantina/CAPA & QM', icon: ShieldAlert },
-            ] as const
-          ).map((tab) => {
-            const Icon = tab.icon;
-            const active = activeStep === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setActiveStep(tab.id)}
-                className={`px-3.5 py-2 rounded-lg text-xs font-semibold inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                  active
-                    ? 'bg-slate-900 text-white'
-                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200/70 hover:text-slate-900'
-                }`}
-              >
-                <Icon className="w-3.5 h-3.5" />
-                <span>{tab.label}</span>
-              </button>
-            );
-          })}
+        {/* Independent Progress Strip: Tasks & CAPA */}
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-3 border-t border-slate-200 text-xs">
+          <div>
+            <div className="text-[11px] text-slate-500">Status Kasus Utama</div>
+            <div className="font-semibold text-slate-900 mt-0.5">
+              {COMPLAINT_STATUS_LABELS[complaint.status]}
+            </div>
+          </div>
+          <div>
+            <div className="text-[11px] text-slate-500">Tugas Investigasi Departemen</div>
+            <div className="font-mono font-semibold tabular-nums text-slate-900 mt-0.5">
+              {approvedTasksCount}/{tasks.length} Disetujui QA
+              {submittedTasksCount > 0 ? ` · ${submittedTasksCount} Review` : ''}
+              {returnedTasksCount > 0 ? ` · ${returnedTasksCount} Revisi` : ''}
+            </div>
+          </div>
+          <div>
+            <div className="text-[11px] text-slate-500">Tindakan CAPA Terkait</div>
+            <div className="font-mono font-semibold tabular-nums text-slate-900 mt-0.5">
+              {verifiedCapasCount}/{linkedCapas.length} Terverifikasi
+            </div>
+          </div>
+          <div className="flex items-center justify-end">
+            <button
+              type="button"
+              onClick={() => setShowTimeline((v) => !v)}
+              className="text-xs font-medium text-slate-600 hover:text-slate-900 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+            >
+              <History className="w-3.5 h-3.5" />
+              <span>{showTimeline ? 'Sembunyikan Riwayat' : `Riwayat Aktivitas (${complaint.timeline.length})`}</span>
+            </button>
+          </div>
         </div>
       </div>
 
-      {feedback && (
+      {(saving || pdfBusy || feedback) && (
         <div
-          className={`p-3.5 rounded-xl border text-xs font-medium flex items-center gap-2 ${
-            feedback.type === 'success'
+          className={`fixed bottom-5 right-5 z-50 max-w-sm px-4 py-3 rounded-xl border shadow-lg text-xs font-medium flex items-center gap-2.5 ${
+            saving || pdfBusy
+              ? 'bg-slate-900 border-slate-800 text-white'
+              : feedback?.type === 'success'
               ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
               : 'bg-red-50 border-red-200 text-red-800'
           }`}
         >
-          {feedback.type === 'success' ? (
+          {saving || pdfBusy ? (
+            <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+          ) : feedback?.type === 'success' ? (
             <CheckCircle2 className="w-4 h-4 shrink-0" />
           ) : (
             <AlertTriangle className="w-4 h-4 shrink-0" />
           )}
-          <span>{feedback.text}</span>
+          <span>
+            {saving
+              ? 'Menyimpan perubahan ke server...'
+              : pdfBusy
+              ? 'Memproses dokumen PDF...'
+              : feedback?.text}
+          </span>
         </div>
       )}
 
-      {/* Split Workspace: Main Investigation Left + Audit Timeline Right */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-        <div className="lg:col-span-8 space-y-5">
-          {/* STAGE 2A: AUDIT BATCH & BUKTI */}
-          {activeStep === 'batch-evidence' && (
-            <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-6">
-              <div className="space-y-2">
-                <h2 className="text-sm font-bold text-slate-900">Ringkasan Laporan Keluhan</h2>
-                <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 space-y-2">
-                  <div className="flex flex-wrap gap-x-6 gap-y-1 text-slate-600">
-                    <span>
-                      Pelapor: <strong className="text-slate-900">{complaint.reporterName}</strong>
-                    </span>
-                    <span>
-                      Klien/Perusahaan: <strong className="text-slate-900">{complaint.customerCompany || '-'}</strong>
-                    </span>
-                    <span>
-                      Kontak: <strong className="text-slate-900">{complaint.reporterContact || '-'}</strong>
-                    </span>
-                    <span className="tabular-nums">
-                      Terdampak: <strong className="text-slate-900">{complaint.affectedQty} {complaint.affectedUnit}</strong>
-                    </span>
-                  </div>
-                  <p className="text-slate-800 leading-relaxed pt-1">{complaint.complaintDescription}</p>
-                </div>
-
-                {complaint.sourceType === 'ADVERSE_EVENT' && complaint.adverseEvent && (
-                  <div className="p-4 rounded-xl bg-red-50 border border-red-200 text-xs text-red-900 space-y-1">
-                    <div className="font-bold">Detail Efek Samping / KTD CPKB</div>
-                    <div>Gejala: {complaint.adverseEvent.symptoms}</div>
-                    <div>
-                      Onset: {complaint.adverseEvent.onsetDuration} · Medis:{' '}
-                      {complaint.adverseEvent.medicalAttentionRequired ? 'Ya' : 'Tidak'} · Wajib BPOM:{' '}
-                      {complaint.adverseEvent.bpomCosmetovigilanceRequired ? 'Ya' : 'Tidak'}
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              {/* Batch Genealogy & Retained Sample */}
-              <div className="pt-4 border-t border-slate-200 space-y-3">
-                <h3 className="text-sm font-bold text-slate-900">2A. Penelusuran Batch IPC & Retained Sample</h3>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-                  <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200">
-                    <div className="text-slate-500">Referensi Uji IPC</div>
-                    <div className="font-mono font-bold text-slate-900 mt-1">
-                      {inv.batchAudit.ipcBulkNo || complaint.linkedIpcRef || 'Input Manual'}
-                    </div>
-                    <div className="text-[11px] text-slate-600 mt-0.5">
-                      Status: {inv.batchAudit.ipcBulkStatus || '-'}
-                    </div>
-                  </div>
-                  <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200">
-                    <div className="text-slate-500">Lokasi Retained Sample</div>
-                    <div className="font-mono font-bold text-slate-900 mt-1">
-                      {inv.batchAudit.retainedSampleRack ? `Rak ${inv.batchAudit.retainedSampleRack}` : 'Belum Terdata'}
-                    </div>
-                    <div className="text-[11px] text-slate-600 mt-0.5">
-                      Stok: {inv.batchAudit.retainedSampleQty || '-'} · Exp: {inv.batchAudit.retainedSampleExpiry || '-'}
-                    </div>
-                  </div>
-                  <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200">
-                    <div className="text-slate-500">Penerimaan Sampel Retur</div>
-                    <label className="mt-1.5 inline-flex items-center gap-2 font-semibold text-slate-900 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        disabled={isClosed || !userIsAdminOrQa}
-                        checked={inv.returnedSampleReceived}
-                        onChange={(e) =>
-                          setInv((prev) => ({
-                            ...prev,
-                            returnedSampleReceived: e.target.checked,
-                            returnedSampleReceivedAt: e.target.checked
-                              ? prev.returnedSampleReceivedAt || new Date().toISOString().slice(0, 10)
-                              : undefined,
-                          }))
-                        }
-                      />
-                      <span>{inv.returnedSampleReceived ? 'Sudah Diterima Lab' : 'Belum Diterima'}</span>
-                    </label>
-                  </div>
-                </div>
-
-                {inv.returnedSampleReceived && (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div className="space-y-1">
-                      <label className="text-xs font-medium text-slate-700 block">Tanggal Terima Sampel Retur</label>
-                      <input
-                        type="date"
-                        disabled={isClosed || !userIsAdminOrQa}
-                        value={inv.returnedSampleReceivedAt || ''}
-                        onChange={(e) =>
-                          setInv((prev) => ({ ...prev, returnedSampleReceivedAt: e.target.value }))
-                        }
-                        className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <label className="text-xs font-medium text-slate-700 block">Kondisi Fisik Segel & Kemasan Retur</label>
-                      <input
-                        type="text"
-                        disabled={isClosed || !userIsAdminOrQa}
-                        value={inv.returnedSampleCondition || ''}
-                        onChange={(e) =>
-                          setInv((prev) => ({ ...prev, returnedSampleCondition: e.target.value }))
-                        }
-                        placeholder="Contoh: Segel terbuka sebagian, tutup botol retak"
-                        className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
-                      />
-                    </div>
-                  </div>
-                )}
-
-                <div className="space-y-1">
-                  <label className="text-xs font-medium text-slate-700 block">
-                    Catatan Audit Catatan Bets (BMR/BPR), Penimbangan & Penyimpanan
-                  </label>
-                  <textarea
-                    rows={3}
-                    disabled={isClosed || !userIsAdminOrQa}
-                    value={inv.batchAudit.bmrAuditNotes || ''}
-                    onChange={(e) =>
-                      setInv((prev) => ({
-                        ...prev,
-                        batchAudit: { ...prev.batchAudit, bmrAuditNotes: e.target.value },
-                      }))
-                    }
-                    placeholder="Catat hasil penelusuran log mixing, kalibrasi timbangan, suhu gudang, atau riwayat rework..."
-                    className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
-                  />
-                </div>
-
-                {!isClosed && userIsAdminOrQa && (
-                  <div className="flex justify-end">
-                    <button
-                      type="button"
-                      onClick={handleSaveBatchAudit}
-                      disabled={saving}
-                      className="px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
-                    >
-                      {saving ? 'Menyimpan...' : 'Simpan Audit Batch & Retur'}
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              {/* Evidence Drive Files */}
-              <div className="pt-4 border-t border-slate-200 space-y-3">
-                <div className="flex items-center justify-between flex-wrap gap-2">
-                  <h3 className="text-sm font-bold text-slate-900">
-                    Lampiran Bukti Google Drive ({complaint.evidenceFiles.length})
-                  </h3>
-                  {!isClosed && (
-                    <div className="flex items-center gap-2">
-                      <select
-                        value={evidenceRole}
-                        onChange={(e) =>
-                          setEvidenceRole(e.target.value as ComplaintEvidenceFile['evidenceRole'])
-                        }
-                        className="px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white"
-                      >
-                        <option value="CUSTOMER_PROOF">Bukti Pelanggan</option>
-                        <option value="RETURNED_SAMPLE">Foto Sampel Retur</option>
-                        <option value="LAB_RETEST">Dokumentasi Uji Lab</option>
-                      </select>
-                      <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer whitespace-nowrap">
-                        {uploadingFile ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        ) : (
-                          <Upload className="w-3.5 h-3.5" />
-                        )}
-                        <span>{uploadingFile ? 'Mengunggah...' : 'Upload ke Drive'}</span>
-                        <input
-                          type="file"
-                          disabled={uploadingFile}
-                          accept="image/*,application/pdf,video/*"
-                          onChange={handleUploadMoreEvidence}
-                          className="hidden"
-                        />
-                      </label>
-                    </div>
-                  )}
-                </div>
-
-                {complaint.evidenceFiles.length === 0 ? (
-                  <div className="p-6 text-center rounded-xl border border-dashed border-slate-200 text-xs text-slate-500">
-                    Belum ada foto atau dokumen bukti terlampir pada tiket ini.
-                  </div>
-                ) : (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    {complaint.evidenceFiles.map((ev) => (
-                      <a
-                        key={ev.fileId}
-                        href={googleDriveService.getFilePreviewUrl(ev.fileId)}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="flex items-center justify-between gap-3 p-3 rounded-xl border border-slate-200 hover:bg-slate-50 transition-colors"
-                      >
-                        <div className="min-w-0">
-                          <div className="text-xs font-semibold text-slate-900 truncate">{ev.fileName}</div>
-                          <div className="text-[11px] text-slate-500 mt-0.5">
-                            {ev.evidenceRole} · {ev.uploadedBy}
-                          </div>
-                        </div>
-                        <ExternalLink className="w-4 h-4 text-slate-400 shrink-0" />
-                      </a>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
-
-          {/* STAGE 2B: UJI LAB KOMPARATIF 3-ARAH */}
-          {activeStep === 'comparative-lab' && (
-            <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-5">
-              <div className="flex items-center justify-between flex-wrap gap-3">
-                <div>
-                  <h2 className="text-sm font-bold text-slate-900">
-                    2B. Uji Lab Komparatif: Spec Awal vs Retained Sample vs Sampel Retur
-                  </h2>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    Bandingkan sampel pertinggal QA dengan barang retur untuk memastikan sumber penyimpangan.
-                  </p>
-                </div>
-                {!isClosed && userIsAdminOrQa && (
-                  <button
-                    type="button"
-                    onClick={addLabParam}
-                    className="px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-medium text-slate-700 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>Tambah Parameter</span>
-                  </button>
-                )}
-              </div>
-
-              {(oosRetainedCount > 0 || oosReturnedCount > 0) && (
-                <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-xs text-red-900 flex items-center justify-between gap-3">
-                  <span>
-                    Terdeteksi penyimpangan (OOS):{' '}
-                    <strong>{oosRetainedCount} parameter pada Retained Sample</strong> ·{' '}
-                    <strong>{oosReturnedCount} parameter pada Sampel Retur</strong>.
-                    {oosRetainedCount > 0
-                      ? ' Cacat terkonfirmasi pada sampel pabrik — pertimbangkan Karantina Batch & CAPA.'
-                      : ' Retained Sample tetap memenuhi syarat.'}
-                  </span>
-                </div>
-              )}
-
-              <div className="overflow-x-auto border border-slate-200 rounded-xl">
-                <table className="w-full text-left border-collapse">
-                  <thead>
-                    <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-600">
-                      <th className="py-2.5 px-3">Parameter Uji</th>
-                      <th className="py-2.5 px-3">Spec Rilis Awal</th>
-                      <th className="py-2.5 px-3">Hasil Retained Sample</th>
-                      <th className="py-2.5 px-3">Hasil Sampel Retur</th>
-                      <th className="py-2.5 px-3 text-center">OOS</th>
-                      {!isClosed && userIsAdminOrQa && <th className="py-2.5 px-2"></th>}
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-200 text-xs">
-                    {inv.comparativeParameters.map((row, idx) => (
-                      <tr key={row.id} className="hover:bg-slate-50/70">
-                        <td className="p-2 min-w-[170px]">
-                          <input
-                            type="text"
-                            disabled={isClosed || !userIsAdminOrQa}
-                            value={row.parameterName}
-                            onChange={(e) => updateLabParam(idx, { parameterName: e.target.value })}
-                            className="w-full px-2 py-1.5 border border-slate-200 rounded text-xs font-medium"
-                          />
-                        </td>
-                        <td className="p-2 min-w-[140px]">
-                          <input
-                            type="text"
-                            disabled={isClosed || !userIsAdminOrQa}
-                            value={row.initialSpecValue}
-                            onChange={(e) => updateLabParam(idx, { initialSpecValue: e.target.value })}
-                            className="w-full px-2 py-1.5 border border-slate-200 rounded text-xs font-mono tabular-nums"
-                          />
-                        </td>
-                        <td className="p-2 min-w-[150px]">
-                          <input
-                            type="text"
-                            disabled={isClosed || !userIsAdminOrQa}
-                            value={row.retainedSampleResult}
-                            onChange={(e) => updateLabParam(idx, { retainedSampleResult: e.target.value })}
-                            placeholder="Hasil uji rak QA"
-                            className={`w-full px-2 py-1.5 border rounded text-xs font-mono tabular-nums ${
-                              row.isOosRetained ? 'border-red-300 bg-red-50 text-red-900' : 'border-slate-200'
-                            }`}
-                          />
-                        </td>
-                        <td className="p-2 min-w-[150px]">
-                          <input
-                            type="text"
-                            disabled={isClosed || !userIsAdminOrQa}
-                            value={row.returnedSampleResult}
-                            onChange={(e) => updateLabParam(idx, { returnedSampleResult: e.target.value })}
-                            placeholder="Hasil sampel retur"
-                            className={`w-full px-2 py-1.5 border rounded text-xs font-mono tabular-nums ${
-                              row.isOosReturned ? 'border-amber-300 bg-amber-50 text-amber-900' : 'border-slate-200'
-                            }`}
-                          />
-                        </td>
-                        <td className="p-2 whitespace-nowrap">
-                          <div className="flex flex-col gap-1 text-[11px]">
-                            <label className="inline-flex items-center gap-1 cursor-pointer">
-                              <input
-                                type="checkbox"
-                                disabled={isClosed || !userIsAdminOrQa}
-                                checked={row.isOosRetained}
-                                onChange={(e) => updateLabParam(idx, { isOosRetained: e.target.checked })}
-                              />
-                              <span className={row.isOosRetained ? 'text-red-700 font-semibold' : 'text-slate-600'}>
-                                Retained
-                              </span>
-                            </label>
-                            <label className="inline-flex items-center gap-1 cursor-pointer">
-                              <input
-                                type="checkbox"
-                                disabled={isClosed || !userIsAdminOrQa}
-                                checked={row.isOosReturned}
-                                onChange={(e) => updateLabParam(idx, { isOosReturned: e.target.checked })}
-                              />
-                              <span className={row.isOosReturned ? 'text-amber-700 font-semibold' : 'text-slate-600'}>
-                                Retur
-                              </span>
-                            </label>
-                          </div>
-                        </td>
-                        {!isClosed && userIsAdminOrQa && (
-                          <td className="p-2 text-center">
-                            <button
-                              type="button"
-                              onClick={() => removeLabParam(idx)}
-                              className="p-1 text-slate-400 hover:text-red-600 cursor-pointer"
-                              title="Hapus Baris"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </td>
-                        )}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-
-              <div className="space-y-1.5">
-                <label className="text-xs font-semibold text-slate-700 block">
-                  Kesimpulan Analis QC Laboratorium
-                </label>
-                <textarea
-                  rows={3}
-                  disabled={isClosed || !userIsAdminOrQa}
-                  value={inv.labConclusion}
-                  onChange={(e) => setInv((prev) => ({ ...prev, labConclusion: e.target.value }))}
-                  placeholder="Simpulkan perbandingan antara Retained Sample dan Sampel Retur (mis. Retained memenuhi spek, retur mengalami pemisahan fase akibat paparan panas)..."
-                  className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
-                />
-              </div>
-
-              {!isClosed && userIsAdminOrQa && (
-                <div className="flex justify-end">
-                  <button
-                    type="button"
-                    onClick={handleSaveLabComparison}
-                    disabled={saving}
-                    className="px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
-                  >
-                    {saving ? 'Menyimpan...' : 'Simpan Hasil Uji Komparatif'}
-                  </button>
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* STAGE 2C: RCA (5-WHY + FISHBONE 5M) & REVIEW LINTAS DEPARTEMEN */}
-          {activeStep === 'rca-review' && (
-            <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-5">
-              <div className="flex items-center justify-between flex-wrap gap-3">
-                <div>
-                  <h2 className="text-sm font-bold text-slate-900">
-                    2C. Analisis Akar Masalah (5-Why, Fishbone 5M) & Review Departemen
-                  </h2>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    QA memimpin analisis akar penyebab dan dapat meminta verifikasi teknis ke Produksi, Gudang, atau R&D.
-                  </p>
-                </div>
-                <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
-                  {(
-                    [
-                      { id: 'five-whys', label: '5-Why' },
-                      { id: 'fishbone', label: 'Fishbone 5M' },
-                      { id: 'dept-review', label: `Review Divisi (${inv.departmentReviews.length})` },
-                    ] as const
-                  ).map((st) => (
-                    <button
-                      key={st.id}
-                      type="button"
-                      onClick={() => setRcaSubTab(st.id)}
-                      className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-                        rcaSubTab === st.id
-                          ? 'bg-white text-slate-900 shadow-xs'
-                          : 'text-slate-600 hover:text-slate-900'
-                      }`}
-                    >
-                      {st.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {rcaSubTab === 'five-whys' && (
-                <div className="space-y-3">
-                  <div className="space-y-1">
-                    <label className="text-xs font-medium text-slate-700 block">Pernyataan Masalah Utama</label>
-                    <input
-                      type="text"
-                      disabled={isClosed || !userIsAdminOrQa}
-                      value={inv.rootCauseFiveWhys.problemStatement}
-                      onChange={(e) =>
-                        setInv((prev) => ({
-                          ...prev,
-                          rootCauseFiveWhys: {
-                            ...prev.rootCauseFiveWhys,
-                            problemStatement: e.target.value,
-                          },
-                        }))
-                      }
-                      className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
-                    />
-                  </div>
-                  {(['why1', 'why2', 'why3', 'why4', 'why5'] as const).map((field, i) => (
-                    <div key={field} className="space-y-1">
-                      <label className="text-xs font-medium text-slate-600 block">
-                        Mengapa {i + 1} (Why {i + 1})
-                      </label>
-                      <input
-                        type="text"
-                        disabled={isClosed || !userIsAdminOrQa}
-                        value={inv.rootCauseFiveWhys[field] || ''}
-                        onChange={(e) =>
-                          setInv((prev) => ({
-                            ...prev,
-                            rootCauseFiveWhys: {
-                              ...prev.rootCauseFiveWhys,
-                              [field]: e.target.value,
-                            },
-                          }))
-                        }
-                        placeholder={`Lapisan penyebab ke-${i + 1}...`}
-                        className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
-                      />
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {rcaSubTab === 'fishbone' && (
-                <div className="space-y-4">
-                  <div className="space-y-1">
-                    <label className="text-xs font-semibold text-slate-700 block">Faktor Penyebab Dominan (5M)</label>
-                    <select
-                      disabled={isClosed || !userIsAdminOrQa}
-                      value={inv.fishbone5M.primaryFactor}
-                      onChange={(e) =>
-                        setInv((prev) => ({
-                          ...prev,
-                          fishbone5M: {
-                            ...prev.fishbone5M,
-                            primaryFactor: e.target.value as any,
-                          },
-                        }))
-                      }
-                      className="w-full sm:w-72 px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
-                    >
-                      <option value="METHOD">METHOD (Prosedur / SOP / Proses)</option>
-                      <option value="MACHINE">MACHINE (Mesin / Alat / Kalibrasi)</option>
-                      <option value="MATERIAL">MATERIAL (Bahan Baku / Kemas)</option>
-                      <option value="MAN">MAN (Operator / Human Error)</option>
-                      <option value="ENVIRONMENT">ENVIRONMENT (Suhu / Kelembapan / Ekspedisi)</option>
-                    </select>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    {(
-                      [
-                        { key: 'man', label: 'Man (SDM / Operator / Pelatihan)' },
-                        { key: 'machine', label: 'Machine (Mesin Mixing / Filling / Torsi)' },
-                        { key: 'material', label: 'Material (Bahan Baku / Kemas Primer)' },
-                        { key: 'method', label: 'Method (SOP / Instruksi Kerja / Pengujian)' },
-                        { key: 'environment', label: 'Environment (Suhu Ruang / Gudang / Ekspedisi)' },
-                      ] as const
-                    ).map((item) => (
-                      <div key={item.key} className="space-y-1">
-                        <label className="text-xs font-medium text-slate-700 block">{item.label}</label>
-                        <textarea
-                          rows={2}
-                          disabled={isClosed || !userIsAdminOrQa}
-                          value={inv.fishbone5M[item.key]}
-                          onChange={(e) =>
-                            setInv((prev) => ({
-                              ...prev,
-                              fishbone5M: { ...prev.fishbone5M, [item.key]: e.target.value },
-                            }))
-                          }
-                          placeholder={`Analisis aspek ${item.key.toUpperCase()}...`}
-                          className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
-                        />
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {rcaSubTab !== 'dept-review' && (
-                <div className="pt-3 border-t border-slate-200 space-y-3">
-                  <div className="space-y-1">
-                    <label className="text-xs font-semibold text-slate-700 block">
-                      Ringkasan Teknis Akhir Akar Masalah (Masuk ke Laporan PDF Resmi)
-                    </label>
-                    <textarea
-                      rows={3}
-                      disabled={isClosed || !userIsAdminOrQa}
-                      value={inv.technicalSummary}
-                      onChange={(e) => setInv((prev) => ({ ...prev, technicalSummary: e.target.value }))}
-                      placeholder="Tuliskan kesimpulan akar masalah yang jelas, objektif, dan dapat dipertanggungjawabkan..."
-                      className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
-                    />
-                  </div>
-
-                  {!isClosed && userIsAdminOrQa && (
-                    <div className="flex justify-end">
-                      <button
-                        type="button"
-                        onClick={handleSaveRca}
-                        disabled={saving}
-                        className="px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
-                      >
-                        {saving ? 'Menyimpan...' : 'Simpan Analisis RCA'}
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {rcaSubTab === 'dept-review' && (
-                <div className="space-y-4">
-                  {!isClosed && userIsAdminOrQa && (
-                    <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
-                      <div className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
-                        <Users className="w-4 h-4 text-slate-600" />
-                        <span>Tugaskan Review Lintas Departemen</span>
-                      </div>
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                        <select
-                          value={newReviewDept}
-                          onChange={(e) => setNewReviewDept(e.target.value as any)}
-                          className="px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
-                        >
-                          <option value="production">Produksi (Mixing & Filling)</option>
-                          <option value="warehouse">Warehouse (Gudang & Kirim)</option>
-                          <option value="rnd">R&D (Formula & Kemas)</option>
-                        </select>
-                        <input
-                          type="text"
-                          value={newReviewPrompt}
-                          onChange={(e) => setNewReviewPrompt(e.target.value)}
-                          placeholder="Contoh: Cek log setting mesin capping & suhu ruang filling batch ini"
-                          className="sm:col-span-2 px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
-                        />
-                      </div>
-                      <div className="flex justify-end">
-                        <button
-                          type="button"
-                          onClick={handleRequestDeptReview}
-                          disabled={saving}
-                          className="px-4 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
-                        >
-                          Kirim Permintaan Review
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
-                  {inv.departmentReviews.length === 0 ? (
-                    <div className="p-6 text-center rounded-xl border border-dashed border-slate-200 text-xs text-slate-500">
-                      Belum ada permintaan review lintas departemen untuk keluhan ini.
-                    </div>
-                  ) : (
-                    <div className="space-y-3">
-                      {inv.departmentReviews.map((rev) => {
-                        const canReply =
-                          !isClosed &&
-                          rev.status === 'PENDING' &&
-                          (currentUser.role === 'admin' ||
-                            currentUser.department === rev.department ||
-                            currentUser.department === 'quality');
-                        return (
-                          <div key={rev.id} className="p-4 rounded-xl border border-slate-200 space-y-2.5">
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-xs font-bold text-slate-900">{rev.departmentLabel}</span>
-                              <span
-                                className={`text-xs font-semibold ${
-                                  rev.status === 'COMPLETED' ? 'text-emerald-700' : 'text-amber-700'
-                                }`}
-                              >
-                                {rev.status === 'COMPLETED' ? 'Selesai Diverifikasi' : 'Menunggu Tanggapan'}
-                              </span>
-                            </div>
-                            <div className="text-xs text-slate-700 bg-slate-50 p-2.5 rounded-lg border border-slate-100">
-                              <span className="text-slate-500">Permintaan QA:</span> {rev.questionPrompt}
-                            </div>
-
-                            {rev.status === 'COMPLETED' ? (
-                              <div className="text-xs text-slate-800 bg-emerald-50/70 p-3 rounded-lg border border-emerald-200 space-y-1">
-                                <div className="font-semibold text-emerald-900">
-                                  Hasil Verifikasi ({rev.respondedByName} · NIK {rev.respondedByNik})
-                                </div>
-                                <div>{rev.responseNotes}</div>
-                              </div>
-                            ) : canReply ? (
-                              <div className="space-y-2">
-                                <textarea
-                                  rows={2}
-                                  value={deptResponses[rev.id] || ''}
-                                  onChange={(e) =>
-                                    setDeptResponses((prev) => ({ ...prev, [rev.id]: e.target.value }))
-                                  }
-                                  placeholder="Tuliskan hasil pemeriksaan teknis dari departemen Anda..."
-                                  className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
-                                />
-                                <div className="flex justify-end">
-                                  <button
-                                    type="button"
-                                    onClick={() => handleSubmitDeptResponse(rev.id)}
-                                    disabled={saving}
-                                    className="px-3.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
-                                  >
-                                    Kirim Tanggapan Verifikasi
-                                  </button>
-                                </div>
-                              </div>
-                            ) : (
-                              <div className="text-[11px] text-slate-500">
-                                Menunggu PIC departemen {rev.departmentLabel} mengisi hasil pemeriksaan.
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* STAGE 2D: PUTUSAN, AKSI BATCH SERIUS & OTORISASI QM */}
-          {activeStep === 'decision-approval' && (
-            <div className="space-y-5">
-              {/* Putusan Validitas & Resolusi */}
-              <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
-                <h2 className="text-sm font-bold text-slate-900">
-                  2D. Putusan Validitas & Resolusi Komersial Pelanggan
-                </h2>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div className="space-y-1">
-                    <label className="text-xs font-medium text-slate-700 block">Validitas Keluhan</label>
-                    <select
-                      disabled={isClosed || !userIsAdminOrQa}
-                      value={validityDecision}
-                      onChange={(e) => setValidityDecision(e.target.value as ComplaintValidityDecision)}
-                      className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
-                    >
-                      {Object.entries(COMPLAINT_VALIDITY_LABELS).map(([k, lbl]) => (
-                        <option key={k} value={k}>
-                          {lbl}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-xs font-medium text-slate-700 block">Tindak Lanjut ke Pelanggan</label>
-                    <select
-                      disabled={isClosed || !userIsAdminOrQa}
-                      value={customerResolution}
-                      onChange={(e) => setCustomerResolution(e.target.value as ComplaintCustomerResolution)}
-                      className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
-                    >
-                      {Object.entries(COMPLAINT_RESOLUTION_LABELS).map(([k, lbl]) => (
-                        <option key={k} value={k}>
-                          {lbl}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-
-                {complaint.sourceType === 'ADVERSE_EVENT' && (
-                  <div className="space-y-1">
-                    <label className="text-xs font-medium text-slate-700 block">
-                      Nomor Pelaporan Cosmetovigilance BPOM (Jika Wajib Lapor)
-                    </label>
-                    <input
-                      type="text"
-                      disabled={isClosed || !userIsAdminOrQa}
-                      value={bpomReportNumber}
-                      onChange={(e) => setBpomReportNumber(e.target.value)}
-                      placeholder="Contoh: BPOM-CV-2026-0041"
-                      className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
-                    />
-                  </div>
-                )}
-
-                <div className="space-y-1">
-                  <label className="text-xs font-medium text-slate-700 block">
-                    Catatan Resmi Resolusi & Tanggapan ke Klien
-                  </label>
-                  <textarea
-                    rows={3}
-                    disabled={isClosed || !userIsAdminOrQa}
-                    value={resolutionNotes}
-                    onChange={(e) => setResolutionNotes(e.target.value)}
-                    placeholder="Uraikan kesepakatan penggantian, hasil klarifikasi teknis, atau tindakan pencegahan ke depan..."
-                    className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
-                  />
-                </div>
-              </div>
-
-              {/* Panel Aksi Batch Serius: Karantina Stok + CAPA + Recall */}
-              <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
-                <h3 className="text-sm font-bold text-slate-900">
-                  Pengendalian Risiko Batch Serius (Karantina, CAPA & Recall)
-                </h3>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  {/* 1. Karantina Stok */}
-                  <div className="p-4 rounded-xl border border-slate-200 space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-bold text-slate-900">1. Karantina Sisa Stok Batch</span>
-                      <span
-                        className={`text-[11px] font-semibold ${
-                          complaint.batchActions.quarantineTriggered ? 'text-red-700' : 'text-slate-500'
-                        }`}
-                      >
-                        {complaint.batchActions.quarantineTriggered ? 'HOLD AKTIF' : 'Belum Aktif'}
-                      </span>
-                    </div>
-                    {complaint.batchActions.quarantineTriggered ? (
-                      <div className="text-xs text-slate-700 bg-red-50 p-2.5 rounded-lg border border-red-200 space-y-0.5">
-                        <div className="font-semibold text-red-900">
-                          Batch {complaint.batchActions.quarantineLotRef} Ditahan
-                        </div>
-                        <div>{complaint.batchActions.quarantineQtyNote}</div>
-                        <div className="text-[11px] text-red-700">Oleh: {complaint.batchActions.quarantineBy}</div>
-                      </div>
-                    ) : (
-                      <>
-                        <p className="text-[11px] text-slate-600">
-                          Tahan sisa stok batch {complaint.batchNumber} di gudang/QC agar tidak terkirim sebelum evaluasi tuntas.
-                        </p>
-                        {!isClosed && userIsAdminOrQa && !showQuarantineBox && (
-                          <button
-                            type="button"
-                            onClick={() => setShowQuarantineBox(true)}
-                            className="px-3 py-1.5 rounded-lg border border-red-300 text-red-700 hover:bg-red-50 text-xs font-semibold cursor-pointer whitespace-nowrap"
-                          >
-                            Aktifkan Karantina Stok
-                          </button>
-                        )}
-                        {showQuarantineBox && (
-                          <div className="space-y-2 pt-1">
-                            <input
-                              type="text"
-                              value={quarantineNote}
-                              onChange={(e) => setQuarantineNote(e.target.value)}
-                              placeholder="Alasan / perkiraan qty ditahan..."
-                              className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg"
-                            />
-                            <div className="flex gap-2">
-                              <button
-                                type="button"
-                                onClick={handleTriggerQuarantine}
-                                disabled={saving}
-                                className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold cursor-pointer"
-                              >
-                                Konfirmasi Hold
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setShowQuarantineBox(false)}
-                                className="px-3 py-1.5 rounded-lg border border-slate-200 text-xs text-slate-600 cursor-pointer"
-                              >
-                                Batal
-                              </button>
-                            </div>
-                          </div>
-                        )}
-                      </>
-                    )}
-                  </div>
-
-                  {/* 2. Escalate Deviation */}
-                  <div className="p-4 rounded-xl border border-slate-200 space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-bold text-slate-900">2. Eskalasi Laporan Deviasi</span>
-                      <span
-                        className={`text-[11px] font-semibold font-mono ${
-                          complaint.linkedDeviationNumber ? 'text-emerald-700' : 'text-slate-500'
-                        }`}
-                      >
-                        {complaint.linkedDeviationNumber || 'Belum Ada'}
-                      </span>
-                    </div>
-                    {complaint.linkedDeviationNumber ? (
-                      <div className="text-xs text-emerald-900 bg-emerald-50 p-2.5 rounded-lg border border-emerald-200">
-                        Terhubung ke tiket <strong className="font-mono">{complaint.linkedDeviationNumber}</strong> di modul Pelaporan Deviasi (beserta data 5-Why & Fishbone 5M).
-                      </div>
-                    ) : (
-                      <>
-                        <p className="text-[11px] text-slate-600">
-                          Buat tiket Pelaporan Deviasi otomatis dengan membawa hasil lab dan 5-Why dari keluhan ini.
-                        </p>
-                        {!isClosed && userIsAdminOrQa && (
-                          <button
-                            type="button"
-                            onClick={handleEscalateCapa}
-                            disabled={saving}
-                            className="px-3 py-1.5 rounded-lg border border-slate-300 text-slate-800 hover:bg-slate-50 text-xs font-semibold cursor-pointer whitespace-nowrap"
-                          >
-                            1-Klik Buat Laporan Deviasi
-                          </button>
-                        )}
-                      </>
-                    )}
-                  </div>
-                </div>
-
-                {/* 2B. Tindakan CAPA Terhubung (Corrective & Preventive) */}
-                <div className="p-4 rounded-xl border border-slate-200 space-y-3 bg-slate-50/50">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                      <span className="text-xs font-bold text-slate-900 block">
-                        Tindakan CAPA Terhubung ({linkedCapas.filter((c) => c.status === 'VERIFIED').length}/{linkedCapas.length} Terverifikasi)
-                      </span>
-                      <p className="text-[11px] text-slate-500">
-                        Tambahkan tindakan Corrective & Preventive langsung dari investigasi keluhan. Kontrol progres PIC, bukti Drive & verifikasi QA dilakukan terpusat di Menu CAPA.
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      {linkedCapas.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={openCentralCapaMenu}
-                          className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                        >
-                          <span>Buka Menu CAPA</span>
-                          <ArrowUpRight className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                      {!isClosed && userIsAdminOrQa && (
-                        <button
-                          type="button"
-                          onClick={() => setShowCreateCapaModal(true)}
-                          className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                        >
-                          <Plus className="w-3.5 h-3.5" />
-                          <span>Tambah Tindakan CAPA</span>
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  {loadingCapas ? (
-                    <div className="text-xs text-slate-400 py-2">Memuat daftar CAPA terkait...</div>
-                  ) : linkedCapas.length === 0 ? (
-                    <div className="text-[11px] text-slate-500 p-3 rounded-lg bg-white border border-dashed border-slate-200">
-                      Belum ada item CAPA terhubung ke keluhan ini.
-                    </div>
-                  ) : (
-                    <div className="divide-y divide-slate-200 border border-slate-200 rounded-lg bg-white">
-                      {linkedCapas.map((capa) => {
-                        const overdueDays = getCapaOverdueDays(capa);
-                        return (
-                          <div key={capa.id} className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-                            <div className="min-w-0">
-                              <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500">
-                                <span className="font-mono font-bold text-slate-900">{capa.capaNumber}</span>
-                                <span>·</span>
-                                <span className={capa.actionType === 'CORRECTIVE' ? 'text-blue-700 font-semibold' : 'text-indigo-700 font-semibold'}>
-                                  {CAPA_ACTION_TYPE_LABELS[capa.actionType]}
-                                </span>
-                                {overdueDays > 0 && (
-                                  <>
-                                    <span>·</span>
-                                    <span className="font-bold text-red-600 tabular-nums">
-                                      Terlambat {overdueDays} hari
-                                    </span>
-                                  </>
-                                )}
-                              </div>
-                              <div className="font-semibold text-slate-900 mt-0.5">{capa.title}</div>
-                              <div className="text-[11px] text-slate-500">
-                                PIC: {capa.assigneeName} · Target: {formatDateDDMMMYYYY(capa.dueDate)} · {capa.evidenceFiles.length} bukti Drive
-                              </div>
-                            </div>
-                            <span className="inline-flex items-center gap-1.5 font-semibold text-slate-800 whitespace-nowrap shrink-0">
-                              <span
-                                className={`w-2 h-2 rounded-full ${
-                                  capa.status === 'VERIFIED'
-                                    ? 'bg-emerald-600'
-                                    : capa.status === 'COMPLETED'
-                                    ? 'bg-blue-600'
-                                    : capa.status === 'IN_PROGRESS'
-                                    ? 'bg-amber-500'
-                                    : 'bg-slate-400'
-                                }`}
-                              />
-                              <span>{CAPA_STATUS_LABELS[capa.status]}</span>
-                            </span>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-
-                {/* 3. Protokol Recall */}
-                <div className="p-4 rounded-xl border border-slate-200 space-y-3">
-                  <label className="inline-flex items-center gap-2 text-xs font-bold text-slate-900 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      disabled={isClosed || !userIsAdminOrQa}
-                      checked={recallActivated}
-                      onChange={(e) => setRecallActivated(e.target.checked)}
-                    />
-                    <span>3. Aktifkan Protokol Penarikan Produk (Batch Recall CPKB)</span>
-                  </label>
-
-                  {recallActivated && (
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
-                      <div className="space-y-1">
-                        <label className="text-xs font-medium text-slate-700 block">Cakupan Penarikan / Klien</label>
-                        <input
-                          type="text"
-                          disabled={isClosed || !userIsAdminOrQa}
-                          value={recallScope}
-                          onChange={(e) => setRecallScope(e.target.value)}
-                          placeholder="Distributor / Seluruh Batch"
-                          className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
-                        />
-                      </div>
-                      <div className="space-y-1">
-                        <label className="text-xs font-medium text-slate-700 block">Total Unit Tersebar</label>
-                        <input
-                          type="number"
-                          min={0}
-                          disabled={isClosed || !userIsAdminOrQa}
-                          value={recallUnitsTotal}
-                          onChange={(e) => setRecallUnitsTotal(Number(e.target.value) || 0)}
-                          className="w-full px-3 py-2 text-xs font-mono tabular-nums border border-slate-200 rounded-lg"
-                        />
-                      </div>
-                      <div className="space-y-1">
-                        <label className="text-xs font-medium text-slate-700 block">Unit Sudah Ditarik Kembali</label>
-                        <input
-                          type="number"
-                          min={0}
-                          disabled={isClosed || !userIsAdminOrQa}
-                          value={recallUnitsRecovered}
-                          onChange={(e) => setRecallUnitsRecovered(Number(e.target.value) || 0)}
-                          className="w-full px-3 py-2 text-xs font-mono tabular-nums border border-slate-200 rounded-lg"
-                        />
-                      </div>
-                      <div className="sm:col-span-3 space-y-1">
-                        <label className="text-xs font-medium text-slate-700 block">Catatan Pelaksanaan Recall</label>
-                        <input
-                          type="text"
-                          disabled={isClosed || !userIsAdminOrQa}
-                          value={recallNotes}
-                          onChange={(e) => setRecallNotes(e.target.value)}
-                          placeholder="Nomor surat penarikan, jadwal pemusnahan, atau rekonsiliasi batch..."
-                          className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
-                        />
-                      </div>
-                    </div>
-                  )}
-                </div>
-
-                {/* Closure Gate Warning if CAPAs are pending */}
-                {!isClosed && hasUnverifiedCapas && (
-                  <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                    <div className="flex items-start gap-2">
-                      <Lock className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
-                      <div>
-                        <div className="font-bold">
-                          Penutupan Keluhan Terkunci: {pendingCapas.length} item CAPA belum selesai & terverifikasi QA
-                        </div>
-                        <div className="text-[11px] text-amber-900 mt-0.5">
-                          Selesaikan dan verifikasi terlebih dahulu: {pendingCapas.map((p) => p.capaNumber).join(', ')}.
-                        </div>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={openCentralCapaMenu}
-                      className="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
-                    >
-                      <span>Buka Menu CAPA</span>
-                      <ArrowUpRight className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                )}
-
-                {/* Action Footer */}
-                {!isClosed ? (
-                  <div className="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-slate-200">
-                    <div className="text-xs text-slate-500">
-                      {!userIsQm && (
-                        <span className="inline-flex items-center gap-1.5 text-amber-700 font-medium">
-                          <Lock className="w-3.5 h-3.5" />
-                          Penutupan final membutuhkan otorisasi Quality Manager / Admin.
-                        </span>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-2.5">
-                      {userIsAdminOrQa && (
-                        <button
-                          type="button"
-                          onClick={handleSaveDecisionDraft}
-                          disabled={saving}
-                          className="px-4 py-2 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer whitespace-nowrap"
-                        >
-                          Ajukan ke Quality Manager
-                        </button>
-                      )}
-                      {userIsQm && (
-                        <button
-                          type="button"
-                          onClick={handleQmApproveAndClose}
-                          disabled={saving || pdfBusy || hasUnverifiedCapas}
-                          className="px-5 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:bg-slate-300 disabled:cursor-not-allowed text-white text-xs font-semibold inline-flex items-center gap-2 cursor-pointer whitespace-nowrap"
-                        >
-                          {(saving || pdfBusy) && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                          <span>Sahkan, Tutup & Upload PDF ke Drive</span>
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                ) : (
-                  <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 flex items-center justify-between flex-wrap gap-2">
-                    <div>
-                      <strong>Dokumen Terkunci (CLOSED)</strong> · Disahkan oleh{' '}
-                      {complaint.approvedByName} ({complaint.approvedByNik}) pada{' '}
-                      {complaint.closedAt ? formatDateDDMMMYYYY(complaint.closedAt) : '-'}
-                    </div>
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
-        </div>
-
-        {/* Right Sidebar: Audit Trail Timeline */}
-        <div className="lg:col-span-4 bg-white border border-slate-200 rounded-2xl p-5 space-y-4">
-          <div className="flex items-center justify-between">
-            <h3 className="text-sm font-bold text-slate-900">Jejak Audit Investigasi</h3>
-            <span className="text-xs font-mono tabular-nums text-slate-500">
-              {complaint.timeline.length} log
-            </span>
-          </div>
-
-          <div className="divide-y divide-slate-100 max-h-[620px] overflow-y-auto pr-1">
+      {showTimeline && (
+        <div className="bg-white border border-slate-200 rounded-2xl p-4 space-y-2.5">
+          <div className="text-xs font-bold text-slate-900">Jejak Audit Aktivitas Kasus</div>
+          <div className="divide-y divide-slate-100 max-h-60 overflow-y-auto">
             {complaint.timeline.map((evt) => (
-              <div key={evt.id} className="py-3 first:pt-0 last:pb-0 space-y-1">
-                <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500">
-                  <span className="font-semibold text-slate-700">{evt.actorName}</span>
-                  <span className="font-mono tabular-nums">
-                    {new Date(evt.timestamp).toLocaleString('id-ID', {
-                      day: '2-digit',
-                      month: 'short',
-                      hour: '2-digit',
-                      minute: '2-digit',
-                    })}
-                  </span>
+              <div key={evt.id} className="py-2 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                <div>
+                  <span className="font-semibold text-slate-900">{evt.actionTitle}</span>
+                  <span className="text-slate-500"> — {evt.detail}</span>
                 </div>
-                <div className="text-xs font-semibold text-slate-900">{evt.actionTitle}</div>
-                <p className="text-xs text-slate-600 leading-relaxed">{evt.detail}</p>
+                <div className="text-[11px] font-mono tabular-nums text-slate-500 whitespace-nowrap">
+                  {evt.actorName} · {formatDateDDMMMYYYY(evt.timestamp)}
+                </div>
               </div>
             ))}
           </div>
         </div>
+      )}
+
+      {/* DETAIL LIST 10 STEP */}
+      <div className="bg-white border border-slate-200 rounded-2xl divide-y divide-slate-200 overflow-hidden">
+        {TEN_STEP_DEFINITIONS.map((def) => {
+          const isOpen = expandedStep === def.step;
+          const summary = getStepSummaryLabel(def.step);
+          const toneCls =
+            summary.tone === 'emerald'
+              ? 'text-emerald-700'
+              : summary.tone === 'amber'
+              ? 'text-amber-700'
+              : summary.tone === 'red'
+              ? 'text-red-700'
+              : 'text-slate-500';
+
+          return (
+            <div key={def.step} className="bg-white">
+              {/* Clickable Step Header Row */}
+              <button
+                type="button"
+                onClick={() => setExpandedStep(isOpen ? 0 : def.step)}
+                className={`w-full px-5 py-3.5 text-left flex items-center justify-between gap-4 transition-colors cursor-pointer ${
+                  isOpen ? 'bg-slate-50' : 'hover:bg-slate-50/70'
+                }`}
+              >
+                <div className="flex items-center gap-3.5 min-w-0">
+                  <span className="w-7 h-7 rounded-lg bg-slate-900 text-white text-xs font-mono font-bold flex items-center justify-center shrink-0 tabular-nums">
+                    {String(def.step).padStart(2, '0')}
+                  </span>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-sm font-bold text-slate-900">{def.title}</span>
+                      <span className="text-[11px] text-slate-500">· {def.actor}</span>
+                    </div>
+                    <p className="text-xs text-slate-500 truncate">{def.description}</p>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-3 shrink-0">
+                  <span className={`text-xs font-semibold whitespace-nowrap ${toneCls}`}>
+                    {summary.text}
+                  </span>
+                  {isOpen ? (
+                    <ChevronDown className="w-4 h-4 text-slate-500" />
+                  ) : (
+                    <ChevronRight className="w-4 h-4 text-slate-400" />
+                  )}
+                </div>
+              </button>
+
+              {/* Expanded Step Content */}
+              {isOpen && (
+                <div className="px-5 py-5 border-t border-slate-200 bg-white space-y-5">
+                  {/* STEP 1: NEW COMPLAINT SUMMARY & EVIDENCE */}
+                  {def.step === 1 && (
+                    <div className="space-y-4 text-xs">
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        <div className="p-4 rounded-xl border border-slate-200 bg-slate-50 space-y-2">
+                          <div className="font-bold text-slate-900">Informasi Pelanggan</div>
+                          <div className="grid grid-cols-2 gap-y-1.5 text-xs">
+                            <span className="text-slate-500">No. Komplain</span>
+                            <span className="font-mono font-semibold text-slate-900">{complaint.complaintNumber}</span>
+                            <span className="text-slate-500">Tanggal Terima</span>
+                            <span className="font-mono text-slate-800">{formatDateDDMMMYYYY(complaint.receivedDate)}</span>
+                            <span className="text-slate-500">Nama Pelanggan</span>
+                            <span className="font-semibold text-slate-900">{complaint.customerName}</span>
+                            <span className="text-slate-500">Tipe Pelanggan</span>
+                            <span className="text-slate-800">{COMPLAINT_CUSTOMER_TYPE_LABELS[complaint.customerType]}</span>
+                            <span className="text-slate-500">Contact Person</span>
+                            <span className="text-slate-800">{complaint.contactPerson}</span>
+                            <span className="text-slate-500">Telepon / Email</span>
+                            <span className="text-slate-800">{complaint.phoneOrEmail || '-'}</span>
+                            <span className="text-slate-500">Kanal Keluhan</span>
+                            <span className="text-slate-800">{COMPLAINT_CHANNEL_LABELS[complaint.complaintChannel]}</span>
+                          </div>
+                        </div>
+
+                        <div className="p-4 rounded-xl border border-slate-200 bg-slate-50 space-y-2">
+                          <div className="font-bold text-slate-900">Informasi Produk & Sampel Fisik</div>
+                          <div className="grid grid-cols-2 gap-y-1.5 text-xs">
+                            <span className="text-slate-500">Nama Produk</span>
+                            <span className="font-semibold text-slate-900">{complaint.productName}</span>
+                            <span className="text-slate-500">Kode Produk</span>
+                            <span className="font-mono text-slate-800">{complaint.productCode || '-'}</span>
+                            <span className="text-slate-500">Kategori</span>
+                            <span className="text-slate-800">{complaint.complaintCategory}</span>
+                            <span className="text-slate-500">Sampel Fisik</span>
+                            <span className="font-medium text-slate-900">
+                              {complaint.physicalSampleReceived
+                                ? `Diterima (${formatDateDDMMMYYYY(complaint.physicalSampleReceivedDate || '')})`
+                                : 'Tidak / Belum Diterima'}
+                            </span>
+                          </div>
+                          <div className="pt-2 border-t border-slate-200">
+                            <span className="text-slate-500 block mb-1">Uraian Keluhan:</span>
+                            <p className="text-slate-800 leading-relaxed">{complaint.complaintDescription}</p>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Multi-Batch Table */}
+                      <div className="border border-slate-200 rounded-xl overflow-x-auto">
+                        <table className="w-full text-left border-collapse text-xs">
+                          <thead>
+                            <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-600">
+                              <th className="py-2 px-3">No. Batch</th>
+                              <th className="py-2 px-3">Tgl Produksi</th>
+                              <th className="py-2 px-3">Tgl Kedaluwarsa</th>
+                              <th className="py-2 px-3 text-right">Qty Keluhan</th>
+                              <th className="py-2 px-3 text-right">Qty Terdistribusi</th>
+                              <th className="py-2 px-3">Ref. IPC / Retained</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-200">
+                            {complaint.affectedBatches.map((b) => (
+                              <tr key={b.id}>
+                                <td className="py-2 px-3 font-mono font-semibold text-slate-900">{b.batchNumber}</td>
+                                <td className="py-2 px-3 font-mono tabular-nums text-slate-600">
+                                  {b.productionDate ? formatDateDDMMMYYYY(b.productionDate) : '-'}
+                                </td>
+                                <td className="py-2 px-3 font-mono tabular-nums text-slate-600">
+                                  {b.expiredDate ? formatDateDDMMMYYYY(b.expiredDate) : '-'}
+                                </td>
+                                <td className="py-2 px-3 text-right font-mono tabular-nums font-medium text-slate-900">
+                                  {b.quantityComplained} {b.unit}
+                                </td>
+                                <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-600">
+                                  {b.quantityDistributed !== undefined ? `${b.quantityDistributed} ${b.unit}` : '-'}
+                                </td>
+                                <td className="py-2 px-3 text-slate-600">
+                                  {b.linkedIpcNo || '-'} {b.linkedRetainedRack ? `· Rak ${b.linkedRetainedRack}` : ''}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+
+                      {/* Evidence Files + Upload More */}
+                      <div className="space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-bold text-slate-900">
+                            Lampiran Bukti Keluhan ({complaint.evidenceFiles.length})
+                          </span>
+                          {!isClosed && (
+                            <div className="flex items-center gap-2">
+                              <select
+                                value={step1UploadRole}
+                                onChange={(e) => setStep1UploadRole(e.target.value as ComplaintEvidenceRole)}
+                                className="px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white"
+                              >
+                                <option value="PRODUCT_PHOTO">Foto Produk</option>
+                                <option value="VIDEO">Video</option>
+                                <option value="PACKAGING_PHOTO">Foto Kemasan</option>
+                                <option value="CODING_PHOTO">Foto Coding</option>
+                                <option value="SUPPORTING_DOC">Dokumen Pendukung</option>
+                              </select>
+                              <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 cursor-pointer whitespace-nowrap">
+                                {uploadingFile ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
+                                <span>Unggah Bukti</span>
+                                <input type="file" onChange={handleStep1Upload} disabled={uploadingFile} className="hidden" />
+                              </label>
+                            </div>
+                          )}
+                        </div>
+
+                        {complaint.evidenceFiles.length === 0 ? (
+                          <div className="p-3 rounded-xl border border-dashed border-slate-200 text-slate-500 text-center">
+                            Belum ada lampiran bukti awal yang diunggah.
+                          </div>
+                        ) : (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                            {complaint.evidenceFiles.map((f) => (
+                              <a
+                                key={f.fileId}
+                                href={f.webViewLink || googleDriveService.getFilePreviewUrl(f.fileId)}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="p-2.5 rounded-xl border border-slate-200 hover:bg-slate-50 flex items-center justify-between gap-2"
+                              >
+                                <div className="min-w-0">
+                                  <div className="font-medium text-slate-900 truncate">{f.fileName}</div>
+                                  <div className="text-[11px] text-slate-500">
+                                    {COMPLAINT_EVIDENCE_ROLE_LABELS[f.evidenceRole] || f.evidenceRole} · {f.uploadedBy}
+                                  </div>
+                                </div>
+                                <ExternalLink className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                              </a>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* STEP 2: QA ASSESSMENT */}
+                  {def.step === 2 && (
+                    <div className="space-y-4 text-xs">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        <div className="space-y-1">
+                          <label className="font-medium text-slate-700 block">Kategori Terverifikasi QA</label>
+                          <select
+                            disabled={!userIsAdminOrQa || isClosed}
+                            value={inv.qaAssessment.verifiedCategory || complaint.complaintCategory}
+                            onChange={(e) =>
+                              setInv((prev) => ({
+                                ...prev,
+                                qaAssessment: { ...prev.qaAssessment, verifiedCategory: e.target.value },
+                              }))
+                            }
+                            className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
+                          >
+                            {COMPLAINT_CATEGORIES.map((cat) => (
+                              <option key={cat} value={cat}>
+                                {cat}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div className="space-y-1">
+                          <label className="font-medium text-slate-700 block">Tingkat Risiko & SLA</label>
+                          <select
+                            disabled={!userIsAdminOrQa || isClosed}
+                            value={inv.qaAssessment.riskLevel}
+                            onChange={(e) =>
+                              setInv((prev) => ({
+                                ...prev,
+                                qaAssessment: {
+                                  ...prev.qaAssessment,
+                                  riskLevel: e.target.value as ComplaintSeverity,
+                                },
+                              }))
+                            }
+                            className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
+                          >
+                            {(Object.keys(COMPLAINT_SEVERITY_LABELS) as ComplaintSeverity[]).map((sev) => (
+                              <option key={sev} value={sev}>
+                                {COMPLAINT_SEVERITY_LABELS[sev]}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap gap-5">
+                        <label className="inline-flex items-center gap-2 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            disabled={!userIsAdminOrQa || isClosed}
+                            checked={inv.qaAssessment.infoValidated}
+                            onChange={(e) =>
+                              setInv((prev) => ({
+                                ...prev,
+                                qaAssessment: { ...prev.qaAssessment, infoValidated: e.target.checked },
+                              }))
+                            }
+                          />
+                          <span className="font-medium text-slate-800">
+                            Informasi keluhan, batch & bukti awal telah divalidasi QA
+                          </span>
+                        </label>
+
+                        <label className="inline-flex items-center gap-2 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            disabled={!userIsAdminOrQa || isClosed}
+                            checked={inv.qaAssessment.isAdverseEvent}
+                            onChange={(e) =>
+                              setInv((prev) => ({
+                                ...prev,
+                                qaAssessment: { ...prev.qaAssessment, isAdverseEvent: e.target.checked },
+                              }))
+                            }
+                          />
+                          <span className="font-medium text-red-700">
+                            Tandai sebagai Kejadian Tidak Diinginkan (KTD / Cosmetovigilance)
+                          </span>
+                        </label>
+                      </div>
+
+                      <div className="space-y-1">
+                        <label className="font-medium text-slate-700 block">Catatan Penilaian Awal QA</label>
+                        <textarea
+                          rows={3}
+                          disabled={!userIsAdminOrQa || isClosed}
+                          value={inv.qaAssessment.assessmentNotes}
+                          onChange={(e) =>
+                            setInv((prev) => ({
+                              ...prev,
+                              qaAssessment: { ...prev.qaAssessment, assessmentNotes: e.target.value },
+                            }))
+                          }
+                          placeholder="Tuliskan hasil verifikasi kelengkapan data, potensi dampak ke batch lain, dan justifikasi tingkat risiko..."
+                          className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
+                        />
+                      </div>
+
+                      {inv.qaAssessment.assessedByName && (
+                        <div className="text-[11px] text-slate-500">
+                          Terakhir dinilai oleh {inv.qaAssessment.assessedByName} pada{' '}
+                          {formatDateDDMMMYYYY(inv.qaAssessment.assessedAt || '')}
+                        </div>
+                      )}
+
+                      {userIsAdminOrQa && !isClosed && (
+                        <div className="flex items-center justify-end gap-3">
+                          {lastSavedNotice?.step === 2 && savingKey !== 'qa-assessment' && (
+                            <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
+                              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                              <span>Tersimpan</span>
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={handleSaveQaAssessment}
+                            disabled={saving}
+                            className="px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap disabled:opacity-60 disabled:cursor-not-allowed"
+                          >
+                            {savingKey === 'qa-assessment' && (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                            )}
+                            <span>
+                              {savingKey === 'qa-assessment'
+                                ? 'Menyimpan QA Assessment...'
+                                : 'Simpan QA Assessment'}
+                            </span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* STEP 3: CONTAINMENT */}
+                  {def.step === 3 && (
+                    <div className="space-y-4 text-xs">
+                      <div className="flex flex-wrap items-center gap-4">
+                        <label className="inline-flex items-center gap-2 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            disabled={!userIsAdminOrQa || isClosed}
+                            checked={inv.containment.containmentRequired}
+                            onChange={(e) =>
+                              setInv((prev) => ({
+                                ...prev,
+                                containment: {
+                                  ...prev.containment,
+                                  containmentRequired: e.target.checked,
+                                },
+                              }))
+                            }
+                          />
+                          <span className="font-semibold text-slate-900">
+                            Diperlukan tindakan pengamanan segera (Containment / Hold Stok)
+                          </span>
+                        </label>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        <div className="space-y-1">
+                          <label className="font-medium text-slate-700 block">Rencana Pengamanan (Containment Plan)</label>
+                          <textarea
+                            rows={2}
+                            disabled={!userIsAdminOrQa || isClosed}
+                            value={inv.containment.containmentActionPlan}
+                            onChange={(e) =>
+                              setInv((prev) => ({
+                                ...prev,
+                                containment: { ...prev.containment, containmentActionPlan: e.target.value },
+                              }))
+                            }
+                            placeholder="Mis. Blokir pengiriman sisa batch di gudang, hentikan distribusi sementara..."
+                            className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
+                          />
+                        </div>
+
+                        <div className="space-y-1">
+                          <label className="font-medium text-slate-700 block">Koordinasi Lintas Divisi</label>
+                          <textarea
+                            rows={2}
+                            disabled={!userIsAdminOrQa || isClosed}
+                            value={inv.containment.coordinationNotes}
+                            onChange={(e) =>
+                              setInv((prev) => ({
+                                ...prev,
+                                containment: { ...prev.containment, coordinationNotes: e.target.value },
+                              }))
+                            }
+                            placeholder="PIC Gudang / Sales yang dihubungi, instruksi penyisiran stok..."
+                            className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
+                          />
+                        </div>
+                      </div>
+
+                      {/* Integrasi Langsung Karantina Gudang */}
+                      <div className="p-4 rounded-xl border border-slate-200 bg-slate-50 space-y-3">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                          <div>
+                            <div className="font-bold text-slate-900 flex items-center gap-1.5">
+                              <ShieldAlert className="w-4 h-4 text-amber-600" />
+                              <span>Karantina / Hold Stok Batch di Gudang</span>
+                            </div>
+                            <p className="text-[11px] text-slate-500">
+                              Terhubung langsung ke mutasi stok Gudang & catatan IPC Bulk untuk menahan seluruh batch terdampak ({complaint.batchNumber}).
+                            </p>
+                          </div>
+                          {complaint.batchActions.quarantineTriggered && (
+                            <span className="text-xs font-semibold text-red-700 whitespace-nowrap">
+                              Karantina Aktif ({complaint.batchActions.quarantineBy})
+                            </span>
+                          )}
+                        </div>
+
+                        {!complaint.batchActions.quarantineTriggered && userIsAdminOrQa && !isClosed && (
+                          <div className="flex flex-col sm:flex-row gap-2">
+                            <input
+                              type="text"
+                              value={quarantineNote}
+                              onChange={(e) => setQuarantineNote(e.target.value)}
+                              placeholder="Catatan instruksi karantina ke Gudang..."
+                              className="flex-1 px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
+                            />
+                            <button
+                              type="button"
+                              onClick={handleTriggerWarehouseHold}
+                              disabled={saving}
+                              className="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-60 disabled:cursor-not-allowed"
+                            >
+                              {savingKey === 'warehouse-hold' && (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                              )}
+                              <span>
+                                {savingKey === 'warehouse-hold'
+                                  ? 'Memproses Karantina...'
+                                  : 'Aktifkan Karantina Gudang'}
+                              </span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Batch Recall Controls */}
+                      <div className="p-4 rounded-xl border border-slate-200 bg-slate-50 space-y-3">
+                        <label className="inline-flex items-center gap-2 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            disabled={!userIsAdminOrQa || isClosed}
+                            checked={recallActivated}
+                            onChange={(e) => setRecallActivated(e.target.checked)}
+                          />
+                          <span className="font-semibold text-slate-900">
+                            Aktifkan Protokol Penarikan Produk (Batch Recall)
+                          </span>
+                        </label>
+
+                        {recallActivated && (
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                            <div className="space-y-1">
+                              <label className="text-[11px] text-slate-600 block">Cakupan Recall</label>
+                              <input
+                                type="text"
+                                value={recallScope}
+                                onChange={(e) => setRecallScope(e.target.value)}
+                                placeholder="Area / distributor terdampak"
+                                className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg"
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <label className="text-[11px] text-slate-600 block">Target Unit Ditarik</label>
+                              <input
+                                type="number"
+                                min={0}
+                                value={recallUnitsTotal}
+                                onChange={(e) => setRecallUnitsTotal(Number(e.target.value) || 0)}
+                                className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded-lg"
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <label className="text-[11px] text-slate-600 block">Unit Sudah Terkumpul</label>
+                              <input
+                                type="number"
+                                min={0}
+                                value={recallUnitsRecovered}
+                                onChange={(e) => setRecallUnitsRecovered(Number(e.target.value) || 0)}
+                                className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded-lg"
+                              />
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
+                      {userIsAdminOrQa && !isClosed && (
+                        <div className="flex items-center justify-end gap-3">
+                          {lastSavedNotice?.step === 3 && savingKey !== 'containment' && (
+                            <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
+                              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                              <span>Tersimpan</span>
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={handleSaveContainment}
+                            disabled={saving}
+                            className="px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap disabled:opacity-60 disabled:cursor-not-allowed"
+                          >
+                            {savingKey === 'containment' && (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                            )}
+                            <span>
+                              {savingKey === 'containment'
+                                ? 'Menyimpan Containment...'
+                                : 'Simpan Containment'}
+                            </span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* STEP 4: INVESTIGATION ASSIGNMENT */}
+                  {def.step === 4 && (
+                    <div className="space-y-4 text-xs">
+                      <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-slate-700">
+                        Satu keluhan dapat memiliki banyak tugas investigasi lintas departemen. Status setiap tugas berjalan independen dari status kasus utama dan langsung mengirim notifikasi ke departemen terkait.
+                      </div>
+
+                      {userIsAdminOrQa && !isClosed && (
+                        <form onSubmit={handleAssignTask} className="p-4 rounded-xl border border-slate-200 bg-slate-50 space-y-3">
+                          <div className="font-bold text-slate-900">Tambah Tugas Investigasi Departemen</div>
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                            <div className="space-y-1">
+                              <label className="text-[11px] font-medium text-slate-600 block">Departemen Tujuan *</label>
+                              <select
+                                value={taskDept}
+                                onChange={(e) => setTaskDept(e.target.value as InvestigationDepartment)}
+                                className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
+                              >
+                                {(Object.keys(INVESTIGATION_DEPARTMENT_LABELS) as InvestigationDepartment[]).map((d) => (
+                                  <option key={d} value={d}>
+                                    {INVESTIGATION_DEPARTMENT_LABELS[d]}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                            <div className="space-y-1">
+                              <label className="text-[11px] font-medium text-slate-600 block">Judul Tugas *</label>
+                              <input
+                                type="text"
+                                value={taskTitle}
+                                onChange={(e) => setTaskTitle(e.target.value)}
+                                placeholder="Mis. Uji Komparatif Retained Sample / Audit BMR"
+                                className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <label className="text-[11px] font-medium text-slate-600 block">Target Selesai</label>
+                              <input
+                                type="date"
+                                value={taskDueDate}
+                                onChange={(e) => setTaskDueDate(e.target.value)}
+                                className="w-full px-3 py-2 text-xs font-mono bg-white border border-slate-200 rounded-lg"
+                              />
+                            </div>
+                          </div>
+                          <div className="space-y-1">
+                            <label className="text-[11px] font-medium text-slate-600 block">Instruksi Pemeriksaan *</label>
+                            <textarea
+                              rows={2}
+                              value={taskInstruction}
+                              onChange={(e) => setTaskInstruction(e.target.value)}
+                              placeholder="Jelaskan parameter, dokumen batch, atau sampel yang harus diperiksa oleh departemen..."
+                              className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
+                            />
+                          </div>
+                          <div className="flex items-center justify-end gap-3">
+                            {lastSavedNotice?.step === 4 && savingKey !== 'assign-task' && (
+                              <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
+                                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                                <span>Terkirim</span>
+                              </span>
+                            )}
+                            <button
+                              type="submit"
+                              disabled={saving}
+                              className="px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap disabled:opacity-60 disabled:cursor-not-allowed"
+                            >
+                              {savingKey === 'assign-task' ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                              ) : (
+                                <Plus className="w-3.5 h-3.5 shrink-0" />
+                              )}
+                              <span>
+                                {savingKey === 'assign-task'
+                                  ? 'Mengirim Penugasan...'
+                                  : 'Tugaskan Departemen'}
+                              </span>
+                            </button>
+                          </div>
+                        </form>
+                      )}
+
+                      {/* Assigned Tasks List */}
+                      {tasks.length === 0 ? (
+                        <div className="p-4 rounded-xl border border-dashed border-slate-200 text-center text-slate-500">
+                          Belum ada tugas investigasi yang diberikan oleh QA.
+                        </div>
+                      ) : (
+                        <div className="border border-slate-200 rounded-xl overflow-x-auto">
+                          <table className="w-full text-left border-collapse text-xs">
+                            <thead>
+                              <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-600">
+                                <th className="py-2 px-3">Departemen</th>
+                                <th className="py-2 px-3">Tugas & Instruksi</th>
+                                <th className="py-2 px-3">Target</th>
+                                <th className="py-2 px-3">Status Tugas</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-200">
+                              {tasks.map((t) => (
+                                <tr key={t.id}>
+                                  <td className="py-2.5 px-3 font-semibold text-slate-900 whitespace-nowrap">
+                                    {t.departmentLabel}
+                                  </td>
+                                  <td className="py-2.5 px-3">
+                                    <div className="font-semibold text-slate-800">{t.title}</div>
+                                    <div className="text-[11px] text-slate-500">{t.instruction}</div>
+                                  </td>
+                                  <td className="py-2.5 px-3 font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                                    {t.dueDate ? formatDateDDMMMYYYY(t.dueDate) : '-'}
+                                  </td>
+                                  <td className="py-2.5 px-3 font-semibold whitespace-nowrap">
+                                    <span
+                                      className={
+                                        t.status === 'APPROVED'
+                                          ? 'text-emerald-700'
+                                          : t.status === 'RETURNED'
+                                          ? 'text-red-700'
+                                          : t.status === 'SUBMITTED'
+                                          ? 'text-amber-700'
+                                          : 'text-slate-700'
+                                      }
+                                    >
+                                      {INVESTIGATION_TASK_STATUS_LABELS[t.status]}
+                                    </span>
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* STEP 5: INVESTIGATION SUBMISSION */}
+                  {def.step === 5 && (
+                    <div className="space-y-4 text-xs">
+                      {tasks.length === 0 ? (
+                        <div className="p-4 rounded-xl border border-dashed border-slate-200 text-center text-slate-500">
+                          Buat penugasan departemen terlebih dahulu di Step 4 (Investigation Assignment).
+                        </div>
+                      ) : (
+                        <div className="space-y-3">
+                          {tasks.map((t) => {
+                            const canWorkTask =
+                              !isClosed &&
+                              (userIsAdminOrQa || currentUser.department === t.department);
+                            const currentFindings = taskFindingsDrafts[t.id] ?? t.findings ?? '';
+
+                            return (
+                              <div key={t.id} className="p-4 rounded-xl border border-slate-200 bg-slate-50 space-y-3">
+                                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                                  <div>
+                                    <div className="font-bold text-slate-900">
+                                      {t.departmentLabel} — {t.title}
+                                    </div>
+                                    <div className="text-[11px] text-slate-600">Instruksi QA: {t.instruction}</div>
+                                  </div>
+                                  <span
+                                    className={`text-xs font-semibold whitespace-nowrap ${
+                                      t.status === 'APPROVED'
+                                        ? 'text-emerald-700'
+                                        : t.status === 'RETURNED'
+                                        ? 'text-red-700'
+                                        : t.status === 'SUBMITTED'
+                                        ? 'text-amber-700'
+                                        : 'text-slate-700'
+                                    }`}
+                                  >
+                                    {INVESTIGATION_TASK_STATUS_LABELS[t.status]}
+                                  </span>
+                                </div>
+
+                                {t.status === 'RETURNED' && t.qaReviewNote && (
+                                  <div className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-red-800">
+                                    <strong>Catatan Revisi QA (Revisi ke-{t.revisionCount}):</strong> {t.qaReviewNote}
+                                  </div>
+                                )}
+
+                                <div className="space-y-1">
+                                  <label className="text-[11px] font-medium text-slate-700 block">
+                                    Hasil Pemeriksaan Departemen
+                                  </label>
+                                  <textarea
+                                    rows={3}
+                                    disabled={!canWorkTask || t.status === 'APPROVED'}
+                                    value={currentFindings}
+                                    onChange={(e) =>
+                                      setTaskFindingsDrafts((prev) => ({ ...prev, [t.id]: e.target.value }))
+                                    }
+                                    placeholder="Tuliskan hasil pemeriksaan catatan batch, alat, bahan, uji lab, atau pengecekan stok..."
+                                    className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg disabled:bg-slate-100"
+                                  />
+                                </div>
+
+                                {/* Evidence list per task */}
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="flex flex-wrap gap-2">
+                                    {(t.evidenceFiles || []).map((f) => (
+                                      <a
+                                        key={f.fileId}
+                                        href={f.webViewLink || googleDriveService.getFilePreviewUrl(f.fileId)}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-[11px] text-slate-700 hover:bg-slate-100 inline-flex items-center gap-1"
+                                      >
+                                        <span>{f.fileName}</span>
+                                        <ExternalLink className="w-3 h-3" />
+                                      </a>
+                                    ))}
+                                    {(t.evidenceFiles || []).length === 0 && (
+                                      <span className="text-[11px] text-slate-500">Belum ada bukti tugas</span>
+                                    )}
+                                  </div>
+
+                                  {canWorkTask && t.status !== 'APPROVED' && (
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      {t.status === 'ASSIGNED' && (
+                                        <button
+                                          type="button"
+                                          disabled={saving}
+                                          onClick={() => handleTaskStartProgress(t)}
+                                          className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-xs font-medium text-slate-700 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap disabled:opacity-60 disabled:cursor-not-allowed"
+                                        >
+                                          {savingKey === `task-start-${t.id}` && (
+                                            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                                          )}
+                                          <span>
+                                            {savingKey === `task-start-${t.id}`
+                                              ? 'Memproses...'
+                                              : 'Mulai Kerjakan'}
+                                          </span>
+                                        </button>
+                                      )}
+                                      <label className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-xs font-medium text-slate-700 cursor-pointer whitespace-nowrap">
+                                        {uploadingTaskId === t.id ? (
+                                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                        ) : (
+                                          <Upload className="w-3.5 h-3.5" />
+                                        )}
+                                        <span>{uploadingTaskId === t.id ? 'Mengunggah...' : 'Unggah Bukti'}</span>
+                                        <input
+                                          type="file"
+                                          onChange={(e) => handleTaskEvidenceUpload(t, e)}
+                                          disabled={uploadingTaskId === t.id}
+                                          className="hidden"
+                                        />
+                                      </label>
+                                      <button
+                                        type="button"
+                                        disabled={saving}
+                                        onClick={() => handleSubmitTaskFindings(t)}
+                                        className="px-3.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap disabled:opacity-60 disabled:cursor-not-allowed"
+                                      >
+                                        {savingKey === `task-submit-${t.id}` && (
+                                          <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                                        )}
+                                        <span>
+                                          {savingKey === `task-submit-${t.id}`
+                                            ? 'Mengirim Hasil...'
+                                            : 'Kirim Hasil Investigasi'}
+                                        </span>
+                                      </button>
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* STEP 6: QA INVESTIGATION REVIEW */}
+                  {def.step === 6 && (
+                    <div className="space-y-4 text-xs">
+                      {tasks.length === 0 ? (
+                        <div className="p-4 rounded-xl border border-dashed border-slate-200 text-center text-slate-500">
+                          Belum ada tugas investigasi yang dapat ditinjau QA.
+                        </div>
+                      ) : (
+                        <div className="space-y-3">
+                          {tasks.map((t) => {
+                            const reviewNoteVal = qaReviewNoteDrafts[t.id] ?? t.qaReviewNote ?? '';
+                            return (
+                              <div key={t.id} className="p-4 rounded-xl border border-slate-200 bg-slate-50 space-y-3">
+                                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                                  <div>
+                                    <div className="font-bold text-slate-900">
+                                      {t.departmentLabel} — {t.title}
+                                    </div>
+                                    <div className="text-[11px] text-slate-500">
+                                      {t.submittedByName
+                                        ? `Dikirim oleh ${t.submittedByName} pada ${formatDateDDMMMYYYY(t.submittedAt || '')}`
+                                        : 'Belum dikirim oleh departemen'}
+                                    </div>
+                                  </div>
+                                  <span
+                                    className={`text-xs font-semibold ${
+                                      t.status === 'APPROVED'
+                                        ? 'text-emerald-700'
+                                        : t.status === 'RETURNED'
+                                        ? 'text-red-700'
+                                        : t.status === 'SUBMITTED'
+                                        ? 'text-amber-700'
+                                        : 'text-slate-600'
+                                    }`}
+                                  >
+                                    {INVESTIGATION_TASK_STATUS_LABELS[t.status]}
+                                  </span>
+                                </div>
+
+                                <div className="p-3 rounded-lg bg-white border border-slate-200 text-slate-800">
+                                  {t.findings || <span className="text-slate-400">Hasil pemeriksaan belum diisi.</span>}
+                                </div>
+
+                                {(t.evidenceFiles || []).length > 0 && (
+                                  <div className="flex flex-wrap gap-2">
+                                    {t.evidenceFiles.map((f) => (
+                                      <a
+                                        key={f.fileId}
+                                        href={f.webViewLink || googleDriveService.getFilePreviewUrl(f.fileId)}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-[11px] text-slate-700 hover:bg-slate-100 inline-flex items-center gap-1"
+                                      >
+                                        <span>{f.fileName}</span>
+                                        <ExternalLink className="w-3 h-3" />
+                                      </a>
+                                    ))}
+                                  </div>
+                                )}
+
+                                {userIsAdminOrQa && !isClosed && (t.status === 'SUBMITTED' || t.status === 'RETURNED') && (
+                                  <div className="flex flex-col sm:flex-row gap-2 pt-2 border-t border-slate-200">
+                                    <input
+                                      type="text"
+                                      value={reviewNoteVal}
+                                      onChange={(e) =>
+                                        setQaReviewNoteDrafts((prev) => ({ ...prev, [t.id]: e.target.value }))
+                                      }
+                                      placeholder="Catatan evaluasi QA (wajib diisi jika dikembalikan untuk revisi)..."
+                                      className="flex-1 px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg"
+                                    />
+                                    <button
+                                      type="button"
+                                      disabled={saving}
+                                      onClick={() => handleQaReviewTask(t, 'RETURNED')}
+                                      className="px-3 py-1.5 rounded-lg border border-red-300 bg-white hover:bg-red-50 text-red-700 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap disabled:opacity-60 disabled:cursor-not-allowed"
+                                    >
+                                      {savingKey === `task-review-RETURNED-${t.id}` ? (
+                                        <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                                      ) : (
+                                        <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                                      )}
+                                      <span>
+                                        {savingKey === `task-review-RETURNED-${t.id}`
+                                          ? 'Mengembalikan...'
+                                          : 'Kembalikan'}
+                                      </span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={saving}
+                                      onClick={() => handleQaReviewTask(t, 'APPROVED')}
+                                      className="px-3.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap disabled:opacity-60 disabled:cursor-not-allowed"
+                                    >
+                                      {savingKey === `task-review-APPROVED-${t.id}` ? (
+                                        <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                                      ) : (
+                                        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                                      )}
+                                      <span>
+                                        {savingKey === `task-review-APPROVED-${t.id}`
+                                          ? 'Menyetujui...'
+                                          : 'Setujui Hasil'}
+                                      </span>
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* STEP 7: ROOT CAUSE & CAPA */}
+                  {def.step === 7 && (
+                    <div className="space-y-4 text-xs">
+                      <RcaCapaAiAssistantPanel
+                        actorNik={currentUser.nik}
+                        disabled={!userIsAdminOrQa || isClosed}
+                        buildRequestPayload={(userFocusHint) => ({
+                          moduleType: 'COMPLAINT',
+                          caseNumber: complaint.complaintNumber,
+                          title: `${complaint.complaintCategory} — ${complaint.productName}`,
+                          productOrMaterial: `${complaint.productName}${complaint.productCode ? ` (${complaint.productCode})` : ''}`,
+                          batchInfo: complaint.affectedBatches
+                            .map((b) => `${b.batchNumber} (${b.quantityComplained} ${b.unit})`)
+                            .join(', ') || complaint.batchNumber,
+                          category: inv.qaAssessment.verifiedCategory || complaint.complaintCategory,
+                          severity: inv.qaAssessment.riskLevel || complaint.severity,
+                          description: complaint.complaintDescription,
+                          qaAssessmentNotes: inv.qaAssessment.assessmentNotes,
+                          containmentSummary: [
+                            inv.containment.containmentActionPlan,
+                            inv.containment.coordinationNotes,
+                            complaint.batchActions.quarantineTriggered ? 'Karantina stok gudang aktif.' : '',
+                            recallActivated ? `Protokol recall aktif (${recallScope || 'Umum'}).` : '',
+                          ]
+                            .filter(Boolean)
+                            .join(' | '),
+                          departmentInvestigations: tasks.map((t) => ({
+                            department: t.departmentLabel,
+                            title: t.title,
+                            status: t.status,
+                            findings: t.findings || '(Belum ada temuan)',
+                          })),
+                          existingRootCause: {
+                            why1: inv.rootCauseFiveWhys.why1,
+                            why2: inv.rootCauseFiveWhys.why2,
+                            why3: inv.rootCauseFiveWhys.why3,
+                            why4: inv.rootCauseFiveWhys.why4,
+                            why5: inv.rootCauseFiveWhys.why5,
+                            summary: inv.technicalSummary || inv.rootCauseFiveWhys.summary,
+                          },
+                          existingCapas: linkedCapas.map((c) => ({
+                            actionType: c.actionType,
+                            title: c.title,
+                            department: c.department,
+                            status: c.status,
+                          })),
+                          userFocusHint,
+                        })}
+                        onApplyRootCause={(analysis) => {
+                          setInv((prev) => ({
+                            ...prev,
+                            rootCauseFiveWhys: {
+                              ...prev.rootCauseFiveWhys,
+                              why1: analysis.fiveWhys.why1,
+                              why2: analysis.fiveWhys.why2,
+                              why3: analysis.fiveWhys.why3,
+                              why4: analysis.fiveWhys.why4,
+                              why5: analysis.fiveWhys.why5,
+                              summary: analysis.rootCauseSummary,
+                            },
+                            fishbone5M: {
+                              primaryFactor: analysis.fishbone5M.primaryFactor,
+                              man: analysis.fishbone5M.man,
+                              machine: analysis.fishbone5M.machine,
+                              material: analysis.fishbone5M.material,
+                              method: analysis.fishbone5M.method,
+                              environment: analysis.fishbone5M.environment,
+                            },
+                            technicalSummary: analysis.rootCauseSummary,
+                            effectivenessVerification: {
+                              ...prev.effectivenessVerification,
+                              criteria:
+                                prev.effectivenessVerification.criteria?.trim()
+                                  ? prev.effectivenessVerification.criteria
+                                  : analysis.suggestedEffectivenessCriteria,
+                            },
+                          }));
+                          showToast('success', 'Analisa AI diterapkan ke form 5-Why, Fishbone 5M & Kesimpulan. Periksa lalu klik Simpan Root Cause.', 7);
+                        }}
+                        onSelectCapaRecommendation={(rec, analysis) => {
+                          const targetDate = new Date(
+                            Date.now() + Math.max(1, rec.suggestedDueDays) * 86400000
+                          )
+                            .toISOString()
+                            .slice(0, 10);
+                          if (!inv.technicalSummary?.trim()) {
+                            setInv((prev) => ({
+                              ...prev,
+                              technicalSummary: analysis.rootCauseSummary,
+                              rootCauseFiveWhys: {
+                                ...prev.rootCauseFiveWhys,
+                                summary: analysis.rootCauseSummary,
+                              },
+                            }));
+                          }
+                          setCapaDraftPreset({
+                            actionType: rec.actionType,
+                            title: rec.title,
+                            description: rec.description,
+                            department: rec.recommendedDepartment,
+                            dueDate: targetDate,
+                          });
+                          setShowCreateCapaModal(true);
+                        }}
+                      />
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        <div className="space-y-2">
+                          <label className="font-bold text-slate-900 block">Analisis 5-Why</label>
+                          {(['why1', 'why2', 'why3', 'why4', 'why5'] as const).map((wKey, idx) => (
+                            <input
+                              key={wKey}
+                              type="text"
+                              disabled={!userIsAdminOrQa || isClosed}
+                              value={inv.rootCauseFiveWhys[wKey] || ''}
+                              onChange={(e) =>
+                                setInv((prev) => ({
+                                  ...prev,
+                                  rootCauseFiveWhys: {
+                                    ...prev.rootCauseFiveWhys,
+                                    [wKey]: e.target.value,
+                                  },
+                                }))
+                              }
+                              placeholder={`Why ${idx + 1}...`}
+                              className="w-full px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg"
+                            />
+                          ))}
+                        </div>
+
+                        <div className="space-y-2">
+                          <label className="font-bold text-slate-900 block">Fishbone 5M & Faktor Dominan</label>
+                          <select
+                            disabled={!userIsAdminOrQa || isClosed}
+                            value={inv.fishbone5M.primaryFactor}
+                            onChange={(e) =>
+                              setInv((prev) => ({
+                                ...prev,
+                                fishbone5M: {
+                                  ...prev.fishbone5M,
+                                  primaryFactor: e.target.value as any,
+                                },
+                              }))
+                            }
+                            className="w-full px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg"
+                          >
+                            <option value="MAN">Faktor Dominan: Man (Personel)</option>
+                            <option value="MACHINE">Faktor Dominan: Machine (Peralatan)</option>
+                            <option value="MATERIAL">Faktor Dominan: Material (Bahan/Kemas)</option>
+                            <option value="METHOD">Faktor Dominan: Method (Prosedur/SOP)</option>
+                            <option value="ENVIRONMENT">Faktor Dominan: Environment (Lingkungan)</option>
+                          </select>
+                          {(['man', 'machine', 'material', 'method', 'environment'] as const).map((mKey) => (
+                            <input
+                              key={mKey}
+                              type="text"
+                              disabled={!userIsAdminOrQa || isClosed}
+                              value={inv.fishbone5M[mKey] || ''}
+                              onChange={(e) =>
+                                setInv((prev) => ({
+                                  ...prev,
+                                  fishbone5M: {
+                                    ...prev.fishbone5M,
+                                    [mKey]: e.target.value,
+                                  },
+                                }))
+                              }
+                              placeholder={`${mKey.toUpperCase()}...`}
+                              className="w-full px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg"
+                            />
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="space-y-1">
+                        <label className="font-medium text-slate-700 block">
+                          Kesimpulan Akar Penyebab (Root Cause Statement)
+                        </label>
+                        <textarea
+                          rows={2}
+                          disabled={!userIsAdminOrQa || isClosed}
+                          value={inv.technicalSummary}
+                          onChange={(e) =>
+                            setInv((prev) => ({
+                              ...prev,
+                              technicalSummary: e.target.value,
+                              rootCauseFiveWhys: { ...prev.rootCauseFiveWhys, summary: e.target.value },
+                            }))
+                          }
+                          placeholder="Rumusan akar masalah utama berdasarkan hasil investigasi departemen..."
+                          className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
+                        />
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200">
+                        <div className="flex flex-wrap items-center gap-2">
+                          {userIsAdminOrQa && !isClosed && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setCapaDraftPreset(null);
+                                setShowCreateCapaModal(true);
+                              }}
+                              className="px-3.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                            >
+                              <Plus className="w-3.5 h-3.5" />
+                              <span>Buat Tindakan CAPA Terpusat</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={openCentralCapaMenu}
+                            className="px-3 py-2 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                          >
+                            <span>Buka Modul Kontrol CAPA</span>
+                            <ArrowUpRight className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+
+                        {userIsAdminOrQa && !isClosed && (
+                          <div className="flex items-center gap-3">
+                            {lastSavedNotice?.step === 7 && savingKey !== 'root-cause' && (
+                              <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
+                                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                                <span>Tersimpan</span>
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              onClick={handleSaveRootCause}
+                              disabled={saving}
+                              className="px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap disabled:opacity-60 disabled:cursor-not-allowed"
+                            >
+                              {savingKey === 'root-cause' && (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                              )}
+                              <span>
+                                {savingKey === 'root-cause'
+                                  ? 'Menyimpan Root Cause...'
+                                  : 'Simpan Root Cause'}
+                              </span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* STEP 8: CAPA IMPLEMENTATION */}
+                  {def.step === 8 && (
+                    <div className="space-y-4 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-slate-600">
+                          Klik nomor atau tautan di setiap poin CAPA untuk langsung membuka item tersebut di Kontrol CAPA.
+                        </div>
+                        <div className="flex items-center gap-2">
+                          {userIsAdminOrQa && !isClosed && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setCapaDraftPreset(null);
+                                setShowCreateCapaModal(true);
+                              }}
+                              className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                            >
+                              <Plus className="w-3.5 h-3.5" />
+                              <span>Tambah CAPA</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={openCentralCapaMenu}
+                            className="px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                          >
+                            <span>Kontrol CAPA</span>
+                            <ArrowUpRight className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      {loadingCapas ? (
+                        <div className="p-4 text-center text-slate-500">Memuat tindakan CAPA...</div>
+                      ) : linkedCapas.length === 0 ? (
+                        <div className="p-4 rounded-xl border border-dashed border-slate-200 text-center text-slate-500">
+                          Belum ada tindakan CAPA terdaftar untuk keluhan ini. Buat CAPA baru di Step 7 atau klik Tambah CAPA.
+                        </div>
+                      ) : (
+                        <div className="space-y-2.5">
+                          {linkedCapas.map((capa) => {
+                            const overdueDays = getCapaOverdueDays(capa);
+                            return (
+                              <div
+                                key={capa.id}
+                                className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 hover:bg-slate-50 hover:border-slate-300 transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                              >
+                                <div className="min-w-0 space-y-1">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={() => openCapaByNumber(capa)}
+                                      className="font-mono font-bold text-blue-700 hover:text-blue-900 hover:underline inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                                    >
+                                      <span>{capa.capaNumber}</span>
+                                      <ArrowUpRight className="w-3 h-3 shrink-0" />
+                                    </button>
+                                    <span className="text-slate-300">·</span>
+                                    <span className="font-semibold text-slate-900">{capa.title}</span>
+                                  </div>
+                                  <div className="text-[11px] text-slate-600 font-mono tabular-nums">
+                                    {CAPA_ACTION_TYPE_LABELS[capa.actionType]} · PIC: {capa.assigneeName} ({CAPA_DEPARTMENT_LABELS[capa.department] || capa.department}) · Target {capa.dueDate}
+                                    {overdueDays > 0 ? (
+                                      <span className="text-red-600 font-semibold">
+                                        {` · Terlambat ${overdueDays} hari`}
+                                      </span>
+                                    ) : (
+                                      ''
+                                    )}
+                                  </div>
+                                </div>
+
+                                <div className="flex items-center gap-3 shrink-0">
+                                  <span
+                                    className={`text-xs font-semibold whitespace-nowrap ${
+                                      capa.status === 'VERIFIED'
+                                        ? 'text-emerald-700'
+                                        : capa.status === 'COMPLETED'
+                                        ? 'text-amber-700'
+                                        : overdueDays > 0
+                                        ? 'text-red-700'
+                                        : 'text-slate-700'
+                                    }`}
+                                  >
+                                    {CAPA_STATUS_LABELS[capa.status]}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => openCapaByNumber(capa)}
+                                    className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-900 hover:text-white hover:border-slate-900 text-slate-800 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                                  >
+                                    <span>Buka {capa.capaNumber}</span>
+                                    <ArrowUpRight className="w-3.5 h-3.5 shrink-0" />
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* STEP 9: EFFECTIVENESS VERIFICATION */}
+                  {def.step === 9 && (
+                    <div className="space-y-4 text-xs">
+                      <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between">
+                        <span className="text-slate-700">
+                          Status Verifikasi CAPA Terkait:{' '}
+                          <strong className="font-mono tabular-nums">
+                            {verifiedCapasCount}/{linkedCapas.length} CAPA Terverifikasi
+                          </strong>
+                        </span>
+                        {pendingCapas.length > 0 && (
+                          <span className="text-amber-700 font-medium">
+                            {pendingCapas.length} CAPA masih berjalan
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="space-y-1">
+                        <label className="font-medium text-slate-700 block">
+                          Kriteria Keberhasilan Efektivitas *
+                        </label>
+                        <textarea
+                          rows={2}
+                          disabled={!userIsAdminOrQa || isClosed}
+                          value={inv.effectivenessVerification.criteria}
+                          onChange={(e) =>
+                            setInv((prev) => ({
+                              ...prev,
+                              effectivenessVerification: {
+                                ...prev.effectivenessVerification,
+                                criteria: e.target.value,
+                              },
+                            }))
+                          }
+                          placeholder="Contoh: Tidak ada keluhan serupa pada 3 batch produksi berikutnya; hasil uji IPC memenuhi spec..."
+                          className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
+                        />
+                      </div>
+
+                      <div className="space-y-1">
+                        <label className="font-medium text-slate-700 block">
+                          Hasil Evaluasi Efektivitas QA
+                        </label>
+                        <textarea
+                          rows={2}
+                          disabled={!userIsAdminOrQa || isClosed}
+                          value={inv.effectivenessVerification.evaluationResult}
+                          onChange={(e) =>
+                            setInv((prev) => ({
+                              ...prev,
+                              effectivenessVerification: {
+                                ...prev.effectivenessVerification,
+                                evaluationResult: e.target.value,
+                              },
+                            }))
+                          }
+                          placeholder="Tuliskan bukti monitoring dan kesimpulan efektivitas tindakan CAPA..."
+                          className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
+                        />
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-3">
+                        <span className="font-medium text-slate-700">Putusan Efektivitas:</span>
+                        <button
+                          type="button"
+                          disabled={!userIsAdminOrQa || isClosed}
+                          onClick={() =>
+                            setInv((prev) => ({
+                              ...prev,
+                              effectivenessVerification: {
+                                ...prev.effectivenessVerification,
+                                isEffective: true,
+                              },
+                            }))
+                          }
+                          className={`px-3 py-1.5 rounded-lg border text-xs font-semibold cursor-pointer ${
+                            inv.effectivenessVerification.isEffective === true
+                              ? 'bg-emerald-700 text-white border-emerald-700'
+                              : 'bg-white text-slate-700 border-slate-200'
+                          }`}
+                        >
+                          Efektif (Lanjut Closure)
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!userIsAdminOrQa || isClosed}
+                          onClick={() =>
+                            setInv((prev) => ({
+                              ...prev,
+                              effectivenessVerification: {
+                                ...prev.effectivenessVerification,
+                                isEffective: false,
+                              },
+                            }))
+                          }
+                          className={`px-3 py-1.5 rounded-lg border text-xs font-semibold cursor-pointer ${
+                            inv.effectivenessVerification.isEffective === false
+                              ? 'bg-red-700 text-white border-red-700'
+                              : 'bg-white text-slate-700 border-slate-200'
+                          }`}
+                        >
+                          Belum Efektif (Perlu CAPA Lanjutan)
+                        </button>
+                      </div>
+
+                      {userIsAdminOrQa && !isClosed && (
+                        <div className="flex items-center justify-end gap-3">
+                          {lastSavedNotice?.step === 9 && savingKey !== 'effectiveness' && (
+                            <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
+                              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                              <span>Tersimpan</span>
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={handleSaveEffectiveness}
+                            disabled={saving}
+                            className="px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap disabled:opacity-60 disabled:cursor-not-allowed"
+                          >
+                            {savingKey === 'effectiveness' && (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                            )}
+                            <span>
+                              {savingKey === 'effectiveness'
+                                ? 'Menyimpan Evaluasi...'
+                                : 'Simpan Evaluasi Efektivitas'}
+                            </span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* STEP 10: CUSTOMER RESPONSE & CLOSURE */}
+                  {def.step === 10 && (
+                    <div className="space-y-4 text-xs">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        <div className="space-y-1">
+                          <label className="font-medium text-slate-700 block">Validitas Keluhan *</label>
+                          <select
+                            disabled={isClosed}
+                            value={validityDecision}
+                            onChange={(e) => setValidityDecision(e.target.value as ComplaintValidityDecision)}
+                            className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
+                          >
+                            {(Object.keys(COMPLAINT_VALIDITY_LABELS) as ComplaintValidityDecision[]).map((v) => (
+                              <option key={v} value={v}>
+                                {COMPLAINT_VALIDITY_LABELS[v]}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div className="space-y-1">
+                          <label className="font-medium text-slate-700 block">Resolusi ke Pelanggan *</label>
+                          <select
+                            disabled={isClosed}
+                            value={customerResolution}
+                            onChange={(e) => setCustomerResolution(e.target.value as ComplaintCustomerResolution)}
+                            className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
+                          >
+                            {(Object.keys(COMPLAINT_RESOLUTION_LABELS) as ComplaintCustomerResolution[]).map((r) => (
+                              <option key={r} value={r}>
+                                {COMPLAINT_RESOLUTION_LABELS[r]}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div className="space-y-1">
+                          <label className="font-medium text-slate-700 block">Metode Penyampaian Tanggapan</label>
+                          <select
+                            disabled={isClosed}
+                            value={inv.customerResponse.responseMethod}
+                            onChange={(e) =>
+                              setInv((prev) => ({
+                                ...prev,
+                                customerResponse: {
+                                  ...prev.customerResponse,
+                                  responseMethod: e.target.value as any,
+                                },
+                              }))
+                            }
+                            className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
+                          >
+                            <option value="EMAIL">Email Resmi</option>
+                            <option value="SURAT_RESMI">Surat Resmi PDF</option>
+                            <option value="WHATSAPP">WhatsApp</option>
+                            <option value="MEETING">Meeting / Kunjungan Klien</option>
+                            <option value="LAINNYA">Lainnya</option>
+                          </select>
+                        </div>
+
+                        <div className="space-y-1">
+                          <label className="font-medium text-slate-700 block">Tanggal Penyampaian Tanggapan</label>
+                          <input
+                            type="date"
+                            disabled={isClosed}
+                            value={inv.customerResponse.responseDate || new Date().toISOString().slice(0, 10)}
+                            onChange={(e) =>
+                              setInv((prev) => ({
+                                ...prev,
+                                customerResponse: {
+                                  ...prev.customerResponse,
+                                  responseDate: e.target.value,
+                                },
+                              }))
+                            }
+                            className="w-full px-3 py-2 text-xs font-mono bg-white border border-slate-200 rounded-lg"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="space-y-1">
+                        <label className="font-medium text-slate-700 block">
+                          Isi Surat Tanggapan Pelanggan & Catatan Penutupan
+                        </label>
+                        <textarea
+                          rows={3}
+                          disabled={isClosed}
+                          value={inv.customerResponse.responseSummary || resolutionNotes}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setResolutionNotes(val);
+                            setInv((prev) => ({
+                              ...prev,
+                              customerResponse: {
+                                ...prev.customerResponse,
+                                responseSummary: val,
+                              },
+                            }));
+                          }}
+                          placeholder="Tuliskan penjelasan resmi yang disampaikan kepada pelanggan terkait hasil investigasi dan solusi yang diberikan..."
+                          className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
+                        />
+                      </div>
+
+                      <label className="inline-flex items-center gap-2 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          disabled={isClosed}
+                          checked={inv.customerResponse.customerSatisfactionConfirmed}
+                          onChange={(e) =>
+                            setInv((prev) => ({
+                              ...prev,
+                              customerResponse: {
+                                ...prev.customerResponse,
+                                customerSatisfactionConfirmed: e.target.checked,
+                              },
+                            }))
+                          }
+                        />
+                        <span className="font-medium text-slate-800">
+                          Pelanggan telah menerima tanggapan / solusi dengan baik
+                        </span>
+                      </label>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-200">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleExportCustomerResponsePdf(true)}
+                            disabled={pdfBusy}
+                            className="px-3.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap disabled:opacity-60 disabled:cursor-not-allowed"
+                          >
+                            {pdfBusyKey === 'pdf-resp-archive' ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                            ) : (
+                              <Download className="w-3.5 h-3.5 shrink-0" />
+                            )}
+                            <span>
+                              {pdfBusyKey === 'pdf-resp-archive'
+                                ? 'Menyiapkan & Mengarsipkan...'
+                                : 'Ekspor & Arsip Surat Tanggapan PDF'}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleExportInvestigationPdf(true)}
+                            disabled={pdfBusy}
+                            className="px-3.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap disabled:opacity-60 disabled:cursor-not-allowed"
+                          >
+                            {pdfBusyKey === 'pdf-cpkb-archive' ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                            ) : (
+                              <FileText className="w-3.5 h-3.5 shrink-0" />
+                            )}
+                            <span>
+                              {pdfBusyKey === 'pdf-cpkb-archive'
+                                ? 'Menyiapkan & Mengarsipkan...'
+                                : 'Ekspor & Arsip Laporan CPKB PDF'}
+                            </span>
+                          </button>
+                        </div>
+
+                        {!isClosed && (userIsQm || userIsAdminOrQa) && (
+                          <div className="flex flex-wrap items-center gap-2">
+                            {lastSavedNotice?.step === 10 && !saving && (
+                              <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
+                                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                                <span>Tersimpan</span>
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              disabled={saving}
+                              onClick={() => handleSaveCustomerResponse(false, false)}
+                              className="px-3.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap disabled:opacity-60 disabled:cursor-not-allowed"
+                            >
+                              {savingKey === 'closure-draft' && (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                              )}
+                              <span>
+                                {savingKey === 'closure-draft' ? 'Menyimpan...' : 'Simpan Draf'}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={saving}
+                              onClick={() => handleSaveCustomerResponse(false, true)}
+                              className="px-3.5 py-2 rounded-lg border border-red-300 bg-white hover:bg-red-50 text-red-700 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap disabled:opacity-60 disabled:cursor-not-allowed"
+                            >
+                              {savingKey === 'closure-reject' && (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                              )}
+                              <span>
+                                {savingKey === 'closure-reject'
+                                  ? 'Memproses...'
+                                  : 'Tolak / Tidak Valid'}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={saving}
+                              onClick={() => handleSaveCustomerResponse(true, false)}
+                              className="px-4 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap disabled:opacity-60 disabled:cursor-not-allowed"
+                            >
+                              {savingKey === 'closure-close' ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                              ) : (
+                                <Lock className="w-3.5 h-3.5 shrink-0" />
+                              )}
+                              <span>
+                                {savingKey === 'closure-close'
+                                  ? 'Menutup Kasus...'
+                                  : 'Setujui & Tutup Kasus'}
+                              </span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })}
       </div>
 
-      {/* Add CAPA Modal Linked to This Complaint */}
+      {/* Create CAPA Modal */}
       <CapaCreateModal
         isOpen={showCreateCapaModal}
-        onClose={() => setShowCreateCapaModal(false)}
-        currentUser={{
-          nik: currentUser.nik,
-          name: currentUser.name,
-          role: currentUser.role,
-          department: currentUser.department,
+        onClose={() => {
+          setShowCreateCapaModal(false);
+          setCapaDraftPreset(null);
         }}
+        currentUser={currentUser}
         defaultSourceType="COMPLAINT"
         defaultSourceId={complaint.id}
         defaultSourceNumber={complaint.complaintNumber}
         defaultSourceTitle={`${complaint.productName} (Batch ${complaint.batchNumber})`}
-        defaultRootCauseSummary={inv.technicalSummary || inv.rootCauseFiveWhys.summary || inv.labConclusion || ''}
+        defaultRootCauseSummary={
+          inv.technicalSummary || inv.rootCauseFiveWhys.summary || complaint.complaintDescription
+        }
         defaultSeverity={complaint.severity}
+        defaultActionType={capaDraftPreset?.actionType}
+        defaultTitle={capaDraftPreset?.title}
+        defaultDescription={capaDraftPreset?.description}
+        defaultDepartment={capaDraftPreset?.department}
+        defaultDueDate={capaDraftPreset?.dueDate}
         lockSource={true}
-        onCreated={async (created) => {
-          await loadLinkedCapas(true);
-          try {
-            const updated = await complaintService.updateComplaint(
-              complaint.id,
-              {},
-              {
-                actorName: currentUser.name,
-                actorNik: currentUser.nik,
-                actorDepartment: currentUser.department,
-                actionTitle: `Tindakan CAPA Ditambahkan (${created.capaNumber})`,
-                detail: `[${created.actionType}] ${created.title} · PIC: ${created.assigneeName} (Target: ${created.dueDate})`,
-                stage: 'BATCH_ACTION',
-              }
-            );
-            onUpdated(updated);
-          } catch {}
-          showToast('success', `Tindakan ${created.capaNumber} ditambahkan ke Menu Kontrol CAPA.`);
+        onCreated={() => {
+          setCapaDraftPreset(null);
+          loadLinkedCapas(true);
+          showToast('success', 'Tindakan CAPA baru ditambahkan ke Modul CAPA Terpusat.');
         }}
       />
     </div>

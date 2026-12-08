@@ -3,6 +3,7 @@ import {
   Cloud,
   CheckCircle2,
   AlertTriangle,
+  Clock,
   ExternalLink,
   Download,
   Loader2,
@@ -10,7 +11,13 @@ import {
   Upload,
   FolderOpen,
   StopCircle,
+  Info,
 } from 'lucide-react';
+import {
+  googleDriveService,
+  DriveArchiveQueueItem,
+  DriveAuthState,
+} from './googleDriveService';
 import {
   AutoUploadJobEvent,
   BatchArchiveSyncState,
@@ -27,6 +34,9 @@ import {
 export const DriveAutoUploadToast: React.FC = () => {
   const [jobs, setJobs] = useState<AutoUploadJobEvent[]>([]);
   const [batchState, setBatchState] = useState<BatchArchiveSyncState | null>(null);
+  const [queueItems, setQueueItems] = useState<DriveArchiveQueueItem[]>([]);
+  const [driveAuth, setDriveAuth] = useState<DriveAuthState | null>(null);
+  const [queueBannerDismissed, setQueueBannerDismissed] = useState(false);
 
   useEffect(() => {
     const unsubJobs = subscribeAutoUploadJobs((nextJobs) => {
@@ -35,11 +45,27 @@ export const DriveAutoUploadToast: React.FC = () => {
     const unsubBatch = subscribeBatchSyncState((nextBatch) => {
       setBatchState(nextBatch);
     });
+    const unsubQueue = googleDriveService.subscribeArchiveQueue((items) => {
+      setQueueItems(items);
+    });
+    const unsubAuth = googleDriveService.subscribeAuthState((state) => {
+      setDriveAuth(state);
+    });
     return () => {
       unsubJobs();
       unsubBatch();
+      unsubQueue();
+      unsubAuth();
     };
   }, []);
+
+  const pendingQueueItems = queueItems.filter((item) => item.status !== 'ARCHIVED');
+
+  useEffect(() => {
+    if (pendingQueueItems.length > 0) {
+      setQueueBannerDismissed(false);
+    }
+  }, [pendingQueueItems.length]);
 
   // Auto-dismiss completed single-file success notifications after 12 seconds
   useEffect(() => {
@@ -58,15 +84,84 @@ export const DriveAutoUploadToast: React.FC = () => {
   }, [jobs]);
 
   const showBatchCard = batchState && batchState.status !== 'idle';
-  if (jobs.length === 0 && !showBatchCard) return null;
+  const showQueueCard = pendingQueueItems.length > 0 && !queueBannerDismissed;
+
+  if (jobs.length === 0 && !showBatchCard && !showQueueCard) return null;
 
   const progressTotal = batchState?.pendingUpload || 0;
   const progressDone = (batchState?.uploadedCount || 0) + (batchState?.failedCount || 0);
   const progressPercent =
     progressTotal > 0 ? Math.min(100, Math.round((progressDone / progressTotal) * 100)) : 0;
 
+  const openDriveStatusModal = () => {
+    window.dispatchEvent(new CustomEvent('open-google-drive-explorer'));
+  };
+
   return (
     <div className="fixed bottom-4 right-4 z-[70] flex flex-col gap-2.5 w-full max-w-sm pointer-events-none px-4 sm:px-0 no-print">
+      {/* Persistent Drive Archive Queue Warning Card */}
+      {showQueueCard && (
+        <div
+          className={`pointer-events-auto rounded-2xl border shadow-xl p-3.5 text-xs transition-all animate-in fade-in slide-in-from-bottom-2 ${
+            driveAuth?.isConnected
+              ? 'bg-blue-50 border-blue-200 text-blue-950'
+              : 'bg-amber-50 border-amber-200 text-amber-950'
+          }`}
+        >
+          <div className="flex items-start justify-between gap-2.5">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <div className="mt-0.5 shrink-0">
+                {driveAuth?.isConnected ? (
+                  <Loader2 className="w-4 h-4 text-blue-600 animate-spin" />
+                ) : (
+                  <AlertTriangle className="w-4 h-4 text-amber-600" />
+                )}
+              </div>
+              <div className="min-w-0 space-y-1">
+                <div className="font-bold flex items-center gap-1.5 flex-wrap">
+                  <Clock className="w-3.5 h-3.5 shrink-0 opacity-75" />
+                  <span>Antrean Pengarsipan Drive</span>
+                  <span
+                    className={`font-mono tabular-nums text-[10px] font-bold px-1.5 py-0.5 rounded border whitespace-nowrap shrink-0 ${
+                      driveAuth?.isConnected
+                        ? 'bg-blue-100 border-blue-300 text-blue-900'
+                        : 'bg-amber-100 border-amber-300 text-amber-900'
+                    }`}
+                  >
+                    {pendingQueueItems.length} PDF
+                  </span>
+                </div>
+                <p className="text-[11px] leading-snug opacity-90 break-words">
+                  {driveAuth?.isConnected
+                    ? `Menyinkronkan ${pendingQueueItems.length} PDF tertunda ke Google Drive (${driveAuth.accountEmail}) secara otomatis.`
+                    : `Koneksi Google Drive (${driveAuth?.accountEmail || 'larassantisystem@gmail.com'}) terputus sementara. PDF disimpan di antrean server dan akan diunggah otomatis saat koneksi pulih.`}
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setQueueBannerDismissed(true)}
+              className="p-1 rounded-lg hover:bg-black/5 text-slate-500 cursor-pointer shrink-0"
+              title="Tutup sementara"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 mt-2.5 pl-6">
+            <button
+              type="button"
+              onClick={openDriveStatusModal}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white hover:bg-slate-100 border border-amber-300 text-amber-900 font-bold text-[11px] transition-colors cursor-pointer"
+            >
+              <Info className="w-3 h-3" />
+              <span>Detail Status Drive</span>
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Batch Approved Reports Sync Card (235+ Backlog) */}
       {showBatchCard && batchState && (
         <div
@@ -128,7 +223,7 @@ export const DriveAutoUploadToast: React.FC = () => {
                   style={{ width: `${progressPercent}%` }}
                 />
               </div>
-              <div className="flex items-center justify-between text-[10px] font-mono text-indigo-900/80">
+              <div className="flex items-center justify-between text-[10px] font-mono tabular-nums text-indigo-900/80">
                 <span>
                   {progressDone} / {progressTotal} PDF ({progressPercent}%)
                 </span>
@@ -194,7 +289,8 @@ export const DriveAutoUploadToast: React.FC = () => {
       {jobs.map((job) => {
         const isUploading = job.status === 'uploading';
         const isSuccess = job.status === 'success';
-        const isWarning = job.status === 'needs_action';
+        const isQueued = job.status === 'queued';
+        const isWarning = job.status === 'needs_action' || isQueued;
 
         return (
           <div
@@ -216,14 +312,21 @@ export const DriveAutoUploadToast: React.FC = () => {
                     <Loader2 className="w-4 h-4 text-blue-600 animate-spin" />
                   ) : isSuccess ? (
                     <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                  ) : isQueued ? (
+                    <Clock className="w-4 h-4 text-amber-600" />
                   ) : (
                     <AlertTriangle className={`w-4 h-4 ${isWarning ? 'text-amber-600' : 'text-rose-600'}`} />
                   )}
                 </div>
                 <div className="min-w-0 space-y-1">
-                  <div className="font-bold flex items-center gap-1.5">
+                  <div className="font-bold flex items-center gap-1.5 flex-wrap">
                     <Cloud className="w-3.5 h-3.5 shrink-0 opacity-75" />
                     <span className="truncate">{job.documentLabel}</span>
+                    {isQueued && (
+                      <span className="px-1.5 py-0.5 rounded border border-amber-300 bg-amber-100 text-amber-900 text-[10px] font-bold whitespace-nowrap shrink-0">
+                        Menunggu Antrean Drive
+                      </span>
+                    )}
                   </div>
                   <p className="text-[11px] leading-snug opacity-90 break-words">
                     {job.message}
@@ -257,13 +360,24 @@ export const DriveAutoUploadToast: React.FC = () => {
                   </a>
                 )}
 
-                {!isSuccess && (
+                {(isQueued || job.status === 'needs_action') && (
+                  <button
+                    type="button"
+                    onClick={openDriveStatusModal}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white hover:bg-amber-100 border border-amber-300 text-amber-900 font-bold text-[11px] transition-colors cursor-pointer"
+                  >
+                    <Info className="w-3 h-3" />
+                    <span>Detail Status Drive</span>
+                  </button>
+                )}
+
+                {job.status === 'error' && (
                   <button
                     type="button"
                     onClick={() => {
                       void uploadOfficialPdfPayload(job.payload, {
-                        interactiveAuth: true,
                         jobId: job.id,
+                        queueMeta: job.queueMeta,
                       });
                     }}
                     className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-bold text-[11px] transition-colors cursor-pointer"
@@ -289,3 +403,4 @@ export const DriveAutoUploadToast: React.FC = () => {
     </div>
   );
 };
+

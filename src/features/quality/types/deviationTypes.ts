@@ -19,6 +19,14 @@ export interface RootCauseAnalysis {
   why3?: string;
   why4?: string;
   why5?: string;
+  fishbone5M?: {
+    primaryFactor: 'MAN' | 'MACHINE' | 'MATERIAL' | 'METHOD' | 'ENVIRONMENT';
+    man?: string;
+    machine?: string;
+    material?: string;
+    method?: string;
+    environment?: string;
+  };
   summary: string;
 }
 
@@ -35,9 +43,144 @@ export interface CapaAction {
   completedAt?: string;
 }
 
+export type DeviationEvidenceRole = 'FIELD_PHOTO' | 'CODING_OR_EQUIPMENT' | 'SUPPORTING_DOC';
+
+export interface DeviationEvidenceFile {
+  id: string;
+  role: DeviationEvidenceRole;
+  fileId: string;
+  fileName: string;
+  mimeType: string;
+  previewUrl: string;
+  webViewLink: string;
+  uploadedAt: string;
+  uploadedBy: string;
+}
+
+export type DeviationDeptReviewStatus = 'PENDING' | 'SUBMITTED' | 'APPROVED' | 'RETURNED';
+
+export interface DeviationDeptReviewItem {
+  department: string;
+  departmentLabel: string;
+  status: DeviationDeptReviewStatus;
+  hasImpact: boolean;
+  impactDescription: string;
+  reviewedBy?: string;
+  reviewedByNik?: string;
+  reviewDate?: string;
+  evidenceFiles: DeviationEvidenceFile[];
+  qaReviewNote?: string;
+  qaReviewedBy?: string;
+  qaReviewedAt?: string;
+  revisionCount: number;
+}
+
+export interface DeviationTimelineEvent {
+  id: string;
+  timestamp: string;
+  actorName: string;
+  actorNik: string;
+  actorDepartment?: string;
+  actionTitle: string;
+  detail: string;
+  stage?: string;
+}
+
+export interface DeviationWorkflowData {
+  schemaVersion: 2;
+  incidentDate: string;
+  immediateAction: string;
+  evidenceFiles: DeviationEvidenceFile[];
+  qaTriage: {
+    validated: boolean;
+    validatedByName?: string;
+    validatedByNik?: string;
+    validatedAt?: string;
+    verifiedCategory: DeviationCategory;
+    riskLevel: DeviationSeverity;
+    triageNotes: string;
+  };
+  batchQuarantine: {
+    required: boolean;
+    executed: boolean;
+    lotRef?: string;
+    holdNote?: string;
+    executedBy?: string;
+    executedAt?: string;
+  };
+  deptReviews: DeviationDeptReviewItem[];
+  effectiveness: {
+    criteria: string;
+    resultSummary: string;
+    isEffective?: boolean;
+    verifiedByName?: string;
+    verifiedByNik?: string;
+    verifiedAt?: string;
+  };
+  timeline: DeviationTimelineEvent[];
+}
+
+export const SIX_STEP_DEVIATION_DEFINITIONS: Array<{
+  step: number;
+  key: string;
+  title: string;
+  subtitle: string;
+}> = [
+  {
+    step: 1,
+    key: 'REPORTED',
+    title: 'Laporan & Bukti Awal',
+    subtitle: 'Identitas penyimpangan, objek terdampak, tindakan segera, & bukti Drive',
+  },
+  {
+    step: 2,
+    key: 'QA_TRIAGE',
+    title: 'Verifikasi QA & Pengamanan Batch',
+    subtitle: 'Validasi kategori/risiko, penentuan departemen, & karantina stok gudang',
+  },
+  {
+    step: 3,
+    key: 'DEPT_REVIEW',
+    title: 'Kajian Dampak Lintas Departemen',
+    subtitle: 'Pengisian dampak oleh departemen terkait & review kelayakan oleh QA',
+  },
+  {
+    step: 4,
+    key: 'ROOT_CAUSE_CAPA',
+    title: 'Analisa Root Cause & Penetapan CAPA',
+    subtitle: 'Asisten AI RCA, 5-Why / Fishbone 5M, & pembuatan CA/PA terpusat',
+  },
+  {
+    step: 5,
+    key: 'CAPA_IMPLEMENTATION',
+    title: 'Pelaksanaan CAPA',
+    subtitle: 'Tautan langsung per nomor CA/PA menuju menu Kontrol CAPA',
+  },
+  {
+    step: 6,
+    key: 'EFFECTIVENESS_CLOSURE',
+    title: 'Verifikasi Efektivitas & Penutupan',
+    subtitle: 'Evaluasi efektivitas QA/QM, penutupan laporan, & ekspor PDF CPKB',
+  },
+];
+
+export const DEVIATION_EVIDENCE_ROLE_LABELS: Record<DeviationEvidenceRole, string> = {
+  FIELD_PHOTO: 'Foto Kondisi Lapangan',
+  CODING_OR_EQUIPMENT: 'Foto Batch / Mesin / Label',
+  SUPPORTING_DOC: 'Dokumen Pendukung',
+};
+
+export const DEVIATION_DEPT_REVIEW_STATUS_LABELS: Record<DeviationDeptReviewStatus, string> = {
+  PENDING: 'Menunggu Kajian',
+  SUBMITTED: 'Menunggu Review QA',
+  APPROVED: 'Disetujui QA',
+  RETURNED: 'Perlu Revisi',
+};
+
 export interface DeviationReport {
   id: string;
   deviationNumber: string;
+  schemaVersion?: number;
   title: string;
   category: DeviationCategory;
   severity: DeviationSeverity;
@@ -53,10 +196,58 @@ export interface DeviationReport {
   impacts?: DepartmentImpact[];
   rootCause?: RootCauseAnalysis;
   capaActions?: CapaAction[];
+  workflowData?: DeviationWorkflowData;
   createdAt: string;
   updatedAt: string;
   closedAt?: string;
   closedBy?: string;
+}
+
+export function isDeviationV2(deviation: Pick<DeviationReport, 'schemaVersion' | 'workflowData'>): boolean {
+  return (deviation.schemaVersion ?? 1) >= 2 || deviation.workflowData?.schemaVersion === 2;
+}
+
+export function createDefaultDeviationWorkflow(params?: {
+  incidentDate?: string;
+  immediateAction?: string;
+  category?: DeviationCategory;
+  severity?: DeviationSeverity;
+  targetDepartments?: string[];
+}): DeviationWorkflowData {
+  const depts = params?.targetDepartments?.length ? params.targetDepartments : ['production', 'quality'];
+  return {
+    schemaVersion: 2,
+    incidentDate: params?.incidentDate || new Date().toISOString().slice(0, 10),
+    immediateAction: params?.immediateAction || '',
+    evidenceFiles: [],
+    qaTriage: {
+      validated: false,
+      verifiedCategory: params?.category || 'PRODUCTION',
+      riskLevel: params?.severity || 'MINOR',
+      triageNotes: '',
+    },
+    batchQuarantine: {
+      required: false,
+      executed: false,
+    },
+    deptReviews: depts.map((dept) => {
+      const key = String(dept || '').trim().toLowerCase();
+      return {
+        department: key,
+        departmentLabel: DEVIATION_DEPARTMENT_LABELS[key] || key.toUpperCase(),
+        status: 'PENDING',
+        hasImpact: false,
+        impactDescription: '',
+        evidenceFiles: [],
+        revisionCount: 0,
+      };
+    }),
+    effectiveness: {
+      criteria: '',
+      resultSummary: '',
+    },
+    timeline: [],
+  };
 }
 
 export const DEVIATION_STATUS_LABELS: Record<DeviationStatus, string> = {

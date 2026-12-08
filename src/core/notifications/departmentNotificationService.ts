@@ -7,6 +7,12 @@ import { complaintService } from '../../features/quality/services/complaintServi
 import { isComplaintOverdue } from '../../features/quality/types/complaintTypes';
 import { capaService } from '../../features/quality/services/capaService';
 import { getCapaOverdueDays } from '../../features/quality/types/capaTypes';
+import { deviationService } from '../../features/quality/services/deviationService';
+import {
+  getDeviationSlaOverdueDays,
+  isDeviationV2,
+} from '../../features/quality/types/deviationTypes';
+import { googleDriveService, DriveArchiveQueueItem } from '../google/googleDriveService';
 
 export interface DepartmentNotificationItem {
   id: string;
@@ -33,6 +39,7 @@ export interface DepartmentNotificationCounts {
   admin: number;
   complaints?: number;
   capa?: number;
+  deviations?: number;
 }
 
 let inMemoryReadNotificationIds: string[] = [];
@@ -59,14 +66,58 @@ export const departmentNotificationService = {
 
     try {
       // 1. Fetch system state in parallel (hemat egress: tidak perlu query stockLots lengkap)
-      const [qcReports, grnRecords, qcEventNotifs, formulations, complaintsList, capaList] = await Promise.all([
+      const [qcReports, grnRecords, qcEventNotifs, formulations, complaintsList, capaList, deviationsList, driveStatusRes, driveQueueRes] = await Promise.all([
         qualityService.getReports().catch(() => []),
         warehouseService.getGrnRecords().catch(() => []),
         Promise.resolve(qualityService.getNotifications()),
         formulaService.getFormulations().catch(() => []),
         complaintService.getComplaints().catch(() => []),
         capaService.getCapas().catch(() => []),
+        deviationService.getDeviations().catch(() => []),
+        googleDriveService.refreshServerStatus().catch(() => null),
+        googleDriveService.getArchiveQueue(false).catch(() => ({
+          items: [] as DriveArchiveQueueItem[],
+          summary: { queued: 0, processing: 0, failed: 0, archived: 0 },
+        })),
       ]);
+
+      // --- 0. Google Drive Server Connection & Pending PDF Queue Alerts ---
+      const pendingDriveQueue = (driveQueueRes?.items || []).filter((i) => i.status !== 'ARCHIVED');
+      const driveSnapshot = googleDriveService.getServerStatusSnapshot();
+      const driveDisconnected = driveStatusRes ? !driveStatusRes.connected : !driveSnapshot.isConnected;
+      const driveErrCode = driveStatusRes?.errorCode || driveSnapshot.errorCode;
+
+      if (driveDisconnected || pendingDriveQueue.length > 0) {
+        const queuedCount = pendingDriveQueue.length;
+        const isTokenExpired = driveErrCode === 'REFRESH_TOKEN_INVALID' || driveErrCode === 'DRIVE_NOT_CONFIGURED';
+        const alertTitle = driveDisconnected
+          ? `PERINGATAN DRIVE: Koneksi ${driveSnapshot.accountEmail} Terputus${queuedCount > 0 ? ` (${queuedCount} PDF Diantrekan)` : ''}`
+          : `ANTREAN ARSIP DRIVE: ${queuedCount} PDF Sedang Diproses Otomatis`;
+
+        const alertMsg = driveDisconnected
+          ? `${
+              queuedCount > 0
+                ? `${queuedCount} berkas PDF resmi tersimpan di antrean pengarsipan dan akan diunggah otomatis begitu koneksi pulih. `
+                : 'Ekspor PDF berikutnya akan otomatis masuk antrean pengarsipan. '
+            }${
+              isTokenExpired
+                ? 'Penyebab: Token OAuth kedaluwarsa/dicabut (pastikan OAuth Consent Screen berstatus "In Production" dan perbarui token server sekali).'
+                : driveStatusRes?.message || driveSnapshot.statusMessage || 'Menunggu pemulihan koneksi server Google Drive.'
+            }`
+          : `${queuedCount} dokumen PDF resmi sedang disinkronkan otomatis ke Google Drive.`;
+
+        items.push({
+          id: `drive-status-alert-${driveDisconnected ? 'disc' : 'conn'}-${queuedCount}`,
+          department: 'quality',
+          title: alertTitle,
+          message: alertMsg,
+          urgency: driveDisconnected ? 'critical' : 'warning',
+          timestamp: new Date().toISOString(),
+          isRead: readIds.includes(`drive-status-alert-${driveDisconnected ? 'disc' : 'conn'}-${queuedCount}`),
+          actionLabel: 'Lihat Status & Antrean Drive',
+          linkTo: 'open-google-drive',
+        });
+      }
 
       // --- 1. QC Broadcast & Event Notifications (e.g. QM Revert to Lab, Release, Reject) ---
       if (Array.isArray(qcEventNotifs)) {
@@ -324,7 +375,7 @@ export const departmentNotificationService = {
         isRead: readIds.includes('admin-audit-01'),
         actionLabel: 'Buka Log Audit',
       });
-      // --- 9. Complaint Handling & Cross-Dept Review Notifications ---
+      // --- 9. Complaint Handling & Independent Investigation Task Notifications ---
       const activeComplaints = (complaintsList || []).filter(
         (c) => c.status !== 'CLOSED' && c.status !== 'REJECTED'
       );
@@ -339,7 +390,7 @@ export const departmentNotificationService = {
             criticalOrOverdue.length > 0
               ? `PERHATIAN KELUHAN: ${criticalOrOverdue.length} Kasus Kritis / Lewat SLA`
               : `${activeComplaints.length} Tiket Keluhan Pelanggan Sedang Berjalan`,
-          message: `Terdapat ${activeComplaints.length} tiket keluhan aktif yang memerlukan investigasi QC, review departemen, atau otorisasi Quality Manager.`,
+          message: `Terdapat ${activeComplaints.length} tiket keluhan aktif pada alur penanganan 10 tahap CPKB.`,
           urgency: criticalOrOverdue.length > 0 ? 'critical' : 'warning',
           timestamp: new Date().toISOString(),
           isRead: readIds.includes(`cmp-active-summary-${activeComplaints.length}`),
@@ -347,22 +398,60 @@ export const departmentNotificationService = {
         });
 
         activeComplaints.forEach((cp) => {
-          (cp.investigation.departmentReviews || [])
-            .filter((r) => r.status === 'PENDING')
-            .forEach((rev) => {
-              const revNotifId = `cmp-rev-${cp.id}-${rev.id}`;
+          // Notify QA when a new complaint awaits Step 2 Assessment
+          if (cp.status === 'NEW_COMPLAINT') {
+            const qaNewId = `cmp-new-${cp.id}`;
+            items.push({
+              id: qaNewId,
+              department: 'quality',
+              subTab: 'complaints',
+              title: `KELUHAN BARU (${cp.complaintNumber}): ${cp.productName}`,
+              message: `Keluhan dari ${cp.customerName} (Batch ${cp.batchNumber}) menunggu QA Assessment (Step 2).`,
+              urgency: cp.severity === 'CRITICAL' ? 'critical' : 'warning',
+              timestamp: cp.createdAt,
+              isRead: readIds.includes(qaNewId),
+              actionLabel: 'Buka QA Assessment',
+              linkTo: { tab: 'complaints' },
+            });
+          }
+
+          // Notify assigned departments for Step 4/5 tasks & notify QA when tasks are SUBMITTED for Step 6 Review
+          (cp.investigation.investigationTasks || []).forEach((task) => {
+            if (task.status === 'ASSIGNED' || task.status === 'RETURNED') {
+              const taskNotifId = `cmp-task-${cp.id}-${task.id}-${task.status}-${task.revisionCount}`;
               items.push({
-                id: revNotifId,
-                department: rev.department as Department,
-                title: `REVIEW INVESTIGASI (${cp.complaintNumber}): ${cp.productName}`,
-                message: `QA meminta verifikasi ${rev.departmentLabel} untuk Batch ${cp.batchNumber}: "${rev.questionPrompt}"`,
-                urgency: cp.severity === 'CRITICAL' ? 'critical' : 'warning',
-                timestamp: rev.requestedAt,
-                isRead: readIds.includes(revNotifId),
-                actionLabel: 'Isi Review di Complaint Handling',
+                id: taskNotifId,
+                department: task.department as Department,
+                title:
+                  task.status === 'RETURNED'
+                    ? `REVISI INVESTIGASI (${cp.complaintNumber}): ${task.title}`
+                    : `TUGAS INVESTIGASI (${cp.complaintNumber}): ${task.title}`,
+                message:
+                  task.status === 'RETURNED'
+                    ? `QA mengembalikan hasil investigasi (${task.departmentLabel}): "${task.qaReviewNote || 'Mohon lengkapi bukti & analisis'}"`
+                    : `QA menugaskan ${task.departmentLabel} untuk ${cp.productName} (Batch ${cp.batchNumber}): "${task.instruction}"`,
+                urgency: cp.severity === 'CRITICAL' || task.status === 'RETURNED' ? 'critical' : 'warning',
+                timestamp: task.qaReviewedAt || task.assignedAt,
+                isRead: readIds.includes(taskNotifId),
+                actionLabel: 'Isi Hasil di Complaint Handling',
                 linkTo: { tab: 'complaints' },
               });
-            });
+            } else if (task.status === 'SUBMITTED') {
+              const reviewNotifId = `cmp-qa-rev-${cp.id}-${task.id}-${task.submittedAt || ''}`;
+              items.push({
+                id: reviewNotifId,
+                department: 'quality',
+                subTab: 'complaints',
+                title: `REVIEW INVESTIGASI QA (${cp.complaintNumber}): ${task.departmentLabel}`,
+                message: `${task.departmentLabel} telah mengirim hasil investigasi "${task.title}". Silakan evaluasi di Step 6.`,
+                urgency: cp.severity === 'CRITICAL' ? 'critical' : 'info',
+                timestamp: task.submittedAt || cp.updatedAt,
+                isRead: readIds.includes(reviewNotifId),
+                actionLabel: 'Review Hasil Investigasi',
+                linkTo: { tab: 'complaints' },
+              });
+            }
+          });
         });
       }
 
@@ -430,6 +519,88 @@ export const departmentNotificationService = {
           }
         });
       }
+
+      // --- 11. Deviation Reports & Cross-Department Reviews ---
+      const activeDeviations = (deviationsList || []).filter((d) => d.status !== 'CLOSED');
+      if (activeDeviations.length > 0) {
+        const overdueOrCriticalDevs = activeDeviations.filter(
+          (d) => d.severity === 'CRITICAL' || getDeviationSlaOverdueDays(d) > 0
+        );
+        items.push({
+          id: `dev-active-summary-${activeDeviations.length}-${overdueOrCriticalDevs.length}`,
+          department: 'deviations',
+          title:
+            overdueOrCriticalDevs.length > 0
+              ? `PERHATIAN DEVIASI: ${overdueOrCriticalDevs.length} Kasus Kritis / Lewat SLA`
+              : `${activeDeviations.length} Laporan Deviasi Mutu Aktif`,
+          message: `Terdapat ${activeDeviations.length} laporan deviasi berjalan yang memerlukan tindak lanjut.`,
+          urgency: overdueOrCriticalDevs.length > 0 ? 'critical' : 'warning',
+          timestamp: new Date().toISOString(),
+          isRead: readIds.includes(
+            `dev-active-summary-${activeDeviations.length}-${overdueOrCriticalDevs.length}`
+          ),
+          actionLabel: 'Buka Pelaporan Deviasi',
+          linkTo: { tab: 'deviations' },
+        });
+
+        activeDeviations.forEach((dev) => {
+          if (!isDeviationV2(dev) || !dev.workflowData) return;
+
+          if (!dev.workflowData.qaTriage.validated) {
+            const qaTriageId = `dev-triage-${dev.id}`;
+            items.push({
+              id: qaTriageId,
+              department: 'quality',
+              subTab: 'deviations',
+              title: `DEVIASI BARU (${dev.deviationNumber}): ${dev.title}`,
+              message: `Dilaporkan oleh ${dev.initiatorName}. Menunggu Verifikasi QA & Pengamanan Batch (Tahap 2).`,
+              urgency: dev.severity === 'CRITICAL' ? 'critical' : 'warning',
+              timestamp: dev.createdAt,
+              isRead: readIds.includes(qaTriageId),
+              actionLabel: 'Verifikasi di Pelaporan Deviasi',
+              linkTo: { tab: 'deviations' },
+            });
+          }
+
+          (dev.workflowData.deptReviews || []).forEach((rev) => {
+            if (rev.status === 'PENDING' || rev.status === 'RETURNED') {
+              const revId = `dev-dept-${dev.id}-${rev.department}-${rev.status}-${rev.revisionCount}`;
+              items.push({
+                id: revId,
+                department: rev.department as Department,
+                title:
+                  rev.status === 'RETURNED'
+                    ? `REVISI KAJIAN DEVIASI (${dev.deviationNumber}): ${dev.title}`
+                    : `KAJIAN DAMPAK DEVIASI (${dev.deviationNumber}): ${dev.title}`,
+                message:
+                  rev.status === 'RETURNED'
+                    ? `QA mengembalikan kajian ${rev.departmentLabel}: "${rev.qaReviewNote || 'Mohon lengkapi kajian dampak'}"`
+                    : `Departemen ${rev.departmentLabel} diminta mengisi kajian dampak di Tahap 3 Pelaporan Deviasi.`,
+                urgency:
+                  dev.severity === 'CRITICAL' || rev.status === 'RETURNED' ? 'critical' : 'warning',
+                timestamp: rev.qaReviewedAt || dev.updatedAt,
+                isRead: readIds.includes(revId),
+                actionLabel: 'Isi Kajian Deviasi',
+                linkTo: { tab: 'deviations' },
+              });
+            } else if (rev.status === 'SUBMITTED') {
+              const qaRevId = `dev-qa-rev-${dev.id}-${rev.department}-${rev.reviewDate || ''}`;
+              items.push({
+                id: qaRevId,
+                department: 'quality',
+                subTab: 'deviations',
+                title: `REVIEW KAJIAN QA (${dev.deviationNumber}): ${rev.departmentLabel}`,
+                message: `${rev.departmentLabel} mengirim hasil kajian dampak untuk "${dev.title}". Evaluasi di Tahap 3.`,
+                urgency: dev.severity === 'CRITICAL' ? 'critical' : 'info',
+                timestamp: rev.reviewDate || dev.updatedAt,
+                isRead: readIds.includes(qaRevId),
+                actionLabel: 'Review Kajian Dept',
+                linkTo: { tab: 'deviations' },
+              });
+            }
+          });
+        });
+      }
     } catch (err) {
       console.error('Error computing departmental notifications:', err);
     }
@@ -451,6 +622,13 @@ export const departmentNotificationService = {
       visibleNotifs = notifications.filter((n) => {
         // Super Admin or Management level sees all
         if (user.role === 'admin' || user.department === 'management' || user.department === 'admin') {
+          return true;
+        }
+        // Drive status / archive queue alerts are visible to QA, Warehouse, and Managers/Supervisors
+        if (
+          n.id.startsWith('drive-status-alert-') &&
+          (user.department === 'quality' || user.department === 'warehouse' || user.role === 'manager' || user.role === 'supervisor')
+        ) {
           return true;
         }
         // Matching department
@@ -486,6 +664,7 @@ export const departmentNotificationService = {
       admin: unread.filter((n) => n.department === 'admin').length,
       complaints: unread.filter((n) => n.department === 'complaints').length,
       capa: unread.filter((n) => n.department === 'capa').length,
+      deviations: unread.filter((n) => n.department === 'deviations').length,
     };
 
     return counts;

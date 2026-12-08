@@ -1,8 +1,10 @@
 import 'dotenv/config';
 import express, { Request, Response } from 'express';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -19,7 +21,7 @@ app.use(express.urlencoded({ extended: true, limit: '25mb' }));
 app.use((req, res, next) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, x-lms-nik');
   if (req.method === 'OPTIONS') {
     return res.sendStatus(204);
   }
@@ -110,6 +112,8 @@ if (fs.existsSync(schemaPath)) {
         { col: 'initiator_nik', type: 'TEXT' },
         { col: 'impacts', type: 'TEXT' },
         { col: 'capa_actions', type: 'TEXT' },
+        { col: 'schema_version', type: 'INTEGER DEFAULT 1' },
+        { col: 'workflow_json', type: "TEXT DEFAULT '{}'" },
         { col: 'closed_at', type: 'TEXT' },
         { col: 'closed_by', type: 'TEXT' },
       ],
@@ -706,6 +710,8 @@ const tableDefinitions: Record<string, { col: string; type: string }[]> = {
     { col: 'impacts', type: 'TEXT' },
     { col: 'root_cause', type: 'TEXT' },
     { col: 'capa_actions', type: 'TEXT' },
+    { col: 'schema_version', type: 'INTEGER DEFAULT 1' },
+    { col: 'workflow_json', type: "TEXT DEFAULT '{}'" },
     { col: 'immediate_action', type: 'TEXT' },
     { col: 'corrective_action', type: 'TEXT' },
     { col: 'preventive_action', type: 'TEXT' },
@@ -838,6 +844,24 @@ const tableDefinitions: Record<string, { col: string; type: string }[]> = {
     { col: 'completed_at', type: 'TEXT' },
     { col: 'created_by_nik', type: 'TEXT' },
     { col: 'created_by_name', type: 'TEXT' },
+  ],
+  app_system_config: [
+    { col: 'config_value', type: 'TEXT' },
+    { col: 'env_fingerprint', type: 'TEXT' },
+    { col: 'updated_at', type: "TEXT DEFAULT (datetime('now'))" },
+  ],
+  drive_archive_queue: [
+    { col: 'doc_type', type: 'TEXT' },
+    { col: 'source_id', type: 'TEXT' },
+    { col: 'doc_number', type: 'TEXT' },
+    { col: 'file_name', type: 'TEXT' },
+    { col: 'folder_category', type: "TEXT DEFAULT 'regulatory'" },
+    { col: 'parent_folder_id', type: 'TEXT' },
+    { col: 'status', type: "TEXT DEFAULT 'QUEUED'" },
+    { col: 'retry_count', type: 'INTEGER DEFAULT 0' },
+    { col: 'last_error', type: 'TEXT' },
+    { col: 'created_by', type: 'TEXT' },
+    { col: 'archived_at', type: 'TEXT' },
   ],
 };
 
@@ -1098,6 +1122,30 @@ async function autoMigrateDatabase() {
     `CREATE INDEX IF NOT EXISTS idx_capa_status ON capa_actions(status);`,
     `CREATE INDEX IF NOT EXISTS idx_capa_assignee_nik ON capa_actions(assignee_nik);`,
     `CREATE INDEX IF NOT EXISTS idx_capa_due_date ON capa_actions(due_date);`,
+    `CREATE TABLE IF NOT EXISTS app_system_config (
+      config_key TEXT PRIMARY KEY,
+      config_value TEXT NOT NULL,
+      env_fingerprint TEXT,
+      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );`,
+    `CREATE TABLE IF NOT EXISTS drive_archive_queue (
+      id TEXT PRIMARY KEY,
+      doc_type TEXT NOT NULL,
+      source_id TEXT NOT NULL,
+      doc_number TEXT NOT NULL,
+      file_name TEXT NOT NULL,
+      folder_category TEXT NOT NULL DEFAULT 'regulatory',
+      parent_folder_id TEXT,
+      status TEXT NOT NULL DEFAULT 'QUEUED',
+      retry_count INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT,
+      created_by TEXT,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      archived_at TEXT
+    );`,
+    `CREATE INDEX IF NOT EXISTS idx_drive_queue_status ON drive_archive_queue(status, created_at ASC);`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS idx_drive_queue_doc ON drive_archive_queue(doc_type, source_id, file_name);`,
   ];
 
   for (const sql of createStatements) {
@@ -3194,26 +3242,44 @@ type ServerCpkbFolderKey = (typeof DRIVE_CPKB_FOLDERS)[number]['key'];
 const VALID_DRIVE_ID_REGEX = /^[a-zA-Z0-9_-]{5,128}$/;
 const VALID_MIME_TYPE_REGEX = /^[a-zA-Z0-9.+\-]+\/[a-zA-Z0-9.+\-]+$/;
 
+type ServerDriveAuthMode = 'service_account' | 'oauth_refresh_token' | 'unconfigured';
+
+interface ServiceAccountCredentials {
+  client_email: string;
+  private_key: string;
+  token_uri?: string;
+}
+
 class ServerDriveError extends Error {
   code: 'DRIVE_NOT_CONFIGURED' | 'REFRESH_TOKEN_INVALID' | 'DRIVE_API_ERROR' | 'VALIDATION_ERROR';
   statusCode: number;
+  errorReason?: string;
+  diagnosticHint?: string;
 
   constructor(
     message: string,
     code: 'DRIVE_NOT_CONFIGURED' | 'REFRESH_TOKEN_INVALID' | 'DRIVE_API_ERROR' | 'VALIDATION_ERROR',
-    statusCode = 500
+    statusCode = 500,
+    errorReason?: string,
+    diagnosticHint?: string
   ) {
     super(message);
     this.name = 'ServerDriveError';
     this.code = code;
     this.statusCode = statusCode;
+    this.errorReason = errorReason;
+    this.diagnosticHint = diagnosticHint;
   }
 }
 
 let cachedDriveAccessToken: string | null = null;
 let cachedDriveTokenExpiresAt = 0;
+let cachedDriveCredFingerprint: string | null = null;
 let pendingDriveRefreshPromise: Promise<string> | null = null;
 let cachedServerFolderMap: { rootId: string; subfolders: Record<string, string> } | null = null;
+let lastDriveRefreshAttemptAt: string | null = null;
+let lastDriveRefreshSuccessAt: string | null = null;
+let lastDriveKeepAliveTimer: ReturnType<typeof setInterval> | null = null;
 
 function isNonPlaceholderEnvValue(val?: string): boolean {
   if (!val) return false;
@@ -3223,27 +3289,250 @@ function isNonPlaceholderEnvValue(val?: string): boolean {
   return true;
 }
 
+function parseServiceAccountCredentials(): ServiceAccountCredentials | null {
+  const raw = (process.env.GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON || '').trim();
+  if (!isNonPlaceholderEnvValue(raw)) return null;
+
+  const tryParse = (str: string): ServiceAccountCredentials | null => {
+    try {
+      const parsed = JSON.parse(str);
+      if (
+        parsed &&
+        typeof parsed.client_email === 'string' &&
+        typeof parsed.private_key === 'string' &&
+        parsed.private_key.includes('PRIVATE KEY')
+      ) {
+        return {
+          client_email: parsed.client_email.trim(),
+          private_key: parsed.private_key.replace(/\\n/g, '\n'),
+          token_uri: typeof parsed.token_uri === 'string' ? parsed.token_uri.trim() : 'https://oauth2.googleapis.com/token',
+        };
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  };
+
+  const direct = tryParse(raw);
+  if (direct) return direct;
+
+  try {
+    const decoded = Buffer.from(raw, 'base64').toString('utf8');
+    return tryParse(decoded);
+  } catch {
+    return null;
+  }
+}
+
+function computeEnvFingerprint(value: string): string {
+  return crypto.createHash('sha256').update(value).digest('hex').slice(0, 16);
+}
+
 function getServerDriveOAuthConfig() {
   const clientId = (process.env.GOOGLE_DRIVE_CLIENT_ID || '').trim();
   const clientSecret = (process.env.GOOGLE_DRIVE_CLIENT_SECRET || '').trim();
   const refreshToken = (process.env.GOOGLE_DRIVE_REFRESH_TOKEN || '').trim();
   const accountEmail = (process.env.GOOGLE_DRIVE_ACCOUNT_EMAIL || 'larassantisystem@gmail.com').trim();
-  const configured =
+  const impersonateEmail = (process.env.GOOGLE_DRIVE_IMPERSONATE_EMAIL || '').trim();
+  const serviceAccount = parseServiceAccountCredentials();
+
+  const oauthConfigured =
     isNonPlaceholderEnvValue(clientId) &&
     isNonPlaceholderEnvValue(clientSecret) &&
     isNonPlaceholderEnvValue(refreshToken);
 
-  return { clientId, clientSecret, refreshToken, accountEmail, configured };
+  const authMode: ServerDriveAuthMode = serviceAccount
+    ? 'service_account'
+    : oauthConfigured
+    ? 'oauth_refresh_token'
+    : 'unconfigured';
+
+  const envFingerprint = serviceAccount
+    ? computeEnvFingerprint(`${serviceAccount.client_email}:${impersonateEmail}`)
+    : oauthConfigured
+    ? computeEnvFingerprint(`${clientId}:${refreshToken}`)
+    : '';
+
+  return {
+    clientId,
+    clientSecret,
+    refreshToken,
+    accountEmail,
+    impersonateEmail,
+    serviceAccount,
+    oauthConfigured,
+    authMode,
+    envFingerprint,
+    configured: Boolean(serviceAccount || oauthConfigured),
+  };
+}
+
+async function resolveActiveRefreshToken(
+  envRefreshToken: string,
+  envFingerprint: string
+): Promise<string> {
+  try {
+    const { results } = await executeD1Query(
+      "SELECT config_value, env_fingerprint FROM app_system_config WHERE config_key = 'google_drive_oauth' LIMIT 1",
+      [],
+      true
+    );
+    const row = results?.[0];
+    if (row && row.env_fingerprint === envFingerprint && isNonPlaceholderEnvValue(row.config_value)) {
+      return String(row.config_value).trim();
+    }
+
+    // Env var changed or not stored yet: prioritize env var and persist baseline into D1
+    await executeD1Query(
+      `INSERT INTO app_system_config (config_key, config_value, env_fingerprint, updated_at)
+       VALUES ('google_drive_oauth', ?, ?, datetime('now'))
+       ON CONFLICT(config_key) DO UPDATE SET
+         config_value = excluded.config_value,
+         env_fingerprint = excluded.env_fingerprint,
+         updated_at = datetime('now')`,
+      [envRefreshToken, envFingerprint]
+    );
+  } catch (err) {
+    console.warn('[GoogleDrive Server] D1 token config read/write notice:', err);
+  }
+  return envRefreshToken;
+}
+
+async function persistRotatedRefreshToken(
+  rotatedToken: string,
+  envFingerprint: string
+): Promise<void> {
+  if (!isNonPlaceholderEnvValue(rotatedToken)) return;
+  try {
+    await executeD1Query(
+      `INSERT INTO app_system_config (config_key, config_value, env_fingerprint, updated_at)
+       VALUES ('google_drive_oauth', ?, ?, datetime('now'))
+       ON CONFLICT(config_key) DO UPDATE SET
+         config_value = excluded.config_value,
+         env_fingerprint = excluded.env_fingerprint,
+         updated_at = datetime('now')`,
+      [rotatedToken.trim(), envFingerprint]
+    );
+    console.info('[GoogleDrive Server] Rotated Google Drive refresh token persisted to Cloudflare D1.');
+  } catch (err) {
+    console.warn('[GoogleDrive Server] Failed persisting rotated refresh token:', err);
+  }
+}
+
+function buildDiagnosticFromGoogleTokenError(
+  errCode: string,
+  errDesc: string,
+  accountEmail: string
+): { message: string; errorReason: string; diagnosticHint: string } {
+  const normalizedCode = String(errCode || '').toLowerCase();
+  const normalizedDesc = String(errDesc || '').toLowerCase();
+
+  if (normalizedCode === 'invalid_grant' || normalizedDesc.includes('expired or revoked')) {
+    return {
+      errorReason: 'OAUTH_TESTING_EXPIRED_OR_REVOKED',
+      message: `Autentikasi server Google Drive (${accountEmail}) gagal (${errCode}): ${errDesc}. Token telah kedaluwarsa atau dicabut oleh Google (umum terjadi tiap 7 hari jika OAuth Consent Screen masih berstatus "Testing").`,
+      diagnosticHint:
+        'Ubah Publishing Status OAuth Consent Screen di Google Cloud Console dari "Testing" menjadi "In Production" lalu perbarui GOOGLE_DRIVE_REFRESH_TOKEN satu kali di Secrets server agar berlaku permanen (atau gunakan GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON untuk Shared Drive).',
+    };
+  }
+
+  if (normalizedCode === 'invalid_client' || normalizedCode === 'unauthorized_client') {
+    return {
+      errorReason: 'OAUTH_CLIENT_MISMATCH',
+      message: `Autentikasi server Google Drive (${accountEmail}) gagal (${errCode}): ${errDesc}. Client ID/Secret tidak cocok dengan Refresh Token.`,
+      diagnosticHint:
+        'Pastikan GOOGLE_DRIVE_CLIENT_ID dan GOOGLE_DRIVE_CLIENT_SECRET di Secrets server berasal dari OAuth Client yang sama saat Refresh Token dibuat.',
+    };
+  }
+
+  return {
+    errorReason: 'TOKEN_EXCHANGE_FAILED',
+    message: `Autentikasi server Google Drive (${accountEmail}) gagal (${errCode}): ${errDesc}`,
+    diagnosticHint:
+      'Periksa kembali kredensial OAuth / Service Account Google Drive pada Secrets server.',
+  };
+}
+
+function base64UrlEncode(input: Buffer | string): string {
+  const buf = typeof input === 'string' ? Buffer.from(input, 'utf8') : input;
+  return buf.toString('base64').replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
+}
+
+async function exchangeServiceAccountAccessToken(
+  sa: ServiceAccountCredentials,
+  impersonateEmail?: string
+): Promise<{ accessToken: string; expiresInSec: number }> {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const tokenUri = sa.token_uri || 'https://oauth2.googleapis.com/token';
+
+  const header = base64UrlEncode(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+  const claimSet: Record<string, any> = {
+    iss: sa.client_email,
+    scope: 'https://www.googleapis.com/auth/drive',
+    aud: tokenUri,
+    exp: nowSec + 3600,
+    iat: nowSec,
+  };
+  if (impersonateEmail) {
+    claimSet.sub = impersonateEmail;
+  }
+
+  const payload = base64UrlEncode(JSON.stringify(claimSet));
+  const unsigned = `${header}.${payload}`;
+  const signer = crypto.createSign('RSA-SHA256');
+  signer.update(unsigned);
+  signer.end();
+  const signature = base64UrlEncode(signer.sign(sa.private_key));
+  const assertion = `${unsigned}.${signature}`;
+
+  const params = new URLSearchParams({
+    grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+    assertion,
+  });
+
+  const tokenRes = await fetch(tokenUri, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: params.toString(),
+  });
+
+  const tokenJson: any = await tokenRes.json().catch(() => ({}));
+  if (!tokenRes.ok || !tokenJson.access_token) {
+    const errCode = tokenJson?.error || `HTTP ${tokenRes.status}`;
+    const errDesc = tokenJson?.error_description || 'Service Account JWT assertion ditolak Google.';
+    throw new ServerDriveError(
+      `Autentikasi Service Account Google Drive (${sa.client_email}) gagal (${errCode}): ${errDesc}`,
+      'REFRESH_TOKEN_INVALID',
+      502,
+      'SERVICE_ACCOUNT_REJECTED',
+      'Pastikan format GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON valid, Google Drive API aktif di GCP, dan folder/Shared Drive telah dibagikan ke email Service Account.'
+    );
+  }
+
+  return {
+    accessToken: String(tokenJson.access_token),
+    expiresInSec: Number(tokenJson.expires_in) || 3500,
+  };
 }
 
 async function getServerDriveAccessToken(forceRefresh = false): Promise<string> {
   const cfg = getServerDriveOAuthConfig();
   if (!cfg.configured) {
     throw new ServerDriveError(
-      `Kredensial Refresh Token OAuth server untuk ${cfg.accountEmail} belum dikonfigurasi. Atur GOOGLE_DRIVE_CLIENT_ID, GOOGLE_DRIVE_CLIENT_SECRET, dan GOOGLE_DRIVE_REFRESH_TOKEN pada environment server.`,
+      `Kredensial Google Drive server untuk ${cfg.accountEmail} belum dikonfigurasi. Atur GOOGLE_DRIVE_CLIENT_ID, GOOGLE_DRIVE_CLIENT_SECRET, dan GOOGLE_DRIVE_REFRESH_TOKEN (atau GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON) pada environment server.`,
       'DRIVE_NOT_CONFIGURED',
-      503
+      503,
+      'CREDENTIALS_MISSING',
+      'Lengkapi Secrets environment server lalu tunggu sinkronisasi otomatis.'
     );
+  }
+
+  // If env credentials changed, immediately discard old in-memory access token
+  if (cachedDriveCredFingerprint && cachedDriveCredFingerprint !== cfg.envFingerprint) {
+    cachedDriveAccessToken = null;
+    cachedDriveTokenExpiresAt = 0;
+    cachedServerFolderMap = null;
   }
 
   if (!forceRefresh && cachedDriveAccessToken && Date.now() < cachedDriveTokenExpiresAt - 60_000) {
@@ -3255,11 +3544,25 @@ async function getServerDriveAccessToken(forceRefresh = false): Promise<string> 
   }
 
   pendingDriveRefreshPromise = (async () => {
+    lastDriveRefreshAttemptAt = new Date().toISOString();
     try {
+      if (cfg.serviceAccount) {
+        const { accessToken, expiresInSec } = await exchangeServiceAccountAccessToken(
+          cfg.serviceAccount,
+          cfg.impersonateEmail || undefined
+        );
+        cachedDriveAccessToken = accessToken;
+        cachedDriveTokenExpiresAt = Date.now() + expiresInSec * 1000;
+        cachedDriveCredFingerprint = cfg.envFingerprint;
+        lastDriveRefreshSuccessAt = new Date().toISOString();
+        return cachedDriveAccessToken;
+      }
+
+      const activeRefreshToken = await resolveActiveRefreshToken(cfg.refreshToken, cfg.envFingerprint);
       const params = new URLSearchParams({
         client_id: cfg.clientId,
         client_secret: cfg.clientSecret,
-        refresh_token: cfg.refreshToken,
+        refresh_token: activeRefreshToken,
         grant_type: 'refresh_token',
       });
 
@@ -3275,16 +3578,26 @@ async function getServerDriveAccessToken(forceRefresh = false): Promise<string> 
         cachedDriveTokenExpiresAt = 0;
         const errCode = tokenJson?.error || `HTTP ${tokenRes.status}`;
         const errDesc = tokenJson?.error_description || 'Refresh token ditolak atau kedaluwarsa.';
+        const diag = buildDiagnosticFromGoogleTokenError(errCode, errDesc, cfg.accountEmail);
         throw new ServerDriveError(
-          `Autentikasi server Google Drive (${cfg.accountEmail}) gagal (${errCode}): ${errDesc}`,
+          diag.message,
           'REFRESH_TOKEN_INVALID',
-          502
+          502,
+          diag.errorReason,
+          diag.diagnosticHint
         );
+      }
+
+      // Persist rotated refresh token if Google issues a new one
+      if (typeof tokenJson.refresh_token === 'string' && tokenJson.refresh_token.trim() && tokenJson.refresh_token.trim() !== activeRefreshToken) {
+        await persistRotatedRefreshToken(tokenJson.refresh_token.trim(), cfg.envFingerprint);
       }
 
       const expiresInSec = Number(tokenJson.expires_in) || 3500;
       cachedDriveAccessToken = String(tokenJson.access_token);
       cachedDriveTokenExpiresAt = Date.now() + expiresInSec * 1000;
+      cachedDriveCredFingerprint = cfg.envFingerprint;
+      lastDriveRefreshSuccessAt = new Date().toISOString();
       return cachedDriveAccessToken;
     } finally {
       pendingDriveRefreshPromise = null;
@@ -3292,6 +3605,28 @@ async function getServerDriveAccessToken(forceRefresh = false): Promise<string> 
   })();
 
   return pendingDriveRefreshPromise;
+}
+
+function startDriveTokenKeepAlive() {
+  if (lastDriveKeepAliveTimer) return;
+  const runPreRefresh = async () => {
+    const cfg = getServerDriveOAuthConfig();
+    if (!cfg.configured) return;
+    try {
+      await getServerDriveAccessToken(true);
+    } catch (err: any) {
+      // Silent background warning only; error details are exposed via /api/drive/status
+      console.warn('[GoogleDrive Keep-Alive] Pre-refresh notice:', err?.message || err);
+    }
+  };
+
+  setTimeout(() => {
+    void runPreRefresh();
+  }, 5000);
+
+  lastDriveKeepAliveTimer = setInterval(() => {
+    void runPreRefresh();
+  }, 45 * 60 * 1000);
 }
 
 async function driveAuthorizedServerFetch(url: string, init: RequestInit = {}): Promise<globalThis.Response> {
@@ -3365,7 +3700,7 @@ async function ensureCpkbFoldersServer(): Promise<{ rootId: string; subfolders: 
     `name = '${DRIVE_CPKB_ROOT_FOLDER_NAME}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`
   );
   const rootSearchRes = await driveAuthorizedServerFetch(
-    `https://www.googleapis.com/drive/v3/files?q=${rootQuery}&fields=files(id,name)`
+    `https://www.googleapis.com/drive/v3/files?q=${rootQuery}&fields=files(id,name)&supportsAllDrives=true&includeItemsFromAllDrives=true`
   );
   if (!rootSearchRes.ok) {
     const errJson: any = await rootSearchRes.json().catch(() => ({}));
@@ -3381,7 +3716,7 @@ async function ensureCpkbFoldersServer(): Promise<{ rootId: string; subfolders: 
   }
 
   if (!rootId) {
-    const createRootRes = await driveAuthorizedServerFetch('https://www.googleapis.com/drive/v3/files', {
+    const createRootRes = await driveAuthorizedServerFetch('https://www.googleapis.com/drive/v3/files?supportsAllDrives=true', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -3408,7 +3743,7 @@ async function ensureCpkbFoldersServer(): Promise<{ rootId: string; subfolders: 
       `name = '${folderConfig.name}' and '${rootId}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false`
     );
     const subSearchRes = await driveAuthorizedServerFetch(
-      `https://www.googleapis.com/drive/v3/files?q=${subQuery}&fields=files(id,name)`
+      `https://www.googleapis.com/drive/v3/files?q=${subQuery}&fields=files(id,name)&supportsAllDrives=true&includeItemsFromAllDrives=true`
     );
     let subId: string | null = null;
     if (subSearchRes.ok) {
@@ -3418,7 +3753,7 @@ async function ensureCpkbFoldersServer(): Promise<{ rootId: string; subfolders: 
       }
     }
     if (!subId) {
-      const createSubRes = await driveAuthorizedServerFetch('https://www.googleapis.com/drive/v3/files', {
+      const createSubRes = await driveAuthorizedServerFetch('https://www.googleapis.com/drive/v3/files?supportsAllDrives=true', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -3448,6 +3783,8 @@ function handleServerDriveError(res: Response, err: any, fallbackMessage: string
       success: false,
       code: err.code,
       error: err.message,
+      errorReason: err.errorReason,
+      diagnosticHint: err.diagnosticHint,
     });
   }
   return res.status(500).json({
@@ -3457,19 +3794,40 @@ function handleServerDriveError(res: Response, err: any, fallbackMessage: string
   });
 }
 
+async function getPendingArchiveQueueCount(): Promise<number> {
+  try {
+    const { results } = await executeD1Query(
+      "SELECT COUNT(*) as total FROM drive_archive_queue WHERE status IN ('QUEUED', 'FAILED')",
+      [],
+      true
+    );
+    return Number(results?.[0]?.total || 0);
+  } catch {
+    return 0;
+  }
+}
+
 // 1. Check server-side Google Drive connection status (zero popup)
 app.get('/api/drive/status', async (req: Request, res: Response) => {
   const profile = await requireAuthenticatedAppUser(req, res);
   if (!profile) return;
 
   const cfg = getServerDriveOAuthConfig();
+  const queuedCount = await getPendingArchiveQueueCount();
+
   if (!cfg.configured) {
     return res.json({
       configured: false,
       connected: false,
+      authMode: cfg.authMode,
       accountEmail: cfg.accountEmail,
       errorCode: 'DRIVE_NOT_CONFIGURED',
-      message: `Kredensial Refresh Token OAuth server untuk ${cfg.accountEmail} belum dikonfigurasi di environment server.`,
+      errorReason: 'CREDENTIALS_MISSING',
+      diagnosticHint:
+        'Atur GOOGLE_DRIVE_CLIENT_ID, GOOGLE_DRIVE_CLIENT_SECRET, dan GOOGLE_DRIVE_REFRESH_TOKEN (dengan OAuth Consent Screen status "In Production") atau GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON di Secrets server.',
+      message: `Kredensial Google Drive server untuk ${cfg.accountEmail} belum dikonfigurasi di environment server.`,
+      queuedCount,
+      lastRefreshAt: lastDriveRefreshAttemptAt,
     });
   }
 
@@ -3482,9 +3840,17 @@ app.get('/api/drive/status', async (req: Request, res: Response) => {
       return res.json({
         configured: true,
         connected: false,
+        authMode: cfg.authMode,
         accountEmail: cfg.accountEmail,
         errorCode: aboutRes.status === 401 ? 'REFRESH_TOKEN_INVALID' : 'DRIVE_API_ERROR',
+        errorReason: aboutRes.status === 401 ? 'OAUTH_TESTING_EXPIRED_OR_REVOKED' : 'DRIVE_API_ERROR',
+        diagnosticHint:
+          aboutRes.status === 401
+            ? 'Pastikan OAuth Consent Screen berstatus "In Production" dan perbarui GOOGLE_DRIVE_REFRESH_TOKEN sekali di Secrets server.'
+            : undefined,
         message: errJson?.error?.message || `Gagal menghubungi Google Drive (HTTP ${aboutRes.status}).`,
+        queuedCount,
+        lastRefreshAt: lastDriveRefreshAttemptAt,
       });
     }
     const about: any = await aboutRes.json();
@@ -3492,6 +3858,7 @@ app.get('/api/drive/status', async (req: Request, res: Response) => {
     return res.json({
       configured: true,
       connected: true,
+      authMode: cfg.authMode,
       accountEmail: activeEmail,
       user: {
         displayName: about?.user?.displayName || 'Larassanti System Drive',
@@ -3501,14 +3868,21 @@ app.get('/api/drive/status', async (req: Request, res: Response) => {
         photoURL: about?.user?.photoLink || null,
       },
       storageQuota: about?.storageQuota || null,
+      queuedCount,
+      lastRefreshAt: lastDriveRefreshSuccessAt || lastDriveRefreshAttemptAt,
     });
   } catch (err: any) {
     return res.json({
       configured: true,
       connected: false,
+      authMode: cfg.authMode,
       accountEmail: cfg.accountEmail,
       errorCode: err instanceof ServerDriveError ? err.code : 'DRIVE_API_ERROR',
+      errorReason: err instanceof ServerDriveError ? err.errorReason : 'DRIVE_API_ERROR',
+      diagnosticHint: err instanceof ServerDriveError ? err.diagnosticHint : undefined,
       message: err?.message || 'Koneksi server ke Google Drive gagal.',
+      queuedCount,
+      lastRefreshAt: lastDriveRefreshAttemptAt,
     });
   }
 });
@@ -3904,6 +4278,478 @@ app.delete('/api/drive/files/:fileId', async (req: Request, res: Response) => {
   }
 });
 
+// 10. Persistent Drive PDF Archive Queue (/api/drive/archive-queue)
+app.get('/api/drive/archive-queue', async (req: Request, res: Response) => {
+  const profile = await requireAuthenticatedAppUser(req, res);
+  if (!profile) return;
+
+  try {
+    const includeArchived = String(req.query.includeArchived || '').toLowerCase() === 'true';
+    const sql = includeArchived
+      ? 'SELECT * FROM drive_archive_queue ORDER BY created_at DESC LIMIT 100'
+      : "SELECT * FROM drive_archive_queue WHERE status != 'ARCHIVED' ORDER BY created_at ASC LIMIT 100";
+    const { results } = await executeD1Query(sql, [], true);
+    const items = results || [];
+    const summary = {
+      queued: items.filter((i: any) => i.status === 'QUEUED').length,
+      processing: items.filter((i: any) => i.status === 'PROCESSING').length,
+      failed: items.filter((i: any) => i.status === 'FAILED').length,
+      archived: items.filter((i: any) => i.status === 'ARCHIVED').length,
+    };
+    res.json({ success: true, items, summary });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Gagal memuat antrean arsip Google Drive.' });
+  }
+});
+
+app.post('/api/drive/archive-queue', async (req: Request, res: Response) => {
+  const profile = await requireAuthenticatedAppUser(req, res);
+  if (!profile) return;
+
+  try {
+    const body = req.body || {};
+    const validDocTypes = new Set(['qc', 'ipc', 'grn', 'complaint_report', 'complaint_response', 'deviation']);
+    const docType = String(body.docType || '').trim();
+    const sourceId = String(body.sourceId || '').trim().slice(0, 128);
+    const docNumber = String(body.docNumber || '').trim().slice(0, 128);
+    const fileName = sanitizeDriveFileName(String(body.fileName || ''));
+    const folderCategory = String(body.folderCategory || 'regulatory').trim().slice(0, 40);
+    const parentFolderId = body.parentFolderId ? String(body.parentFolderId).trim().slice(0, 128) : null;
+    const lastError = body.lastError ? String(body.lastError).trim().slice(0, 1000) : null;
+
+    if (!validDocTypes.has(docType) || !sourceId || !docNumber) {
+      return res.status(400).json({
+        success: false,
+        code: 'VALIDATION_ERROR',
+        error: 'Parameter docType, sourceId, dan docNumber wajib valid untuk mengantrekan PDF.',
+      });
+    }
+
+    const id = `dq-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    await executeD1Query(
+      `INSERT INTO drive_archive_queue (
+        id, doc_type, source_id, doc_number, file_name, folder_category,
+        parent_folder_id, status, retry_count, last_error, created_by, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'QUEUED', 0, ?, ?, datetime('now'), datetime('now'))
+      ON CONFLICT(doc_type, source_id, file_name) DO UPDATE SET
+        doc_number = excluded.doc_number,
+        folder_category = excluded.folder_category,
+        parent_folder_id = COALESCE(excluded.parent_folder_id, drive_archive_queue.parent_folder_id),
+        status = 'QUEUED',
+        last_error = excluded.last_error,
+        updated_at = datetime('now')`,
+      [id, docType, sourceId, docNumber, fileName, folderCategory, parentFolderId, lastError, profile.name || profile.nik]
+    );
+
+    const { results } = await executeD1Query(
+      'SELECT * FROM drive_archive_queue WHERE doc_type = ? AND source_id = ? AND file_name = ? LIMIT 1',
+      [docType, sourceId, fileName],
+      true
+    );
+    res.status(201).json({ success: true, item: results?.[0] || null });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Gagal mencatat antrean arsip Google Drive.' });
+  }
+});
+
+app.patch('/api/drive/archive-queue/:id', async (req: Request, res: Response) => {
+  const profile = await requireAuthenticatedAppUser(req, res);
+  if (!profile) return;
+
+  try {
+    const id = String(req.params.id || '').trim();
+    if (!id) {
+      return res.status(400).json({ success: false, error: 'ID antrean tidak valid.' });
+    }
+    const body = req.body || {};
+    const status = ['QUEUED', 'PROCESSING', 'ARCHIVED', 'FAILED'].includes(String(body.status))
+      ? String(body.status)
+      : 'QUEUED';
+    const incrementRetry = Boolean(body.incrementRetry);
+    const lastError = body.lastError !== undefined ? (body.lastError ? String(body.lastError).slice(0, 1000) : null) : undefined;
+
+    const updates: string[] = ['status = ?', "updated_at = datetime('now')"];
+    const params: any[] = [status];
+
+    if (incrementRetry) {
+      updates.push('retry_count = retry_count + 1');
+    }
+    if (lastError !== undefined) {
+      updates.push('last_error = ?');
+      params.push(lastError);
+    }
+    if (status === 'ARCHIVED') {
+      updates.push("archived_at = datetime('now')");
+      updates.push('last_error = NULL');
+    }
+    params.push(id);
+
+    await executeD1Query(`UPDATE drive_archive_queue SET ${updates.join(', ')} WHERE id = ?`, params);
+    const { results } = await executeD1Query('SELECT * FROM drive_archive_queue WHERE id = ? LIMIT 1', [id], true);
+    res.json({ success: true, item: results?.[0] || null });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Gagal memperbarui status antrean arsip.' });
+  }
+});
+
+app.delete('/api/drive/archive-queue/:id', async (req: Request, res: Response) => {
+  const profile = await requireAuthenticatedAppUser(req, res);
+  if (!profile) return;
+
+  try {
+    const id = String(req.params.id || '').trim();
+    if (!id) {
+      return res.status(400).json({ success: false, error: 'ID antrean tidak valid.' });
+    }
+    await executeD1Query('DELETE FROM drive_archive_queue WHERE id = ?', [id]);
+    res.json({ success: true });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Gagal menghapus item antrean arsip.' });
+  }
+});
+
+// -------------------------------------------------------------
+// GEMINI AI ASSISTANT: ROOT CAUSE & CAPA ANALYSIS (SERVER-SIDE)
+// -------------------------------------------------------------
+app.post('/api/ai/analyze-rca-capa', async (req: Request, res: Response) => {
+  const rawNik = String(req.headers['x-lms-nik'] || req.query.nik || '').trim();
+  if (!rawNik || rawNik.length > 64 || !/^[a-zA-Z0-9._-]+$/.test(rawNik)) {
+    return res.status(401).json({
+      success: false,
+      code: 'APP_AUTH_REQUIRED',
+      error: 'Sesi pengguna aplikasi wajib aktif untuk menggunakan Asisten AI.',
+    });
+  }
+
+  try {
+    const { results } = await executeD1Query(
+      'SELECT id, nik, name, role, department FROM profiles WHERE lower(nik) = lower(?) LIMIT 1',
+      [rawNik]
+    );
+    if (!results || results.length === 0) {
+      return res.status(401).json({
+        success: false,
+        code: 'APP_AUTH_INVALID',
+        error: 'Identitas pengguna tidak ditemukan di sistem.',
+      });
+    }
+  } catch (authErr: any) {
+    return res.status(500).json({
+      success: false,
+      error: authErr?.message || 'Gagal memverifikasi sesi pengguna.',
+    });
+  }
+
+  const geminiApiKey = String(process.env.GEMINI_API_KEY || '').trim();
+  if (!geminiApiKey || /^(MY_|YOUR_|REPLACE_|PLACEHOLDER)/i.test(geminiApiKey)) {
+    return res.status(503).json({
+      success: false,
+      code: 'GEMINI_NOT_CONFIGURED',
+      error: 'Kunci API Gemini belum tersedia. Silakan periksa Settings > Secrets pada aplikasi.',
+    });
+  }
+
+  const body = req.body || {};
+  const moduleType = body.moduleType === 'DEVIATION' ? 'DEVIATION' : 'COMPLAINT';
+  const caseNumber = String(body.caseNumber || '-').trim().slice(0, 80);
+  const title = String(body.title || '-').trim().slice(0, 240);
+  const productOrMaterial = String(body.productOrMaterial || '-').trim().slice(0, 240);
+  const batchInfo = String(body.batchInfo || '-').trim().slice(0, 400);
+  const category = String(body.category || '-').trim().slice(0, 120);
+  const severity = String(body.severity || 'MAJOR').trim().slice(0, 40);
+  const description = String(body.description || '').trim().slice(0, 3000);
+  const qaAssessmentNotes = String(body.qaAssessmentNotes || '').trim().slice(0, 1500);
+  const containmentSummary = String(body.containmentSummary || '').trim().slice(0, 1500);
+  const userFocusHint = String(body.userFocusHint || '').trim().slice(0, 800);
+
+  if (!description && !title) {
+    return res.status(400).json({
+      success: false,
+      error: 'Data deskripsi kasus atau judul kasus wajib tersedia untuk dianalisa AI.',
+    });
+  }
+
+  const deptInvestigations: Array<{
+    department?: string;
+    title?: string;
+    status?: string;
+    findings?: string;
+  }> = Array.isArray(body.departmentInvestigations) ? body.departmentInvestigations.slice(0, 12) : [];
+
+  const existingCapas: Array<{
+    actionType?: string;
+    title?: string;
+    department?: string;
+    status?: string;
+  }> = Array.isArray(body.existingCapas) ? body.existingCapas.slice(0, 15) : [];
+
+  const existingRootCause = body.existingRootCause && typeof body.existingRootCause === 'object'
+    ? body.existingRootCause
+    : null;
+
+  const invText =
+    deptInvestigations.length > 0
+      ? deptInvestigations
+          .map(
+            (d, idx) =>
+              `${idx + 1}. [${d.department || 'Umum'}] ${d.title || 'Kajian Departemen'} (Status: ${d.status || '-'}) -> Temuan: ${d.findings || 'Belum ada catatan temuan'}`
+          )
+          .join('\n')
+      : 'Belum ada hasil investigasi/kajian departemen yang tercatat.';
+
+  const existingCapaText =
+    existingCapas.length > 0
+      ? existingCapas
+          .map(
+            (c, idx) =>
+              `${idx + 1}. [${c.actionType || 'CORRECTIVE'}] ${c.title || '-'} (Dept: ${c.department || '-'}, Status: ${c.status || '-'})`
+          )
+          .join('\n')
+      : 'Belum ada tindakan CAPA terdaftar.';
+
+  const existingRcaText = existingRootCause
+    ? [
+        existingRootCause.problemStatement ? `Problem Statement: ${existingRootCause.problemStatement}` : '',
+        existingRootCause.why1 ? `Why 1: ${existingRootCause.why1}` : '',
+        existingRootCause.why2 ? `Why 2: ${existingRootCause.why2}` : '',
+        existingRootCause.why3 ? `Why 3: ${existingRootCause.why3}` : '',
+        existingRootCause.why4 ? `Why 4: ${existingRootCause.why4}` : '',
+        existingRootCause.why5 ? `Why 5: ${existingRootCause.why5}` : '',
+        existingRootCause.summary ? `Draft Ringkasan: ${existingRootCause.summary}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n')
+    : '';
+
+  const prompt = [
+    `Konteks Kasus Mutu (${moduleType === 'DEVIATION' ? 'Laporan Deviasi CPKB' : 'Keluhan Pelanggan Kosmetik'}):`,
+    `- Nomor Kasus: ${caseNumber}`,
+    `- Judul / Isu Utama: ${title}`,
+    `- Produk / Material: ${productOrMaterial}`,
+    `- Batch / Lot Terdampak: ${batchInfo}`,
+    `- Kategori: ${category} | Tingkat Risiko: ${severity}`,
+    `- Uraian Kasus: ${description}`,
+    qaAssessmentNotes ? `- Catatan QA Assessment: ${qaAssessmentNotes}` : '',
+    containmentSummary ? `- Tindakan Pengamanan / Containment: ${containmentSummary}` : '',
+    `\nHasil Investigasi / Kajian Lintas Departemen:\n${invText}`,
+    existingRcaText ? `\nDraf Root Cause Saat Ini (jadikan bahan penyempurnaan jika relevan):\n${existingRcaText}` : '',
+    `\nDaftar CAPA yang Sudah Ada (jangan duplikasi tindakan yang identik):\n${existingCapaText}`,
+    userFocusHint ? `\nFokus / Arahan Tambahan dari Tim QA:\n${userFocusHint}` : '',
+    `\nTugas Anda: Susun analisa Root Cause (5-Why berantai yang logis hingga akar sistemik, Fishbone 5M yang konkret di pabrik kosmetik CPKB, dan kesimpulan akar masalah) serta 3 sampai 4 rekomendasi tindakan CAPA (kombinasi Corrective dan Preventive yang SMART) beserta kriteria verifikasi efektivitas.`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const ai = new GoogleGenAI({
+    apiKey: geminiApiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+
+  const maxAttempts = 3;
+  let lastErr: any = null;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: prompt,
+        config: {
+          systemInstruction:
+            'Anda adalah QA Lead & Auditor Senior CPKB (Cara Pembuatan Kosmetika yang Baik / BPOM GMP) di pabrik manufaktur kosmetik. ' +
+            'Analisa data investigasi secara objektif, mendalam, dan praktis dalam Bahasa Indonesia baku. ' +
+            'Jangan mengarang fakta laboratorium yang tidak ada di input; jika suatu aspek 5M tidak dominan, nyatakan secara ringkas aspek pengawasan yang perlu dipastikan atau tuliskan observasi yang relevan dengan konteks batch/proses. ' +
+            'Pastikan rantai 5-Why mengalir sebab-akibat dari gejala ke kegagalan proses hingga akar penyebab sistemik (SOP/training/kalibrasi/kontrol desain), serta pastikan rekomendasi CAPA spesifik, terukur, memuat bukti dokumen verifikasi (mis. BMR, log kalibrasi, catatan IPC, SOP revisi), dan memilih departemen dari: production, quality, warehouse, rnd, ppic, procurement, sales.',
+          thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              problemStatement: {
+                type: Type.STRING,
+                description: 'Pernyataan masalah yang ringkas, objektif, dan terukur.',
+              },
+              fiveWhys: {
+                type: Type.OBJECT,
+                properties: {
+                  why1: { type: Type.STRING },
+                  why2: { type: Type.STRING },
+                  why3: { type: Type.STRING },
+                  why4: { type: Type.STRING },
+                  why5: { type: Type.STRING },
+                },
+                required: ['why1', 'why2', 'why3', 'why4', 'why5'],
+              },
+              fishbone5M: {
+                type: Type.OBJECT,
+                properties: {
+                  primaryFactor: {
+                    type: Type.STRING,
+                    description: 'Harus salah satu dari: MAN, MACHINE, MATERIAL, METHOD, ENVIRONMENT',
+                  },
+                  man: { type: Type.STRING },
+                  machine: { type: Type.STRING },
+                  material: { type: Type.STRING },
+                  method: { type: Type.STRING },
+                  environment: { type: Type.STRING },
+                },
+                required: ['primaryFactor', 'man', 'machine', 'material', 'method', 'environment'],
+              },
+              rootCauseSummary: {
+                type: Type.STRING,
+                description: 'Kesimpulan akar penyebab utama (1-2 kalimat padat dan siap masuk dokumen resmi CPKB).',
+              },
+              analyticalNotes: {
+                type: Type.STRING,
+                description: 'Ringkasan pertimbangan teknis QA yang menghubungkan temuan investigasi ke akar penyebab.',
+              },
+              suggestedEffectivenessCriteria: {
+                type: Type.STRING,
+                description: 'Kriteria objektif dan terukur untuk verifikasi efektivitas CAPA (mis. 0 keluhan/deviasi berulang pada 3 batch berturut-turut + audit kepatuhan).',
+              },
+              capaRecommendations: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    actionType: {
+                      type: Type.STRING,
+                      description: 'Harus CORRECTIVE atau PREVENTIVE',
+                    },
+                    title: {
+                      type: Type.STRING,
+                      description: 'Judul singkat tindakan CAPA yang spesifik.',
+                    },
+                    description: {
+                      type: Type.STRING,
+                      description: 'Rincian langkah kerja dan bukti dokumen/foto yang wajib dilampirkan PIC.',
+                    },
+                    recommendedDepartment: {
+                      type: Type.STRING,
+                      description: 'Harus salah satu dari: production, quality, warehouse, rnd, ppic, procurement, sales',
+                    },
+                    suggestedDueDays: {
+                      type: Type.INTEGER,
+                      description: 'Target penyelesaian dalam hari kalender (3-30).',
+                    },
+                    rationale: {
+                      type: Type.STRING,
+                      description: 'Mengapa tindakan ini menutup akar penyebab dan mencegah pengulangan.',
+                    },
+                  },
+                  required: [
+                    'actionType',
+                    'title',
+                    'description',
+                    'recommendedDepartment',
+                    'suggestedDueDays',
+                    'rationale',
+                  ],
+                },
+              },
+            },
+            required: [
+              'problemStatement',
+              'fiveWhys',
+              'fishbone5M',
+              'rootCauseSummary',
+              'analyticalNotes',
+              'suggestedEffectivenessCriteria',
+              'capaRecommendations',
+            ],
+          },
+        },
+      });
+
+      const rawText = (response.text || '').trim();
+      if (!rawText) {
+        throw new Error('Model AI mengembalikan respons kosong.');
+      }
+
+      const parsed = JSON.parse(rawText);
+      const validFactors = new Set(['MAN', 'MACHINE', 'MATERIAL', 'METHOD', 'ENVIRONMENT']);
+      const validDepts = new Set(['production', 'quality', 'warehouse', 'rnd', 'ppic', 'procurement', 'sales']);
+
+      const primaryFactorRaw = String(parsed?.fishbone5M?.primaryFactor || 'METHOD').toUpperCase();
+      const normalized = {
+        problemStatement: String(parsed?.problemStatement || '').trim(),
+        fiveWhys: {
+          why1: String(parsed?.fiveWhys?.why1 || '').trim(),
+          why2: String(parsed?.fiveWhys?.why2 || '').trim(),
+          why3: String(parsed?.fiveWhys?.why3 || '').trim(),
+          why4: String(parsed?.fiveWhys?.why4 || '').trim(),
+          why5: String(parsed?.fiveWhys?.why5 || '').trim(),
+        },
+        fishbone5M: {
+          primaryFactor: (validFactors.has(primaryFactorRaw) ? primaryFactorRaw : 'METHOD') as
+            | 'MAN'
+            | 'MACHINE'
+            | 'MATERIAL'
+            | 'METHOD'
+            | 'ENVIRONMENT',
+          man: String(parsed?.fishbone5M?.man || '').trim(),
+          machine: String(parsed?.fishbone5M?.machine || '').trim(),
+          material: String(parsed?.fishbone5M?.material || '').trim(),
+          method: String(parsed?.fishbone5M?.method || '').trim(),
+          environment: String(parsed?.fishbone5M?.environment || '').trim(),
+        },
+        rootCauseSummary: String(parsed?.rootCauseSummary || '').trim(),
+        analyticalNotes: String(parsed?.analyticalNotes || '').trim(),
+        suggestedEffectivenessCriteria: String(parsed?.suggestedEffectivenessCriteria || '').trim(),
+        capaRecommendations: Array.isArray(parsed?.capaRecommendations)
+          ? parsed.capaRecommendations.slice(0, 6).map((c: any) => {
+              const dept = String(c?.recommendedDepartment || 'quality').toLowerCase();
+              const actionType = String(c?.actionType || 'CORRECTIVE').toUpperCase() === 'PREVENTIVE'
+                ? 'PREVENTIVE'
+                : 'CORRECTIVE';
+              const dueDays = Math.min(60, Math.max(1, Number(c?.suggestedDueDays) || 7));
+              return {
+                actionType,
+                title: String(c?.title || '').trim(),
+                description: String(c?.description || '').trim(),
+                recommendedDepartment: validDepts.has(dept) ? dept : 'quality',
+                suggestedDueDays: dueDays,
+                rationale: String(c?.rationale || '').trim(),
+              };
+            })
+          : [],
+      };
+
+      return res.json({ success: true, analysis: normalized });
+    } catch (err: any) {
+      lastErr = err;
+      const status = Number(err?.status || err?.statusCode || 0);
+      const msg = String(err?.message || '');
+      const isTransient =
+        status === 429 ||
+        status >= 500 ||
+        /RESOURCE_EXHAUSTED|UNAVAILABLE|fetch failed|ETIMEDOUT|ECONNRESET/i.test(msg);
+      if (attempt < maxAttempts - 1 && isTransient) {
+        await new Promise((r) => setTimeout(r, 800 * Math.pow(2, attempt)));
+        continue;
+      }
+      break;
+    }
+  }
+
+  const errStatus = Number(lastErr?.status || lastErr?.statusCode || 500);
+  const rawMessage = String(lastErr?.message || 'Gagal menjalankan analisa AI Root Cause & CAPA.');
+  let userMessage = rawMessage;
+  if (errStatus === 403 || /PERMISSION_DENIED|API_KEY_INVALID/i.test(rawMessage)) {
+    userMessage = 'Akses Gemini API ditolak atau kunci API tidak valid. Silakan periksa GEMINI_API_KEY di panel Settings > Secrets.';
+  } else if (errStatus === 429 || /RESOURCE_EXHAUSTED/i.test(rawMessage)) {
+    userMessage = 'Kuota permintaan Gemini API sedang penuh (429). Silakan coba beberapa saat lagi atau periksa kuota API key di Settings > Secrets.';
+  }
+
+  return res.status(errStatus >= 400 && errStatus < 600 ? errStatus : 500).json({
+    success: false,
+    error: userMessage,
+  });
+});
+
 // Guard: Guarantee all unhandled /api/* routes return JSON 404, never index.html
 app.all('/api/*', (req: Request, res: Response) => {
   res.status(404).json({ error: `API route ${req.method} ${req.originalUrl} not found` });
@@ -3931,7 +4777,11 @@ async function startServer() {
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`[LMS DDMP] Server listening on port ${PORT} (Node ${process.version})`);
     console.log(`[LMS DDMP] Cloudflare D1 Storage Engine Active (Zero localStorage)`);
-    autoMigrateDatabase().catch((err) => console.error('[D1 Migration] Error:', err));
+    autoMigrateDatabase()
+      .then(() => {
+        startDriveTokenKeepAlive();
+      })
+      .catch((err) => console.error('[D1 Migration] Error:', err));
   });
 }
 

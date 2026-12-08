@@ -34,14 +34,24 @@ type CapaFilterTab =
   | 'WAITING_QA'
   | 'VERIFIED';
 
+export interface CapaFocusTarget {
+  capaId?: string;
+  capaNumber?: string;
+  requestedAt?: number;
+}
+
 interface CapaControlModuleProps {
   currentUser?: CapaActor;
   onNavigateSource?: (sourceType: 'DEVIATION' | 'COMPLAINT') => void;
+  focusCapaTarget?: CapaFocusTarget | null;
+  onFocusCapaHandled?: () => void;
 }
 
 export const CapaControlModule: React.FC<CapaControlModuleProps> = ({
   currentUser: propUser,
   onNavigateSource,
+  focusCapaTarget,
+  onFocusCapaHandled,
 }) => {
   const { user: authUser } = useAuth();
   const activeUser: CapaActor = propUser ||
@@ -63,6 +73,9 @@ export const CapaControlModule: React.FC<CapaControlModuleProps> = ({
   const [isCreateOpen, setIsCreateOpen] = useState(false);
   const [selectedCapa, setSelectedCapa] = useState<CapaActionRecord | null>(null);
 
+  const [pendingFocus, setPendingFocus] = useState<CapaFocusTarget | null>(focusCapaTarget || null);
+  const refreshedForFocusRef = React.useRef<string | null>(null);
+
   const loadData = async (forceRefresh = false) => {
     setLoading(true);
     setLoadError(null);
@@ -81,9 +94,66 @@ export const CapaControlModule: React.FC<CapaControlModuleProps> = ({
     const handleEvent = () => {
       loadData(true);
     };
+    const handleDirectNavigate = (e: Event) => {
+      const custom = e as CustomEvent<{ tab?: string; capaId?: string; capaNumber?: string }>;
+      if (custom.detail?.capaId || custom.detail?.capaNumber) {
+        refreshedForFocusRef.current = null;
+        setPendingFocus({
+          capaId: custom.detail.capaId,
+          capaNumber: custom.detail.capaNumber,
+          requestedAt: Date.now(),
+        });
+      }
+    };
     window.addEventListener('capa_actions_updated', handleEvent);
-    return () => window.removeEventListener('capa_actions_updated', handleEvent);
+    window.addEventListener('navigate-to-module', handleDirectNavigate);
+    return () => {
+      window.removeEventListener('capa_actions_updated', handleEvent);
+      window.removeEventListener('navigate-to-module', handleDirectNavigate);
+    };
   }, []);
+
+  useEffect(() => {
+    if (focusCapaTarget && (focusCapaTarget.capaId || focusCapaTarget.capaNumber)) {
+      refreshedForFocusRef.current = null;
+      setPendingFocus(focusCapaTarget);
+    }
+  }, [focusCapaTarget?.capaId, focusCapaTarget?.capaNumber, focusCapaTarget?.requestedAt]);
+
+  useEffect(() => {
+    if (!pendingFocus) return;
+
+    const targetNumber = pendingFocus.capaNumber?.trim();
+    const targetId = pendingFocus.capaId?.trim();
+    const focusKey = `${targetId || ''}:${targetNumber || ''}:${pendingFocus.requestedAt || 0}`;
+
+    setFilterTab('ALL');
+    setDeptFilter('ALL');
+    if (targetNumber) {
+      setSearchQuery(targetNumber);
+    }
+
+    const match = capas.find(
+      (c) =>
+        (targetId && c.id === targetId) ||
+        (targetNumber && c.capaNumber.toLowerCase() === targetNumber.toLowerCase())
+    );
+
+    if (match) {
+      setSelectedCapa(match);
+      setPendingFocus(null);
+      onFocusCapaHandled?.();
+      return;
+    }
+
+    if (!loading && refreshedForFocusRef.current !== focusKey) {
+      refreshedForFocusRef.current = focusKey;
+      loadData(true);
+    } else if (!loading && refreshedForFocusRef.current === focusKey) {
+      setPendingFocus(null);
+      onFocusCapaHandled?.();
+    }
+  }, [pendingFocus, capas, loading]);
 
   const isMyTask = (c: CapaActionRecord) => {
     if (activeUser.nik && c.assigneeNik && activeUser.nik.toLowerCase() === c.assigneeNik.toLowerCase()) {

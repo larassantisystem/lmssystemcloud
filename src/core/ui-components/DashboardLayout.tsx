@@ -172,14 +172,25 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({
       }
     };
 
+    const handleQueueUpdated = () => {
+      departmentNotificationService.invalidateCache();
+      void refreshNotificationCounts();
+    };
+
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('drive-archive-queue-updated', handleQueueUpdated);
     }
 
     return () => {
       clearInterval(timer);
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('drive-archive-queue-updated', handleQueueUpdated);
       }
     };
   }, [user]);

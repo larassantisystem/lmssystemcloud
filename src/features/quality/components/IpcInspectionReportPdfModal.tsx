@@ -170,7 +170,14 @@ export const IpcInspectionReportPdfModal: React.FC<IpcInspectionReportPdfModalPr
     setIsUploadingDrive(true);
     try {
       const payload = await generateIpcReportPdf(batch, matchedProduct);
-      await uploadOfficialPdfPayload(payload, { interactiveAuth: true });
+      await uploadOfficialPdfPayload(payload, {
+        interactiveAuth: true,
+        queueMeta: {
+          docType: 'ipc',
+          sourceId: batch.id || batch.batchNo,
+          docNumber: batch.batchNo,
+        },
+      });
     } finally {
       setIsUploadingDrive(false);
     }

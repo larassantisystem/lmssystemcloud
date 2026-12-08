@@ -26,6 +26,7 @@ import {
   getDeviationReviewProgress,
   getDeviationSlaDays,
   getDeviationSlaOverdueDays,
+  isDeviationV2,
 } from '../../types/deviationTypes';
 import { deviationService } from '../../services/deviationService';
 import { capaService } from '../../services/capaService';
@@ -175,7 +176,13 @@ export const DeviationModule: React.FC<DeviationModuleProps> = ({ currentUser })
       const needsMyDeptReview =
         deviation.status !== 'CLOSED' &&
         Boolean(userDeptKey) &&
-        reviewProgress.pendingDepartments.includes(userDeptKey);
+        (isDeviationV2(deviation) && deviation.workflowData
+          ? deviation.workflowData.deptReviews.some(
+              (r) =>
+                r.department === userDeptKey &&
+                (r.status === 'PENDING' || r.status === 'RETURNED')
+            )
+          : reviewProgress.pendingDepartments.includes(userDeptKey));
 
       return {
         deviation,
@@ -1064,7 +1071,12 @@ export const DeviationModule: React.FC<DeviationModuleProps> = ({ currentUser })
       <DeviationCreateModal
         isOpen={isCreateOpen}
         onClose={() => setIsCreateOpen(false)}
-        onCreated={() => loadData(true)}
+        onCreated={(created) => {
+          loadData(true);
+          if (created && isDeviationV2(created)) {
+            setSelectedDeviation(created);
+          }
+        }}
         currentUser={currentUser}
       />
     </div>

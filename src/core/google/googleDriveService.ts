@@ -72,24 +72,66 @@ export interface DriveUploadResult {
   mimeType: string;
 }
 
+export type DriveArchiveDocType =
+  | 'qc'
+  | 'ipc'
+  | 'grn'
+  | 'complaint_report'
+  | 'complaint_response'
+  | 'deviation';
+
+export interface DriveArchiveQueueItem {
+  id: string;
+  doc_type: DriveArchiveDocType;
+  source_id: string;
+  doc_number: string;
+  file_name: string;
+  folder_category: CpkbFolderKey;
+  parent_folder_id?: string | null;
+  status: 'QUEUED' | 'PROCESSING' | 'ARCHIVED' | 'FAILED';
+  retry_count: number;
+  last_error?: string | null;
+  created_by?: string | null;
+  created_at: string;
+  updated_at: string;
+  archived_at?: string | null;
+}
+
+export interface DriveArchiveQueueSummary {
+  queued: number;
+  processing: number;
+  failed: number;
+  archived: number;
+}
+
 export interface DriveAuthState {
   isConnected: boolean;
   configured: boolean;
+  authMode?: 'service_account' | 'oauth_refresh_token' | 'unconfigured';
   accountEmail: string;
   user: DriveUser | null;
   token: string | null;
   errorCode?: string | null;
+  errorReason?: string | null;
+  diagnosticHint?: string | null;
   statusMessage?: string | null;
+  queuedCount?: number;
+  lastRefreshAt?: string | null;
 }
 
 export interface DriveServerStatus {
   configured: boolean;
   connected: boolean;
+  authMode?: 'service_account' | 'oauth_refresh_token' | 'unconfigured';
   accountEmail: string;
   user?: DriveUser | null;
   storageQuota?: { limit?: string; usage?: string; usageInDrive?: string } | null;
   errorCode?: string;
+  errorReason?: string;
+  diagnosticHint?: string;
   message?: string;
+  queuedCount?: number;
+  lastRefreshAt?: string | null;
 }
 
 export type DriveErrorCode =
@@ -121,17 +163,28 @@ export interface DriveFetchOptions {
 // Strictly in-memory server connection cache (NO browser tokens, NO popups)
 let serverConfigured = false;
 let serverConnected = false;
+let serverAuthMode: 'service_account' | 'oauth_refresh_token' | 'unconfigured' = 'unconfigured';
 let serverAccountEmail = DEFAULT_DRIVE_ACCOUNT_EMAIL;
 let cachedUser: DriveUser | null = null;
 let cachedStorageQuota: { limit?: string; usage?: string; usageInDrive?: string } | null = null;
 let cachedFolderMap: { rootId?: string; subfolders: Record<string, string> } | null = null;
 let lastStatusErrorCode: string | null = null;
+let lastStatusErrorReason: string | null = null;
+let lastStatusDiagnosticHint: string | null = null;
 let lastStatusMessage: string | null = null;
+let lastRefreshTimestamp: string | null = null;
+let cachedQueuedCount = 0;
+let cachedArchiveQueueItems: DriveArchiveQueueItem[] = [];
 let pendingStatusPromise: Promise<DriveServerStatus> | null = null;
+let pendingQueueFetchPromise: Promise<{ items: DriveArchiveQueueItem[]; summary: DriveArchiveQueueSummary }> | null = null;
 let legacyTokenCleanedUp = false;
+let autoRecoveryStarted = false;
 
 type AuthStateListener = (state: DriveAuthState) => void;
 const authStateListeners = new Set<AuthStateListener>();
+
+type ArchiveQueueListener = (items: DriveArchiveQueueItem[]) => void;
+const archiveQueueListeners = new Set<ArchiveQueueListener>();
 
 function getActiveNik(): string {
   return authService.getCurrentUser()?.nik?.trim() || '';
@@ -141,11 +194,16 @@ function getCurrentAuthSnapshot(): DriveAuthState {
   return {
     isConnected: serverConnected,
     configured: serverConfigured,
+    authMode: serverAuthMode,
     accountEmail: serverAccountEmail,
     user: serverConnected ? cachedUser : null,
     token: serverConnected ? 'server-oauth' : null,
     errorCode: lastStatusErrorCode,
+    errorReason: lastStatusErrorReason,
+    diagnosticHint: lastStatusDiagnosticHint,
     statusMessage: lastStatusMessage,
+    queuedCount: cachedQueuedCount,
+    lastRefreshAt: lastRefreshTimestamp,
   };
 }
 
@@ -156,6 +214,42 @@ function notifyAuthStateListeners() {
       listener(snapshot);
     } catch (err) {
       console.warn('[GoogleDrive] Listener error:', err);
+    }
+  });
+}
+
+function notifyArchiveQueueListeners() {
+  const snapshot = [...cachedArchiveQueueItems];
+  cachedQueuedCount = snapshot.filter((i) => i.status !== 'ARCHIVED').length;
+  archiveQueueListeners.forEach((listener) => {
+    try {
+      listener(snapshot);
+    } catch {}
+  });
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent('drive-archive-queue-updated', {
+        detail: { pendingCount: cachedQueuedCount },
+      })
+    );
+  }
+}
+
+function ensureAutoRecoveryPolling() {
+  if (autoRecoveryStarted || typeof window === 'undefined') return;
+  autoRecoveryStarted = true;
+
+  const checkSilently = () => {
+    if (!getActiveNik()) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    void googleDriveService.refreshServerStatus();
+  };
+
+  setInterval(checkSilently, 60_000);
+  window.addEventListener('online', checkSilently);
+  window.addEventListener('focus', () => {
+    if (!serverConnected) {
+      checkSilently();
     }
   });
 }
@@ -252,7 +346,9 @@ export const googleDriveService = {
     authStateListeners.add(listener);
 
     if (getActiveNik()) {
+      ensureAutoRecoveryPolling();
       void googleDriveService.refreshServerStatus();
+      void googleDriveService.getArchiveQueue(false).catch(() => {});
     } else {
       onAuthFailure?.();
     }
@@ -265,12 +361,30 @@ export const googleDriveService = {
   subscribeAuthState: (listener: AuthStateListener): (() => void) => {
     authStateListeners.add(listener);
     listener(getCurrentAuthSnapshot());
-    if (getActiveNik() && !pendingStatusPromise && !serverConnected) {
-      void googleDriveService.refreshServerStatus();
+    if (getActiveNik()) {
+      ensureAutoRecoveryPolling();
+      if (!pendingStatusPromise && !serverConnected) {
+        void googleDriveService.refreshServerStatus();
+      }
     }
     return () => {
       authStateListeners.delete(listener);
     };
+  },
+
+  subscribeArchiveQueue: (listener: ArchiveQueueListener): (() => void) => {
+    archiveQueueListeners.add(listener);
+    listener([...cachedArchiveQueueItems]);
+    if (getActiveNik() && !pendingQueueFetchPromise) {
+      void googleDriveService.getArchiveQueue(false).catch(() => {});
+    }
+    return () => {
+      archiveQueueListeners.delete(listener);
+    };
+  },
+
+  getArchiveQueueSnapshot: (): DriveArchiveQueueItem[] => {
+    return [...cachedArchiveQueueItems];
   },
 
   refreshServerStatus: async (): Promise<DriveServerStatus> => {
@@ -307,13 +421,20 @@ export const googleDriveService = {
 
         serverConfigured = Boolean(data.configured);
         serverConnected = Boolean(data.connected);
+        serverAuthMode = data.authMode || (serverConfigured ? 'oauth_refresh_token' : 'unconfigured');
         serverAccountEmail = data.accountEmail || DEFAULT_DRIVE_ACCOUNT_EMAIL;
         cachedStorageQuota = data.storageQuota || null;
+        if (typeof data.queuedCount === 'number') {
+          cachedQueuedCount = data.queuedCount;
+        }
+        lastRefreshTimestamp = data.lastRefreshAt || null;
         lastStatusErrorCode = data.connected ? null : data.errorCode || (data as any).code || null;
+        lastStatusErrorReason = data.connected ? null : data.errorReason || null;
+        lastStatusDiagnosticHint = data.connected ? null : data.diagnosticHint || null;
         lastStatusMessage = data.connected
           ? null
           : res.status === 404
-          ? 'Endpoint /api/drive/status belum ditemukan (404) di server ini. Pastikan kode terbaru (api/index.ts & vercel.json) sudah di-push/deploy ulang ke Vercel.'
+          ? 'Endpoint /api/drive/status belum ditemukan (404) di server ini.'
           : data.message || (data as any).error || null;
 
         if (data.connected) {
@@ -338,9 +459,13 @@ export const googleDriveService = {
         return {
           configured: serverConfigured,
           connected: false,
+          authMode: serverAuthMode,
           accountEmail: serverAccountEmail,
           errorCode: lastStatusErrorCode || undefined,
+          errorReason: lastStatusErrorReason || undefined,
+          diagnosticHint: lastStatusDiagnosticHint || undefined,
           message: lastStatusMessage || undefined,
+          queuedCount: cachedQueuedCount,
         };
       } finally {
         pendingStatusPromise = null;
@@ -352,6 +477,110 @@ export const googleDriveService = {
 
   getServerStatusSnapshot: (): DriveAuthState => {
     return getCurrentAuthSnapshot();
+  },
+
+  getArchiveQueue: async (
+    includeArchived = false
+  ): Promise<{ items: DriveArchiveQueueItem[]; summary: DriveArchiveQueueSummary }> => {
+    if (!includeArchived && pendingQueueFetchPromise) {
+      return pendingQueueFetchPromise;
+    }
+
+    const runFetch = async () => {
+      const res = await serverDriveFetch(
+        `/api/drive/archive-queue${includeArchived ? '?includeArchived=true' : ''}`
+      );
+      if (!res.ok) {
+        await parseErrorResponse(res, 'Gagal memuat antrean arsip Google Drive.');
+      }
+      const data = await res.json();
+      const items: DriveArchiveQueueItem[] = Array.isArray(data.items) ? data.items : [];
+      if (!includeArchived) {
+        cachedArchiveQueueItems = items;
+        notifyArchiveQueueListeners();
+      }
+      return {
+        items,
+        summary: data.summary || {
+          queued: items.filter((i) => i.status === 'QUEUED').length,
+          processing: items.filter((i) => i.status === 'PROCESSING').length,
+          failed: items.filter((i) => i.status === 'FAILED').length,
+          archived: items.filter((i) => i.status === 'ARCHIVED').length,
+        },
+      };
+    };
+
+    if (!includeArchived) {
+      pendingQueueFetchPromise = runFetch().finally(() => {
+        pendingQueueFetchPromise = null;
+      });
+      return pendingQueueFetchPromise;
+    }
+    return runFetch();
+  },
+
+  enqueueArchiveItem: async (input: {
+    docType: DriveArchiveDocType;
+    sourceId: string;
+    docNumber: string;
+    fileName: string;
+    folderCategory: CpkbFolderKey;
+    parentFolderId?: string | null;
+    lastError?: string | null;
+  }): Promise<DriveArchiveQueueItem | null> => {
+    const res = await serverDriveFetch('/api/drive/archive-queue', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+    if (!res.ok) {
+      return null;
+    }
+    const data = await res.json().catch(() => ({}));
+    const item: DriveArchiveQueueItem | null = data.item || null;
+    if (item) {
+      const idx = cachedArchiveQueueItems.findIndex((x) => x.id === item.id);
+      if (idx >= 0) {
+        cachedArchiveQueueItems[idx] = item;
+      } else {
+        cachedArchiveQueueItems = [...cachedArchiveQueueItems, item];
+      }
+      notifyArchiveQueueListeners();
+      notifyAuthStateListeners();
+    }
+    return item;
+  },
+
+  updateArchiveQueueItem: async (
+    id: string,
+    patch: { status: 'QUEUED' | 'PROCESSING' | 'ARCHIVED' | 'FAILED'; incrementRetry?: boolean; lastError?: string | null }
+  ): Promise<DriveArchiveQueueItem | null> => {
+    const res = await serverDriveFetch(`/api/drive/archive-queue/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    });
+    if (!res.ok) return null;
+    const data = await res.json().catch(() => ({}));
+    const item: DriveArchiveQueueItem | null = data.item || null;
+    if (patch.status === 'ARCHIVED') {
+      cachedArchiveQueueItems = cachedArchiveQueueItems.filter((x) => x.id !== id);
+    } else if (item) {
+      const idx = cachedArchiveQueueItems.findIndex((x) => x.id === id);
+      if (idx >= 0) {
+        cachedArchiveQueueItems[idx] = item;
+      }
+    }
+    notifyArchiveQueueListeners();
+    notifyAuthStateListeners();
+    return item;
+  },
+
+  removeArchiveQueueItem: async (id: string): Promise<void> => {
+    await serverDriveFetch(`/api/drive/archive-queue/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+    cachedArchiveQueueItems = cachedArchiveQueueItems.filter((x) => x.id !== id);
+    notifyArchiveQueueListeners();
+    notifyAuthStateListeners();
   },
 
   // Zero-popup replacement: checks server OAuth connection cleanly without browser popup
@@ -661,7 +890,7 @@ export const googleDriveService = {
   uploadComplaintEvidenceFile: async (
     file: File,
     complaintNumber: string,
-    evidenceRole: 'CUSTOMER_PROOF' | 'RETURNED_SAMPLE' | 'LAB_RETEST' | 'OTHER' = 'CUSTOMER_PROOF',
+    evidenceRole: string = 'SUPPORTING_DOC',
     uploadedBy = 'User ERP'
   ) => {
     const targetFolderId = await googleDriveService.ensureComplaintFolderId(complaintNumber);
@@ -746,6 +975,69 @@ export const googleDriveService = {
       mimeType: uploaded.mimeType || file.type || 'application/octet-stream',
       previewUrl: proxyUrl,
       webViewLink: proxyUrl,
+      uploadedAt: new Date().toISOString(),
+      uploadedBy,
+    };
+  },
+
+  // Ensure dedicated subfolder inside 05 - Dokumen Regulasi & SOP CPKB for Deviation Evidence
+  ensureDeviationFolderId: async (deviationNumber?: string): Promise<string> => {
+    const regFolderId = await googleDriveService.getCpkbFolderId('regulatory');
+    if (!regFolderId) {
+      throw new Error('Folder Regulasi CPKB (05) di Google Drive tidak ditemukan.');
+    }
+    const rootChildren = await googleDriveService.listFiles({ folderId: regFolderId });
+    const parentName = 'Laporan Deviasi Mutu CPKB';
+    let devRoot = rootChildren.find(
+      (f) => f.mimeType === 'application/vnd.google-apps.folder' && f.name === parentName
+    );
+    if (!devRoot) {
+      devRoot = await googleDriveService.createFolder(parentName, regFolderId);
+    }
+
+    const cleanNum = (deviationNumber || '').replace(/[/\\?%*:|"<>]/g, '-').trim();
+    if (!cleanNum) {
+      return devRoot.id;
+    }
+
+    const devChildren = await googleDriveService.listFiles({ folderId: devRoot.id });
+    let itemFolder = devChildren.find(
+      (f) => f.mimeType === 'application/vnd.google-apps.folder' && f.name === cleanNum
+    );
+    if (!itemFolder) {
+      itemFolder = await googleDriveService.createFolder(cleanNum, devRoot.id);
+    }
+    return itemFolder.id;
+  },
+
+  // Upload Deviation evidence image/video/document via server proxy (zero popup)
+  uploadDeviationEvidenceFile: async (
+    file: File,
+    deviationNumber: string,
+    evidenceRole: string = 'SUPPORTING_DOC',
+    uploadedBy = 'User ERP'
+  ) => {
+    const targetFolderId = await googleDriveService.ensureDeviationFolderId(deviationNumber);
+    const cleanNum = deviationNumber.replace(/[/\\?%*:|"<>]/g, '-');
+    const safeOriginal = file.name.replace(/[/\\?%*:|"<>]/g, '_');
+    const driveFileName = `[${cleanNum}]_${evidenceRole}_${safeOriginal}`;
+    const uploaded = await googleDriveService.uploadFile(
+      driveFileName,
+      file.type || 'application/octet-stream',
+      file,
+      targetFolderId,
+      'regulatory',
+      `Lampiran bukti deviasi ${deviationNumber} (${evidenceRole}) diunggah oleh ${uploadedBy}`
+    );
+
+    const proxyUrl = googleDriveService.getFilePreviewUrl(uploaded.id);
+    return {
+      fileId: uploaded.id,
+      fileName: uploaded.name || driveFileName,
+      mimeType: uploaded.mimeType || file.type || 'application/octet-stream',
+      previewUrl: proxyUrl,
+      webViewLink: proxyUrl,
+      evidenceRole,
       uploadedAt: new Date().toISOString(),
       uploadedBy,
     };

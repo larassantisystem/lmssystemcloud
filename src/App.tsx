@@ -13,7 +13,7 @@ import { WarehouseModule } from './features/warehouse/components/WarehouseModule
 import { QualityModule } from './features/quality/components/QualityModule';
 import { PublicCoaVerificationPage } from './features/quality/components/PublicCoaVerificationPage';
 import { DeviationModule } from './features/quality/components/deviations/DeviationModule';
-import { CapaControlModule } from './features/quality/components/capa/CapaControlModule';
+import { CapaControlModule, CapaFocusTarget } from './features/quality/components/capa/CapaControlModule';
 import { ComplaintModule } from './features/quality/components/complaints/ComplaintModule';
 import { PpicModule } from './features/ppic/PpicModule';
 import { authService } from './core/auth/authService';
@@ -77,12 +77,26 @@ const MainAppContent: React.FC = () => {
     }
   }, [isAuthenticated]);
 
+  const [pendingCapaTarget, setPendingCapaTarget] = React.useState<CapaFocusTarget | null>(null);
+
   // Cross-module navigation helper (e.g., from Deviation/Complaint -> Menu CAPA)
   React.useEffect(() => {
     const handleCrossNavigate = (e: Event) => {
-      const custom = e as CustomEvent<{ tab?: Department | 'dashboard'; subTab?: string }>;
+      const custom = e as CustomEvent<{
+        tab?: Department | 'dashboard';
+        subTab?: string;
+        capaId?: string;
+        capaNumber?: string;
+      }>;
       const targetTab = custom.detail?.tab;
       const targetSubTab = custom.detail?.subTab;
+      if (custom.detail?.capaId || custom.detail?.capaNumber) {
+        setPendingCapaTarget({
+          capaId: custom.detail.capaId,
+          capaNumber: custom.detail.capaNumber,
+          requestedAt: Date.now(),
+        });
+      }
       if (targetTab) {
         setActiveTab(targetTab);
       }
@@ -219,6 +233,8 @@ const MainAppContent: React.FC = () => {
         <div className="max-w-6xl mx-auto">
           <QualityModule
             subTab={activeQualitySubTab}
+            focusCapaTarget={pendingCapaTarget}
+            onFocusCapaHandled={() => setPendingCapaTarget(null)}
           />
         </div>
       )}
@@ -250,6 +266,8 @@ const MainAppContent: React.FC = () => {
               }
             }
             onNavigateSource={(src) => setActiveTab(src === 'DEVIATION' ? 'deviations' : 'complaints')}
+            focusCapaTarget={pendingCapaTarget}
+            onFocusCapaHandled={() => setPendingCapaTarget(null)}
           />
         </div>
       )}

@@ -18,11 +18,13 @@ import {
   Info,
   Loader2,
   Server,
+  Clock,
 } from 'lucide-react';
 import {
   googleDriveService,
   DriveFileItem,
   DriveAuthError,
+  DriveArchiveQueueItem,
   CPKB_FOLDERS,
   CPKB_ROOT_FOLDER_NAME,
   DEFAULT_DRIVE_ACCOUNT_EMAIL,
@@ -62,13 +64,19 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({
 
   const [isConnected, setIsConnected] = useState<boolean>(googleDriveService.isConnected());
   const [accountEmail, setAccountEmail] = useState<string>(DEFAULT_DRIVE_ACCOUNT_EMAIL);
+  const [authMode, setAuthMode] = useState<'service_account' | 'oauth_refresh_token' | 'unconfigured'>('unconfigured');
+  const [statusErrorCode, setStatusErrorCode] = useState<string | null>(null);
+  const [statusErrorReason, setStatusErrorReason] = useState<string | null>(null);
+  const [statusDiagnosticHint, setStatusDiagnosticHint] = useState<string | null>(null);
   const [statusErrorMessage, setStatusErrorMessage] = useState<string | null>(null);
+  const [lastRefreshAt, setLastRefreshAt] = useState<string | null>(null);
   const [currentUser, setCurrentUser] = useState<any>(googleDriveService.getCurrentUser());
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [actionMessage, setActionMessage] = useState<{ text: string; type: 'success' | 'error' | 'info' } | null>(null);
 
-  // Files list & in-app folder trail
+  // Files list, queue items & in-app folder trail
   const [files, setFiles] = useState<DriveFileItem[]>([]);
+  const [queueItems, setQueueItems] = useState<DriveArchiveQueueItem[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [folderTrail, setFolderTrail] = useState<Array<{ id: string; name: string }>>([]);
   const [storageInfo, setStorageInfo] = useState<any>(null);
@@ -98,18 +106,34 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({
     const unsubscribe = googleDriveService.subscribeAuthState((state) => {
       setIsConnected(state.isConnected);
       setAccountEmail(state.accountEmail || DEFAULT_DRIVE_ACCOUNT_EMAIL);
-      setCurrentUser(state.user);
+      setAuthMode(state.authMode || 'unconfigured');
+      setStatusErrorCode(state.errorCode || null);
+      setStatusErrorReason(state.errorReason || null);
+      setStatusDiagnosticHint(state.diagnosticHint || null);
       setStatusErrorMessage(state.statusMessage || null);
+      setLastRefreshAt(state.lastRefreshAt || null);
+      setCurrentUser(state.user);
       if (!state.isConnected) {
         setFiles([]);
         setStorageInfo(null);
       }
     });
 
-    void handleCheckServerAndLoad(initialFolder?.id);
+    const unsubQueue = googleDriveService.subscribeArchiveQueue((items) => {
+      setQueueItems(items);
+    });
+
+    void handleCheckServerAndLoad(initialFolder?.id, false);
+    const intervalId = window.setInterval(() => {
+      if (!googleDriveService.isConnected()) {
+        void handleCheckServerAndLoad(initialFolder?.id, true);
+      }
+    }, 15_000);
 
     return () => {
       unsubscribe();
+      unsubQueue();
+      window.clearInterval(intervalId);
     };
   }, [isOpen, initialFolder?.id]);
 
@@ -152,14 +176,24 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({
     }
   };
 
-  const handleCheckServerAndLoad = async (targetFolderId = activeFolderId) => {
-    setIsLoading(true);
-    setActionMessage(null);
+  const handleCheckServerAndLoad = async (targetFolderId = activeFolderId, silent = false) => {
+    if (!silent) {
+      setIsLoading(true);
+      setActionMessage(null);
+    }
     try {
-      const status = await googleDriveService.refreshServerStatus();
+      const [status] = await Promise.all([
+        googleDriveService.refreshServerStatus(),
+        googleDriveService.getArchiveQueue(false).catch(() => null),
+      ]);
       setIsConnected(status.connected);
       setAccountEmail(status.accountEmail || DEFAULT_DRIVE_ACCOUNT_EMAIL);
+      setAuthMode(status.authMode || 'unconfigured');
+      setStatusErrorCode(status.connected ? null : status.errorCode || null);
+      setStatusErrorReason(status.connected ? null : status.errorReason || null);
+      setStatusDiagnosticHint(status.connected ? null : status.diagnosticHint || null);
       setStatusErrorMessage(status.connected ? null : status.message || null);
+      setLastRefreshAt(status.lastRefreshAt || null);
       if (status.user) setCurrentUser(status.user);
       if (status.storageQuota) setStorageInfo(status.storageQuota);
 
@@ -171,9 +205,13 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({
         setFiles(driveFiles);
       }
     } catch (err: any) {
-      handleDriveError(err, 'Gagal memeriksa koneksi Google Drive server.');
+      if (!silent) {
+        handleDriveError(err, 'Gagal memeriksa koneksi Google Drive server.');
+      }
     } finally {
-      setIsLoading(false);
+      if (!silent) {
+        setIsLoading(false);
+      }
     }
   };
 
@@ -314,6 +352,15 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({
 
   if (!isOpen) return null;
 
+  const pendingQueueItems = queueItems.filter((item) => item.status !== 'ARCHIVED');
+
+  const formatRefreshTime = (iso?: string | null) => {
+    if (!iso) return '-';
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return '-';
+    return d.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  };
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-150">
       <div className="bg-white rounded-2xl shadow-2xl w-full max-w-3xl overflow-hidden border border-slate-200 flex flex-col max-h-[90vh]">
@@ -327,11 +374,13 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({
               <h3 className="font-black text-sm tracking-wide flex items-center gap-2 flex-wrap">
                 <span>Google Drive Integration</span>
                 <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-white/20 border border-white/30 text-white font-normal">
-                  {isConnected ? `${accountEmail} (Otomatis)` : 'Menunggu Konfigurasi Server'}
+                  {isConnected
+                    ? `${accountEmail} (${authMode === 'service_account' ? 'Service Account' : 'Auto OAuth'})`
+                    : `${accountEmail} (Pemulihan Otomatis)`}
                 </span>
               </h3>
               <p className="text-[11px] text-blue-100">
-                Arsip otomatis dokumen CPKB, CoA, GRN & Laporan QC via server tanpa popup login.
+                Arsip & pembaruan token otomatis di server untuk dokumen CPKB, CoA, GRN, QC, Komplain & Deviasi.
               </p>
             </div>
           </div>
@@ -376,66 +425,141 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({
         {/* Content Body */}
         <div className="p-6 overflow-y-auto space-y-6 flex-1">
           {!isConnected ? (
-            /* Server Not Configured / Pending Refresh Token Setup */
-            <div className="py-6 text-center max-w-lg mx-auto space-y-5">
-              <div className="w-16 h-16 rounded-2xl bg-amber-50 text-amber-600 flex items-center justify-center mx-auto border border-amber-200 shadow-sm">
-                <Server className="w-8 h-8" />
-              </div>
-              <div className="space-y-1.5">
-                <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-blue-100 text-blue-800 text-[10px] font-black uppercase tracking-wider mb-1">
-                  <ShieldCheck className="w-3 h-3" /> Mode Otomatis Server (Tanpa Popup)
+            /* Disconnected / Auto-Recovery Diagnostic View (Zero Manual Buttons) */
+            <div className="py-2 max-w-2xl mx-auto space-y-5">
+              <div className="text-center space-y-2.5">
+                <div className="w-14 h-14 rounded-2xl bg-amber-50 text-amber-600 flex items-center justify-center mx-auto border border-amber-200">
+                  <Server className="w-7 h-7" />
                 </div>
-                <h4 className="font-black text-slate-800 text-base">
-                  Koneksi Server untuk {accountEmail} Belum Aktif
+                <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-blue-50 border border-blue-200 text-blue-800 text-[10px] font-bold uppercase tracking-wider">
+                  <ShieldCheck className="w-3.5 h-3.5 text-blue-700" />
+                  <span>Pemantauan Koneksi Otomatis Aktif (Tanpa Tombol)</span>
+                </div>
+                <h4 className="font-black text-slate-900 text-base">
+                  Koneksi Server Drive ({accountEmail}) Memerlukan Pembaruan Kredensial Server
                 </h4>
-                <p className="text-xs text-slate-600 leading-relaxed">
+                <p className="text-xs text-slate-600 leading-relaxed max-w-xl mx-auto">
                   {statusErrorMessage ||
-                    `Agar seluruh upload PDF, CoA, GRN, dan Drive Explorer berjalan otomatis ke ${accountEmail} tanpa popup login di browser, administrator cukup mengatur Refresh Token OAuth pada environment server.`}
+                    `Server terus memantau dan memperbarui akses Drive (${accountEmail}) otomatis di latar belakang tanpa otorisasi browser.`}
                 </p>
-              </div>
-
-              <div className="text-left bg-slate-50 border border-slate-200 rounded-2xl p-4 space-y-3">
-                <div className="flex items-center gap-2 text-slate-900 font-bold text-xs">
-                  <ShieldCheck className="w-4 h-4 text-blue-600 shrink-0" />
-                  <span>Konfigurasi Satu Kali di Environment Server (Secrets / .env)</span>
+                <div className="text-[11px] font-mono tabular-nums text-slate-500">
+                  Pemeriksaan otomatis tiap 15 detik • Terakhir diperiksa: {formatRefreshTime(lastRefreshAt)}
+                  {statusErrorCode ? ` • Kode: ${statusErrorCode}` : ''}
+                  {statusErrorReason ? ` (${statusErrorReason})` : ''}
                 </div>
-                <ol className="list-decimal pl-4 space-y-1.5 text-[11px] text-slate-600 leading-relaxed">
-                  <li>
-                    Siapkan OAuth Client (Desktop/Web) dan dapatkan <strong>Refresh Token</strong> dengan izin akses{' '}
-                    <code className="bg-slate-200/80 px-1 py-0.5 rounded font-mono text-[10px]">
-                      https://www.googleapis.com/auth/drive
-                    </code>{' '}
-                    menggunakan akun <strong>{accountEmail}</strong>.
-                  </li>
-                  <li>
-                    Tambahkan 3 variabel berikut pada pengaturan environment/Secrets server:
-                    <div className="mt-1.5 bg-white border border-slate-200 rounded-xl p-2.5 font-mono text-[10px] text-slate-800 space-y-1">
-                      <div>GOOGLE_DRIVE_CLIENT_ID=...</div>
-                      <div>GOOGLE_DRIVE_CLIENT_SECRET=...</div>
-                      <div>GOOGLE_DRIVE_REFRESH_TOKEN=...</div>
-                    </div>
-                  </li>
-                  <li>
-                    Nyalakan ulang server, lalu klik tombol <strong>Periksa Ulang Koneksi Server</strong> di bawah.
-                  </li>
-                </ol>
               </div>
 
-              <div className="flex justify-center">
-                <button
-                  type="button"
-                  onClick={() => handleCheckServerAndLoad()}
-                  disabled={isLoading}
-                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-sm transition-all cursor-pointer disabled:opacity-50"
-                >
-                  <RefreshCw className={`w-4 h-4 ${isLoading ? 'animate-spin' : ''}`} />
-                  <span>{isLoading ? 'Memeriksa Koneksi Server...' : 'Periksa Ulang Koneksi Server'}</span>
-                </button>
+              {/* Root Cause & Permanent Server Configuration Card */}
+              <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 space-y-2.5 text-left">
+                <div className="flex items-center gap-2 text-amber-950 font-bold text-xs">
+                  <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
+                  <span>Diagnosis & Solusi Permanen Agar Tidak Pernah Expired</span>
+                </div>
+                <p className="text-[11px] text-amber-900 leading-relaxed">
+                  {statusDiagnosticHint ||
+                    'Google OAuth yang masih berstatus "Testing" di Google Cloud Console otomatis kedaluwarsa setiap 7 hari (invalid_grant). Setelah dicabut Google, token lama tidak dapat diperbarui tanpa memperbarui secret server satu kali.'}
+                </p>
+                <div className="bg-white border border-amber-200 rounded-xl p-3 text-[11px] text-slate-700 space-y-1.5">
+                  <div className="font-bold text-slate-900">
+                    Langkah Permanen di Environment Server (Tanpa Otorisasi Ulang di Aplikasi):
+                  </div>
+                  <ol className="list-decimal pl-4 space-y-1">
+                    <li>
+                      Di Google Cloud Console &rarr; <strong>OAuth Consent Screen</strong>, ubah Publishing Status dari{' '}
+                      <strong>Testing</strong> menjadi <strong>In Production</strong> agar Refresh Token tidak pernah mati setelah 7 hari.
+                    </li>
+                    <li>
+                      Perbarui <strong>GOOGLE_DRIVE_REFRESH_TOKEN</strong> satu kali di Server Secrets (atau gunakan{' '}
+                      <code className="font-mono text-[10px] bg-slate-100 px-1 py-0.5 rounded">GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON</code>{' '}
+                      untuk Shared Drive / Google Workspace).
+                    </li>
+                    <li>
+                      Setelah secret tersimpan, server otomatis menyambung kembali dalam hitungan detik dan mengunggah seluruh antrean PDF tertunda tanpa tombol apa pun.
+                    </li>
+                  </ol>
+                </div>
               </div>
+
+              {/* Pending PDF Archive Queue Table */}
+              {pendingQueueItems.length > 0 && (
+                <div className="bg-white border border-slate-200 rounded-xl overflow-hidden text-left">
+                  <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Clock className="w-4 h-4 text-amber-600 shrink-0" />
+                      <span className="text-xs font-bold text-slate-900">
+                        Antrean Pengarsipan PDF Tertunda
+                      </span>
+                    </div>
+                    <span className="font-mono tabular-nums text-[11px] font-bold px-2 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-900 whitespace-nowrap shrink-0">
+                      {pendingQueueItems.length} Dokumen
+                    </span>
+                  </div>
+                  <div className="max-h-56 overflow-y-auto divide-y divide-slate-100">
+                    {pendingQueueItems.map((item) => (
+                      <div key={item.id} className="px-4 py-2.5 flex items-center justify-between gap-3 text-xs">
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="font-mono tabular-nums font-bold text-slate-900">
+                              {item.doc_number}
+                            </span>
+                            <span className="px-1.5 py-0.5 rounded border border-amber-200 bg-amber-50 text-amber-800 text-[10px] font-bold whitespace-nowrap shrink-0">
+                              {item.status}
+                            </span>
+                            <span className="text-[10px] font-mono tabular-nums text-slate-400">
+                              Retry: {item.retry_count}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-slate-600 truncate" title={item.file_name}>
+                            {item.file_name}
+                          </div>
+                          {item.last_error && (
+                            <div className="text-[10px] text-rose-600 line-clamp-1" title={item.last_error}>
+                              {item.last_error}
+                            </div>
+                          )}
+                        </div>
+                        <span className="text-[10px] font-semibold text-slate-500 whitespace-nowrap shrink-0">
+                          Auto-upload saat pulih
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           ) : (
             /* Connected State: Drive Explorer & Backup Tools */
             <div className="space-y-6">
+              {/* Pending Archive Queue Auto-Sync Banner (while connected) */}
+              {pendingQueueItems.length > 0 && (
+                <div className="bg-blue-50 border border-blue-200 rounded-xl p-3.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-blue-950 font-bold text-xs">
+                      <Loader2 className="w-4 h-4 text-blue-600 animate-spin shrink-0" />
+                      <span>Sinkronisasi Otomatis Antrean PDF Tertunda</span>
+                    </div>
+                    <span className="font-mono tabular-nums text-[11px] font-bold px-2 py-0.5 rounded bg-blue-100 border border-blue-300 text-blue-900 whitespace-nowrap shrink-0">
+                      {pendingQueueItems.length} PDF
+                    </span>
+                  </div>
+                  <div className="max-h-36 overflow-y-auto bg-white border border-blue-200 rounded-lg divide-y divide-slate-100">
+                    {pendingQueueItems.map((item) => (
+                      <div key={item.id} className="px-3 py-2 flex items-center justify-between gap-2 text-[11px]">
+                        <div className="min-w-0 flex items-center gap-2">
+                          <span className="font-mono tabular-nums font-bold text-slate-800 shrink-0">
+                            {item.doc_number}
+                          </span>
+                          <span className="text-slate-600 truncate">{item.file_name}</span>
+                        </div>
+                        <span className="px-1.5 py-0.5 rounded bg-blue-50 border border-blue-200 text-blue-800 font-bold text-[10px] whitespace-nowrap shrink-0">
+                          {item.status}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {/* Account Status Card */}
               <div className="bg-slate-50 border border-slate-200/80 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div className="flex items-center gap-3">
@@ -457,7 +581,7 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({
                       </span>
                       <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 flex items-center gap-1">
                         <CheckCircle2 className="w-3 h-3 text-emerald-600" />
-                        Tersambung Otomatis (Tanpa Popup)
+                        Tersambung Otomatis (Tanpa Otorisasi)
                       </span>
                     </div>
                     <div className="text-[11px] font-mono text-slate-500 flex items-center gap-2 flex-wrap">
@@ -475,13 +599,13 @@ export const GoogleDriveModal: React.FC<GoogleDriveModalProps> = ({
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => handleCheckServerAndLoad()}
+                    onClick={() => fetchDriveData()}
                     disabled={isLoading}
                     className="p-2 px-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                     title="Segarkan daftar berkas Google Drive"
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
-                    <span>Refresh</span>
+                    <span>Segarkan Berkas</span>
                   </button>
                 </div>
               </div>

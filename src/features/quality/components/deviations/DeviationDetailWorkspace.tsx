@@ -30,6 +30,7 @@ import {
   getDeviationSlaDays,
   getDeviationSlaOverdueDays,
   isDepartmentImpactCompleted,
+  isDeviationV2,
 } from '../../types/deviationTypes';
 import { deviationService } from '../../services/deviationService';
 import { capaService } from '../../services/capaService';
@@ -46,6 +47,8 @@ import {
   downloadPdfBlob,
   generateDeviationReportPdf,
 } from '../../../../core/google/officialReportPdfService';
+import { RcaCapaAiAssistantPanel } from '../shared/RcaCapaAiAssistantPanel';
+import { DeviationSixStepWorkspace } from './DeviationSixStepWorkspace';
 
 export type DeviationWorkspaceStep = 'detail' | 'review' | 'rca' | 'capa' | 'closure';
 
@@ -57,7 +60,7 @@ interface DeviationDetailWorkspaceProps {
   onUpdated: (updated: DeviationReport) => void;
 }
 
-export const DeviationDetailWorkspace: React.FC<DeviationDetailWorkspaceProps> = ({
+const DeviationLegacyDetailWorkspace: React.FC<DeviationDetailWorkspaceProps> = ({
   deviation,
   currentUser,
   initialStep = 'review',
@@ -1028,6 +1031,88 @@ export const DeviationDetailWorkspace: React.FC<DeviationDetailWorkspaceProps> =
             </span>
           </div>
 
+          <RcaCapaAiAssistantPanel
+            actorNik={currentUser.nik}
+            disabled={deviation.status === 'CLOSED'}
+            buildRequestPayload={(userFocusHint) => ({
+              moduleType: 'DEVIATION',
+              caseNumber: deviation.deviationNumber,
+              title: deviation.title,
+              productOrMaterial: [deviation.materialCode, deviation.materialName].filter(Boolean).join(' — ') || '-',
+              batchInfo: deviation.batchNumber || '-',
+              category: DEVIATION_CATEGORY_LABELS[deviation.category] || deviation.category,
+              severity: deviation.severity,
+              description: deviation.description,
+              departmentInvestigations: (deviation.targetDepartments || []).map((deptKey) => {
+                const impact = (deviation.impacts || []).find((i) => i.department === deptKey);
+                return {
+                  department: getDeviationDepartmentLabel(deptKey),
+                  title: 'Kajian Dampak Departemen',
+                  status: isDepartmentImpactCompleted(impact) ? 'SELESAI' : 'MENUNGGU',
+                  findings: impact
+                    ? `${impact.hasImpact ? 'Berdampak' : 'Tidak berdampak'}: ${impact.impactDescription || '-'}`
+                    : 'Belum diisi',
+                };
+              }),
+              existingRootCause: {
+                problemStatement,
+                why1,
+                why2,
+                why3,
+                why4,
+                why5,
+                summary: rcaSummary,
+              },
+              existingCapas: linkedCapas.map((c) => ({
+                actionType: c.actionType,
+                title: c.title,
+                department: c.department,
+                status: c.status,
+              })),
+              userFocusHint,
+            })}
+            onApplyRootCause={(analysis) => {
+              setRcaMethod('5_WHYS');
+              setRcaCategory(analysis.fishbone5M.primaryFactor);
+              setProblemStatement(analysis.problemStatement);
+              setWhy1(analysis.fiveWhys.why1);
+              setWhy2(analysis.fiveWhys.why2);
+              setWhy3(analysis.fiveWhys.why3);
+              setWhy4(analysis.fiveWhys.why4);
+              setWhy5(analysis.fiveWhys.why5);
+              setRcaSummary(analysis.rootCauseSummary);
+              setFeedback({
+                type: 'success',
+                text: 'Analisa AI diterapkan ke form 5-Whys & Kategori 5M. Periksa lalu klik Simpan Analisa Root Cause.',
+              });
+            }}
+            onSelectCapaRecommendation={(rec, analysis) => {
+              const targetDate = new Date(
+                Date.now() + Math.max(1, rec.suggestedDueDays) * 86400000
+              )
+                .toISOString()
+                .slice(0, 10);
+              if (!rcaSummary.trim()) {
+                setRcaSummary(analysis.rootCauseSummary);
+              }
+              setNewCapaType(rec.actionType);
+              setNewCapaTitle(rec.title);
+              setNewCapaDesc(rec.description);
+              setNewCapaDept(rec.recommendedDepartment);
+              setNewCapaDueDate(targetDate);
+              const matchedEmp = employees.find((e) => e.department === rec.recommendedDepartment);
+              if (matchedEmp) {
+                setNewCapaAssigneeNik(matchedEmp.nik);
+                setNewCapaAssigneeName(matchedEmp.name);
+              }
+              setActiveStep('capa');
+              setFeedback({
+                type: 'success',
+                text: 'Rekomendasi CAPA AI diisikan ke formulir CAPA. Pilih PIC lalu klik Tambahkan ke Kontrol CAPA.',
+              });
+            }}
+          />
+
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label className="block font-semibold text-slate-700 mb-1">Metode Analisa</label>
@@ -1170,7 +1255,26 @@ export const DeviationDetailWorkspace: React.FC<DeviationDetailWorkspaceProps> =
                     <div key={capa.id} className="p-4 bg-white flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                       <div className="space-y-1 min-w-0">
                         <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500">
-                          <span className="font-mono font-bold text-slate-900">{capa.capaNumber}</span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (typeof window !== 'undefined') {
+                                window.dispatchEvent(
+                                  new CustomEvent('navigate-to-module', {
+                                    detail: {
+                                      tab: 'capa',
+                                      capaId: capa.id,
+                                      capaNumber: capa.capaNumber,
+                                    },
+                                  })
+                                );
+                              }
+                            }}
+                            className="font-mono font-bold text-blue-700 hover:text-blue-900 hover:underline inline-flex items-center gap-0.5 cursor-pointer"
+                          >
+                            <span>{capa.capaNumber}</span>
+                            <ArrowUpRight className="w-3 h-3 shrink-0" />
+                          </button>
                           <span>·</span>
                           <span className={capa.actionType === 'CORRECTIVE' ? 'text-blue-700 font-semibold' : 'text-indigo-700 font-semibold'}>
                             {CAPA_ACTION_TYPE_LABELS[capa.actionType]}
@@ -1248,6 +1352,9 @@ export const DeviationDetailWorkspace: React.FC<DeviationDetailWorkspaceProps> =
                       <option value="CORRECTIVE">Corrective Action (Koreksi)</option>
                       <option value="PREVENTIVE">Preventive Action (Pencegahan)</option>
                     </select>
+                    <div className="mt-1 text-[11px] font-mono text-slate-500">
+                      Nomor: {newCapaType === 'PREVENTIVE' ? 'PA-YYMM-XXX' : 'CA-YYMM-XXX'}
+                    </div>
                   </div>
                   <div>
                     <label className="block font-semibold text-slate-700 mb-1">Target Selesai</label>
@@ -1577,3 +1684,18 @@ export const DeviationDetailWorkspace: React.FC<DeviationDetailWorkspaceProps> =
     </div>
   );
 };
+
+export const DeviationDetailWorkspace: React.FC<DeviationDetailWorkspaceProps> = (props) => {
+  if (isDeviationV2(props.deviation)) {
+    return (
+      <DeviationSixStepWorkspace
+        deviation={props.deviation}
+        currentUser={props.currentUser}
+        onBack={props.onBack}
+        onUpdated={props.onUpdated}
+      />
+    );
+  }
+  return <DeviationLegacyDetailWorkspace {...props} />;
+};
+

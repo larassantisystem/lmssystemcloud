@@ -38,6 +38,11 @@ interface CapaCreateModalProps {
   defaultSourceTitle?: string;
   defaultRootCauseSummary?: string;
   defaultSeverity?: CapaSeverity;
+  defaultActionType?: CapaActionType;
+  defaultTitle?: string;
+  defaultDescription?: string;
+  defaultDepartment?: string;
+  defaultDueDate?: string;
   lockSource?: boolean;
 }
 
@@ -52,6 +57,11 @@ export const CapaCreateModal: React.FC<CapaCreateModalProps> = ({
   defaultSourceTitle,
   defaultRootCauseSummary = '',
   defaultSeverity = 'MAJOR',
+  defaultActionType = 'CORRECTIVE',
+  defaultTitle = '',
+  defaultDescription = '',
+  defaultDepartment,
+  defaultDueDate,
   lockSource = false,
 }) => {
   useEscapeKey(onClose, isOpen);
@@ -60,15 +70,18 @@ export const CapaCreateModal: React.FC<CapaCreateModalProps> = ({
   const [sourceId, setSourceId] = useState<string>(defaultSourceId || '');
   const [sourceNumber, setSourceNumber] = useState<string>(defaultSourceNumber || '');
   const [sourceTitle, setSourceTitle] = useState<string>(defaultSourceTitle || '');
-  const [actionType, setActionType] = useState<CapaActionType>('CORRECTIVE');
+  const [actionType, setActionType] = useState<CapaActionType>(defaultActionType);
   const [severity, setSeverity] = useState<CapaSeverity>(defaultSeverity);
-  const [title, setTitle] = useState('');
-  const [description, setDescription] = useState('');
+  const [title, setTitle] = useState(defaultTitle);
+  const [description, setDescription] = useState(defaultDescription);
   const [rootCauseSummary, setRootCauseSummary] = useState(defaultRootCauseSummary);
-  const [department, setDepartment] = useState<string>(currentUser.department || 'production');
+  const [department, setDepartment] = useState<string>(
+    defaultDepartment || currentUser.department || 'production'
+  );
   const [assigneeNik, setAssigneeNik] = useState<string>('');
   const [assigneeName, setAssigneeName] = useState<string>('');
   const [dueDate, setDueDate] = useState<string>(() => {
+    if (defaultDueDate) return defaultDueDate;
     const d = new Date(Date.now() + 7 * 86400000);
     return d.toISOString().slice(0, 10);
   });
@@ -82,14 +95,20 @@ export const CapaCreateModal: React.FC<CapaCreateModalProps> = ({
 
   useEffect(() => {
     if (!isOpen) return;
+    const targetDept = defaultDepartment || currentUser.department || 'production';
     setSourceType(defaultSourceType);
     setSourceId(defaultSourceId || '');
     setSourceNumber(defaultSourceNumber || '');
     setSourceTitle(defaultSourceTitle || '');
     setRootCauseSummary(defaultRootCauseSummary || '');
     setSeverity(defaultSeverity);
-    setTitle('');
-    setDescription('');
+    setActionType(defaultActionType || 'CORRECTIVE');
+    setTitle(defaultTitle || '');
+    setDescription(defaultDescription || '');
+    setDepartment(targetDept);
+    setDueDate(
+      defaultDueDate || new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10)
+    );
     setErrorMsg(null);
 
     const loadReferenceOptions = async () => {
@@ -123,13 +142,18 @@ export const CapaCreateModal: React.FC<CapaCreateModalProps> = ({
             role: String(e.role || 'staff'),
           }));
           setEmployees(mappedEmps);
-          if (mappedEmps.length > 0 && !assigneeNik) {
+          if (mappedEmps.length > 0) {
             const firstMatch =
+              mappedEmps.find((m) => m.department === targetDept) ||
               mappedEmps.find((m) => m.department === (currentUser.department || 'production')) ||
               mappedEmps[0];
-            setAssigneeNik(firstMatch.nik);
-            setAssigneeName(firstMatch.name);
-            setDepartment(firstMatch.department);
+            if (firstMatch) {
+              setAssigneeNik(firstMatch.nik);
+              setAssigneeName(firstMatch.name);
+              if (!defaultDepartment) {
+                setDepartment(firstMatch.department);
+              }
+            }
           }
         }
 
@@ -174,6 +198,11 @@ export const CapaCreateModal: React.FC<CapaCreateModalProps> = ({
     defaultSourceTitle,
     defaultRootCauseSummary,
     defaultSeverity,
+    defaultActionType,
+    defaultTitle,
+    defaultDescription,
+    defaultDepartment,
+    defaultDueDate,
     lockSource,
   ]);
 
@@ -360,6 +389,9 @@ export const CapaCreateModal: React.FC<CapaCreateModalProps> = ({
                 <option value="CORRECTIVE">Corrective (Koreksi Langsung)</option>
                 <option value="PREVENTIVE">Preventive (Pencegahan Berulang)</option>
               </select>
+              <div className="mt-1 text-[11px] font-mono text-slate-500">
+                Nomor otomatis: {actionType === 'PREVENTIVE' ? 'PA-YYMM-XXX' : 'CA-YYMM-XXX'}
+              </div>
             </div>
 
             <div>

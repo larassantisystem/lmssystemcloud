@@ -158,16 +158,21 @@ async function ensureCapaTableOnRemoteIfNeeded(): Promise<void> {
   }
 }
 
-async function generateNextCapaNumber(): Promise<string> {
+function getCapaNumberPrefix(actionType: CapaActionType, yymm: string): string {
+  return actionType === 'PREVENTIVE' ? `PA-${yymm}-` : `CA-${yymm}-`;
+}
+
+async function generateNextCapaNumber(actionType: CapaActionType): Promise<string> {
   const yymm = new Date().toISOString().slice(2, 7).replace('-', '');
-  const prefix = `CAPA-${yymm}-`;
+  const prefix = getCapaNumberPrefix(actionType, yymm);
   let seq = 1;
   try {
     const { data } = await supabase!
       .from('capa_actions')
       .select('capa_number')
+      .like('capa_number', `${prefix}%`)
       .order('created_at', { ascending: false })
-      .limit(50);
+      .limit(500);
 
     if (Array.isArray(data)) {
       data.forEach((r: any) => {
@@ -216,9 +221,9 @@ export const capaService = {
         )
       );
 
-      let seqSeed = (existingCapas || []).length + 1;
       const yymm = new Date().toISOString().slice(2, 7).replace('-', '');
-
+      let nextCorrectiveSeq = 1;
+      let nextPreventiveSeq = 1;
       for (const dev of devRows) {
         const legacyItems = parseJsonArray<any>(dev.capa_actions);
         if (legacyItems.length === 0) continue;
@@ -235,14 +240,19 @@ export const capaService = {
           const desc = String(item?.description || '').trim();
           if (!desc) continue;
 
-          const legacyId = String(item?.id || `capa-leg-${dev.id}-${seqSeed}`);
+          const itemActionType: CapaActionType =
+            item?.actionType === 'PREVENTIVE' ? 'PREVENTIVE' : 'CORRECTIVE';
+          const legacyId = String(item?.id || `capa-leg-${dev.id}-${nextCorrectiveSeq + nextPreventiveSeq}`);
           const dedupKey = `${String(dev.id)}::${desc.toLowerCase()}`;
           if (existingIds.has(legacyId) || existingKeys.has(dedupKey)) {
             continue;
           }
 
           const now = new Date().toISOString();
-          const capaNumber = `CAPA-${yymm}-${String(seqSeed++).padStart(3, '0')}`;
+          const capaNumber =
+            itemActionType === 'PREVENTIVE'
+              ? `PA-${yymm}-${String(nextPreventiveSeq++).padStart(3, '0')}`
+              : `CA-${yymm}-${String(nextCorrectiveSeq++).padStart(3, '0')}`;
           const mappedStatus = normalizeStatus(item?.status);
 
           await supabase.from('capa_actions').insert([
@@ -253,7 +263,7 @@ export const capaService = {
               source_id: dev.id,
               source_number: dev.deviation_number,
               source_title: dev.title,
-              action_type: item?.actionType === 'PREVENTIVE' ? 'PREVENTIVE' : 'CORRECTIVE',
+              action_type: itemActionType,
               severity: dev.severity || 'MAJOR',
               title: desc.length > 80 ? `${desc.slice(0, 77)}...` : desc,
               description: desc,
@@ -380,16 +390,18 @@ export const capaService = {
 
     const now = new Date().toISOString();
     const id = `capa-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    const capaNumber = await generateNextCapaNumber();
+    const normalizedActionType: CapaActionType =
+      input.actionType === 'PREVENTIVE' ? 'PREVENTIVE' : 'CORRECTIVE';
+    let capaNumber = await generateNextCapaNumber(normalizedActionType);
 
-    const dbPayload = {
+    const buildDbPayload = (num: string) => ({
       id,
-      capa_number: capaNumber,
+      capa_number: num,
       source_type: input.sourceType,
       source_id: input.sourceId || null,
       source_number: input.sourceNumber || null,
       source_title: input.sourceTitle || null,
-      action_type: input.actionType,
+      action_type: normalizedActionType,
       severity: input.severity || 'MAJOR',
       title: input.title.trim(),
       description: input.description.trim(),
@@ -413,13 +425,22 @@ export const capaService = {
       created_by_name: actor.name,
       created_at: now,
       updated_at: now,
-    };
+    });
 
+    let dbPayload = buildDbPayload(capaNumber);
     let { error } = await supabase.from('capa_actions').insert([dbPayload]);
     if (error && String(error.message || '').toLowerCase().includes('no such table')) {
       await ensureCapaTableOnRemoteIfNeeded();
       const retry = await supabase.from('capa_actions').insert([dbPayload]);
       error = retry.error;
+    } else if (error && String(error.message || '').toLowerCase().includes('unique')) {
+      const yymm = new Date().toISOString().slice(2, 7).replace('-', '');
+      const prefix = getCapaNumberPrefix(normalizedActionType, yymm);
+      const fallbackTail = String((parseInt(capaNumber.slice(prefix.length), 10) || 1) + 1).padStart(3, '0');
+      capaNumber = `${prefix}${fallbackTail}`;
+      dbPayload = buildDbPayload(capaNumber);
+      const retryUnique = await supabase.from('capa_actions').insert([dbPayload]);
+      error = retryUnique.error;
     }
     if (error) {
       throw new Error(`Gagal membuat tindakan CAPA: ${error.message}`);

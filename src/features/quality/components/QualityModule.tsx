@@ -48,7 +48,7 @@ import { IpcAnalysisModal } from './IpcAnalysisModal';
 import { IpcInspectionReportPdfModal } from './IpcInspectionReportPdfModal';
 import { IpcStatusLabelModal } from './IpcStatusLabelModal';
 import { DeviationModule } from './deviations/DeviationModule';
-import { CapaControlModule } from './capa/CapaControlModule';
+import { CapaControlModule, CapaFocusTarget } from './capa/CapaControlModule';
 import { ComplaintModule } from './complaints/ComplaintModule';
 import { ipcBulkService, IpcAuditResult } from '../services/ipcBulkService';
 import { warehouseService } from '../../warehouse/warehouseService';
@@ -85,9 +85,15 @@ import {
 
 interface QualityModuleProps {
   subTab?: string;
+  focusCapaTarget?: CapaFocusTarget | null;
+  onFocusCapaHandled?: () => void;
 }
 
-export const QualityModule: React.FC<QualityModuleProps> = ({ subTab = 'queue' }) => {
+export const QualityModule: React.FC<QualityModuleProps> = ({
+  subTab = 'queue',
+  focusCapaTarget,
+  onFocusCapaHandled,
+}) => {
   const { user } = useAuth();
 
   const [reports, setReports] = useState<QcInspectionReport[]>(() => qualityService.getLocalReports());
@@ -3129,6 +3135,8 @@ export const QualityModule: React.FC<QualityModuleProps> = ({ subTab = 'queue' }
                 department: user?.department || 'quality',
               }}
               onNavigateSource={(src) => setCurrentTab(src === 'DEVIATION' ? 'deviations' : 'complaints')}
+              focusCapaTarget={focusCapaTarget}
+              onFocusCapaHandled={onFocusCapaHandled}
             />
           </div>
         )}

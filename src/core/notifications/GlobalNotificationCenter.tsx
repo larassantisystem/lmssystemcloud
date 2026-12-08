@@ -72,12 +72,20 @@ export const GlobalNotificationCenter: React.FC<GlobalNotificationCenterProps> =
 
   useEffect(() => {
     refreshData();
+    const handleQueueUpdate = () => {
+      departmentNotificationService.invalidateCache();
+      void refreshData();
+    };
+    window.addEventListener('drive-archive-queue-updated', handleQueueUpdate);
     const interval = setInterval(() => {
       if (typeof document !== 'undefined' && !document.hidden && isOpen) {
         refreshData();
       }
     }, 180000); // Poll setiap 3 menit jika aktif untuk meminimalkan egress
-    return () => clearInterval(interval);
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('drive-archive-queue-updated', handleQueueUpdate);
+    };
   }, [isOpen]);
 
   // Auto-close on click outside
@@ -97,13 +105,23 @@ export const GlobalNotificationCenter: React.FC<GlobalNotificationCenterProps> =
   }, [isOpen]);
 
   // Permission helper: Manager only sees their own department unless Admin/Management
-  const canSeeNotification = (userProfile: UserProfile | null, notificationDept: Department) => {
+  const canSeeNotification = (userProfile: UserProfile | null, notification: DepartmentNotificationItem) => {
     if (!userProfile) return false;
+    const notificationDept = notification.department;
     // Super Admin or Management/Direksi level users can see everything
     if (
       userProfile.role === 'admin' ||
       userProfile.department === 'admin' ||
       userProfile.department === 'management'
+    ) {
+      return true;
+    }
+    if (
+      notification.id.startsWith('drive-status-alert-') &&
+      (userProfile.department === 'quality' ||
+        userProfile.department === 'warehouse' ||
+        userProfile.role === 'manager' ||
+        userProfile.role === 'supervisor')
     ) {
       return true;
     }
@@ -128,7 +146,7 @@ export const GlobalNotificationCenter: React.FC<GlobalNotificationCenterProps> =
   };
 
   // 1. Filter notifications based on permissions
-  const allowedNotifications = notifications.filter((n) => canSeeNotification(user, n.department));
+  const allowedNotifications = notifications.filter((n) => canSeeNotification(user, n));
 
   // 2. Compute dynamic, filtered counts
   const dynamicCounts = {
@@ -159,6 +177,10 @@ export const GlobalNotificationCenter: React.FC<GlobalNotificationCenterProps> =
     departmentNotificationService.markAsRead(item.id);
     refreshData();
     setIsOpen(false);
+    if (item.linkTo === 'open-google-drive') {
+      window.dispatchEvent(new CustomEvent('open-google-drive-explorer'));
+      return;
+    }
     if (item.linkTo && typeof item.linkTo === 'object' && item.linkTo.tab) {
       onNavigate(item.linkTo.tab as Department, item.linkTo.subTab || item.subTab);
     } else {
@@ -260,7 +282,7 @@ export const GlobalNotificationCenter: React.FC<GlobalNotificationCenterProps> =
               Semua ({dynamicCounts.all})
             </button>
 
-            {canSeeNotification(user, 'rnd') && (
+            {allowedNotifications.some((n) => n.department === 'rnd') && (
               <button
                 type="button"
                 onClick={() => setSelectedFilter('rnd')}
@@ -279,7 +301,7 @@ export const GlobalNotificationCenter: React.FC<GlobalNotificationCenterProps> =
               </button>
             )}
 
-            {canSeeNotification(user, 'quality') && (
+            {allowedNotifications.some((n) => n.department === 'quality') && (
               <button
                 type="button"
                 onClick={() => setSelectedFilter('quality')}
@@ -298,7 +320,7 @@ export const GlobalNotificationCenter: React.FC<GlobalNotificationCenterProps> =
               </button>
             )}
 
-            {canSeeNotification(user, 'complaints') && (
+            {allowedNotifications.some((n) => n.department === 'complaints') && (
               <button
                 type="button"
                 onClick={() => setSelectedFilter('complaints')}
@@ -334,7 +356,7 @@ export const GlobalNotificationCenter: React.FC<GlobalNotificationCenterProps> =
               </button>
             )}
 
-            {canSeeNotification(user, 'warehouse') && (
+            {allowedNotifications.some((n) => n.department === 'warehouse') && (
               <button
                 type="button"
                 onClick={() => setSelectedFilter('warehouse')}
@@ -353,7 +375,7 @@ export const GlobalNotificationCenter: React.FC<GlobalNotificationCenterProps> =
               </button>
             )}
 
-            {canSeeNotification(user, 'ppic') && (
+            {allowedNotifications.some((n) => n.department === 'ppic') && (
               <button
                 type="button"
                 onClick={() => setSelectedFilter('ppic')}
@@ -372,7 +394,7 @@ export const GlobalNotificationCenter: React.FC<GlobalNotificationCenterProps> =
               </button>
             )}
 
-            {canSeeNotification(user, 'procurement') && (
+            {allowedNotifications.some((n) => n.department === 'procurement') && (
               <button
                 type="button"
                 onClick={() => setSelectedFilter('procurement')}
@@ -391,7 +413,7 @@ export const GlobalNotificationCenter: React.FC<GlobalNotificationCenterProps> =
               </button>
             )}
 
-            {canSeeNotification(user, 'production') && (
+            {allowedNotifications.some((n) => n.department === 'production') && (
               <button
                 type="button"
                 onClick={() => setSelectedFilter('production')}
