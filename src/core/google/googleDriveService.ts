@@ -175,6 +175,10 @@ let lastStatusMessage: string | null = null;
 let lastRefreshTimestamp: string | null = null;
 let cachedQueuedCount = 0;
 let cachedArchiveQueueItems: DriveArchiveQueueItem[] = [];
+let hasInitializedArchiveQueue = false;
+let lastDispatchedQueueSignature = '';
+let lastArchiveQueueFetchedAt = 0;
+const ARCHIVE_QUEUE_CACHE_TTL_MS = 15_000;
 let pendingStatusPromise: Promise<DriveServerStatus> | null = null;
 let pendingQueueFetchPromise: Promise<{ items: DriveArchiveQueueItem[]; summary: DriveArchiveQueueSummary }> | null = null;
 let legacyTokenCleanedUp = false;
@@ -218,7 +222,11 @@ function notifyAuthStateListeners() {
   });
 }
 
-function notifyArchiveQueueListeners() {
+function computeQueueSignature(items: DriveArchiveQueueItem[]): string {
+  return items.map((i) => `${i.id}:${i.status}:${i.retry_count}`).join('|');
+}
+
+function notifyArchiveQueueListeners(emitWindowEvent = false) {
   const snapshot = [...cachedArchiveQueueItems];
   cachedQueuedCount = snapshot.filter((i) => i.status !== 'ARCHIVED').length;
   archiveQueueListeners.forEach((listener) => {
@@ -226,12 +234,18 @@ function notifyArchiveQueueListeners() {
       listener(snapshot);
     } catch {}
   });
-  if (typeof window !== 'undefined') {
-    window.dispatchEvent(
-      new CustomEvent('drive-archive-queue-updated', {
-        detail: { pendingCount: cachedQueuedCount },
-      })
-    );
+  const nextSignature = computeQueueSignature(snapshot);
+  if (emitWindowEvent && nextSignature !== lastDispatchedQueueSignature) {
+    lastDispatchedQueueSignature = nextSignature;
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('drive-archive-queue-updated', {
+          detail: { pendingCount: cachedQueuedCount },
+        })
+      );
+    }
+  } else if (!hasInitializedArchiveQueue) {
+    lastDispatchedQueueSignature = nextSignature;
   }
 }
 
@@ -482,6 +496,23 @@ export const googleDriveService = {
   getArchiveQueue: async (
     includeArchived = false
   ): Promise<{ items: DriveArchiveQueueItem[]; summary: DriveArchiveQueueSummary }> => {
+    if (
+      !includeArchived &&
+      hasInitializedArchiveQueue &&
+      Date.now() - lastArchiveQueueFetchedAt < ARCHIVE_QUEUE_CACHE_TTL_MS
+    ) {
+      const items = [...cachedArchiveQueueItems];
+      return {
+        items,
+        summary: {
+          queued: items.filter((i) => i.status === 'QUEUED').length,
+          processing: items.filter((i) => i.status === 'PROCESSING').length,
+          failed: items.filter((i) => i.status === 'FAILED').length,
+          archived: items.filter((i) => i.status === 'ARCHIVED').length,
+        },
+      };
+    }
+
     if (!includeArchived && pendingQueueFetchPromise) {
       return pendingQueueFetchPromise;
     }
@@ -496,8 +527,11 @@ export const googleDriveService = {
       const data = await res.json();
       const items: DriveArchiveQueueItem[] = Array.isArray(data.items) ? data.items : [];
       if (!includeArchived) {
+        const hadInitialized = hasInitializedArchiveQueue;
         cachedArchiveQueueItems = items;
-        notifyArchiveQueueListeners();
+        lastArchiveQueueFetchedAt = Date.now();
+        hasInitializedArchiveQueue = true;
+        notifyArchiveQueueListeners(hadInitialized);
       }
       return {
         items,
@@ -544,7 +578,9 @@ export const googleDriveService = {
       } else {
         cachedArchiveQueueItems = [...cachedArchiveQueueItems, item];
       }
-      notifyArchiveQueueListeners();
+      hasInitializedArchiveQueue = true;
+      lastArchiveQueueFetchedAt = Date.now();
+      notifyArchiveQueueListeners(true);
       notifyAuthStateListeners();
     }
     return item;
@@ -569,7 +605,9 @@ export const googleDriveService = {
         cachedArchiveQueueItems[idx] = item;
       }
     }
-    notifyArchiveQueueListeners();
+    hasInitializedArchiveQueue = true;
+    lastArchiveQueueFetchedAt = Date.now();
+    notifyArchiveQueueListeners(true);
     notifyAuthStateListeners();
     return item;
   },
@@ -579,7 +617,9 @@ export const googleDriveService = {
       method: 'DELETE',
     });
     cachedArchiveQueueItems = cachedArchiveQueueItems.filter((x) => x.id !== id);
-    notifyArchiveQueueListeners();
+    hasInitializedArchiveQueue = true;
+    lastArchiveQueueFetchedAt = Date.now();
+    notifyArchiveQueueListeners(true);
     notifyAuthStateListeners();
   },
 

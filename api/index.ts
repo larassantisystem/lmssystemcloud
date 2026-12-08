@@ -229,6 +229,9 @@ async function ensureDriveSystemTables(): Promise<void> {
     await executeD1Query(
       'CREATE UNIQUE INDEX IF NOT EXISTS idx_drive_queue_doc ON drive_archive_queue(doc_type, source_id, file_name)'
     );
+    await executeD1Query(
+      'CREATE INDEX IF NOT EXISTS idx_qc_reports_created_at ON qc_inspection_reports(created_at DESC)'
+    );
   } catch {
     driveTablesEnsured = false;
   }

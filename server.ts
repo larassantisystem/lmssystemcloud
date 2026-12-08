@@ -1146,6 +1146,7 @@ async function autoMigrateDatabase() {
     );`,
     `CREATE INDEX IF NOT EXISTS idx_drive_queue_status ON drive_archive_queue(status, created_at ASC);`,
     `CREATE UNIQUE INDEX IF NOT EXISTS idx_drive_queue_doc ON drive_archive_queue(doc_type, source_id, file_name);`,
+    `CREATE INDEX IF NOT EXISTS idx_qc_reports_created_at ON qc_inspection_reports(created_at DESC);`,
   ];
 
   for (const sql of createStatements) {

@@ -45,6 +45,7 @@ export interface DepartmentNotificationCounts {
 let inMemoryReadNotificationIds: string[] = [];
 let cachedNotifications: DepartmentNotificationItem[] = [];
 let lastNotificationsFetchTime = 0;
+let pendingNotificationsPromise: Promise<DepartmentNotificationItem[]> | null = null;
 const NOTIF_CACHE_TTL_MS = 5 * 60 * 1000; // 5 menit in-memory cache untuk Cloudflare D1
 
 export const departmentNotificationService = {
@@ -60,6 +61,11 @@ export const departmentNotificationService = {
       return cachedNotifications;
     }
 
+    if (!forceRefresh && pendingNotificationsPromise) {
+      return pendingNotificationsPromise;
+    }
+
+    const loadAll = async (): Promise<DepartmentNotificationItem[]> => {
     const readIds = [...inMemoryReadNotificationIds];
 
     const items: DepartmentNotificationItem[] = [];
@@ -608,6 +614,17 @@ export const departmentNotificationService = {
     cachedNotifications = items;
     lastNotificationsFetchTime = Date.now();
     return items;
+    };
+
+    const runPromise = loadAll().finally(() => {
+      if (pendingNotificationsPromise === runPromise) {
+        pendingNotificationsPromise = null;
+      }
+    });
+    if (!forceRefresh) {
+      pendingNotificationsPromise = runPromise;
+    }
+    return runPromise;
   },
 
   /**

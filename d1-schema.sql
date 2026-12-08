@@ -112,6 +112,7 @@ CREATE INDEX IF NOT EXISTS idx_qc_lot_internal ON qc_inspection_reports(lot_inte
 CREATE INDEX IF NOT EXISTS idx_qc_grn_number ON qc_inspection_reports(grn_number);
 CREATE INDEX IF NOT EXISTS idx_qc_status ON qc_inspection_reports(status);
 CREATE INDEX IF NOT EXISTS idx_qc_material_code ON qc_inspection_reports(material_code);
+CREATE INDEX IF NOT EXISTS idx_qc_reports_created_at ON qc_inspection_reports(created_at DESC);
 
 -- 3. MASTER DATA BAHAN BAKU (RAW MATERIALS)
 CREATE TABLE IF NOT EXISTS raw_materials (

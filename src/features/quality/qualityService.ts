@@ -23,6 +23,9 @@ const QC_NOTIFICATIONS_STORAGE_KEY = 'lsm_qc_notifications_v2';
 
 let memoryNotifications: QcNotification[] = [];
 let memoryReports: QcInspectionReport[] = [];
+let lastReportsFetchTime = 0;
+const QC_REPORTS_CACHE_TTL_MS = 2 * 60 * 1000; // 2 menit in-memory cache untuk menghemat Cloudflare D1 rows read
+let pendingReportsPromise: Promise<QcInspectionReport[]> | null = null;
 
 /**
  * Robust helper to match a QC Inspection Report by exact identifiers (id, grnId, grnNumber)
@@ -48,6 +51,10 @@ function findMatchingQcReport(reports: QcInspectionReport[], targetId?: string |
 }
 
 export const qualityService = {
+  invalidateCache: () => {
+    lastReportsFetchTime = 0;
+  },
+
   /**
    * Read cached QC inspection reports synchronously for instant (0ms) render
    */
@@ -235,7 +242,20 @@ export const qualityService = {
   /**
    * Get all QC inspection reports, synchronizing with latest warehouse GRN records and Master Data (Bagian B)
    */
-  getReports: async (): Promise<QcInspectionReport[]> => {
+  getReports: async (forceRefresh = false): Promise<QcInspectionReport[]> => {
+    if (
+      !forceRefresh &&
+      memoryReports.length > 0 &&
+      Date.now() - lastReportsFetchTime < QC_REPORTS_CACHE_TTL_MS
+    ) {
+      return memoryReports;
+    }
+
+    if (!forceRefresh && pendingReportsPromise) {
+      return pendingReportsPromise;
+    }
+
+    const fetchAndSync = async (): Promise<QcInspectionReport[]> => {
     let storedReports: QcInspectionReport[] = [...memoryReports];
 
     // Fetch master data from services and physical QC reports from Cloudflare D1
@@ -529,18 +549,21 @@ export const qualityService = {
         if (existingReport.id !== stableId) {
           existingReport.id = stableId;
         }
-        // Sync basic warehouse edits if reverted or updated
+        // Sync basic warehouse edits into memory; only persist to D1 when persisted fields actually differ from D1
         let needsUpdate = false;
+        let needsD1Sync = false;
 
         // Synchronize remote status into existingReport if Supabase has latest status
         const canonicalRemoteStatus = grn.qcPayload?.status || (grn.qcStatus as QcInspectionStatus);
         if (canonicalRemoteStatus && existingReport.status !== canonicalRemoteStatus) {
-          // Do not downgrade active testing / awaiting authorization status back to default QUARANTINE unless explicitly in qcPayload
           const isDowngradeToQuarantine = canonicalRemoteStatus === 'QUARANTINE' && existingReport.status !== 'QUARANTINE' && !grn.qcPayload?.status;
           if (!isDowngradeToQuarantine) {
             existingReport.status = canonicalRemoteStatus;
             existingReport.updatedAt = new Date().toISOString();
             needsUpdate = true;
+            if (!matchedD1 || matchedD1.status !== canonicalRemoteStatus) {
+              needsD1Sync = true;
+            }
           }
         }
 
@@ -548,9 +571,12 @@ export const qualityService = {
           existingReport.lotInternalNumber = grn.internalLotNumber;
           existingReport.reportNumber = grn.internalLotNumber;
           needsUpdate = true;
+          if (!matchedD1 || matchedD1.lot_internal_number !== grn.internalLotNumber) {
+            needsD1Sync = true;
+          }
         }
 
-        // Merge physical D1 record if available (highest priority)
+        // Merge physical D1 record into memory (highest priority; NEVER write D1 data back to D1!)
         if (matchedD1) {
           if (matchedD1.status && existingReport.status !== matchedD1.status) {
             existingReport.status = matchedD1.status;
@@ -591,45 +617,52 @@ export const qualityService = {
           }
           if (d1Params && d1Params.length > 0) {
             existingReport.parameters = d1Params;
-            needsUpdate = true;
           }
         }
 
-        // Merge remote QC payload if available
+        // Merge remote QC payload if available (only mark D1 sync if D1 actually lacks or differs from payload)
         if (grn.qcPayload) {
           if (grn.qcPayload.status && existingReport.status !== grn.qcPayload.status) {
             existingReport.status = grn.qcPayload.status;
             needsUpdate = true;
+            if (!matchedD1 || matchedD1.status !== grn.qcPayload.status) needsD1Sync = true;
           }
-          if (grn.qcPayload.staffSignature) {
+          if (grn.qcPayload.staffSignature && !existingReport.staffSignature) {
             existingReport.staffSignature = grn.qcPayload.staffSignature;
             needsUpdate = true;
+            if (!matchedD1 || !d1StaffSig) needsD1Sync = true;
           }
-          if (grn.qcPayload.qmSignature) {
+          if (grn.qcPayload.qmSignature && !existingReport.qmSignature) {
             existingReport.qmSignature = grn.qcPayload.qmSignature;
             needsUpdate = true;
+            if (!matchedD1 || !d1QmSig) needsD1Sync = true;
           }
-          if (grn.qcPayload.qmDecision) {
+          if (grn.qcPayload.qmDecision && existingReport.qmDecision !== grn.qcPayload.qmDecision) {
             existingReport.qmDecision = grn.qcPayload.qmDecision;
             needsUpdate = true;
+            if (!matchedD1 || matchedD1.qm_decision !== grn.qcPayload.qmDecision) needsD1Sync = true;
           }
-          if (grn.qcPayload.staffDecision) {
+          if (grn.qcPayload.staffDecision && existingReport.staffDecision !== grn.qcPayload.staffDecision) {
             existingReport.staffDecision = grn.qcPayload.staffDecision;
             needsUpdate = true;
+            if (!matchedD1 || matchedD1.staff_decision !== grn.qcPayload.staffDecision) needsD1Sync = true;
           }
-          if (grn.qcPayload.staffNotes !== undefined && grn.qcPayload.staffNotes !== '') {
+          if (grn.qcPayload.staffNotes !== undefined && grn.qcPayload.staffNotes !== '' && existingReport.staffNotes !== grn.qcPayload.staffNotes) {
             existingReport.staffNotes = grn.qcPayload.staffNotes;
             needsUpdate = true;
+            if (!matchedD1 || (matchedD1.staff_notes || '') !== grn.qcPayload.staffNotes) needsD1Sync = true;
           }
-          if (grn.qcPayload.qmNotes !== undefined && grn.qcPayload.qmNotes !== '') {
+          if (grn.qcPayload.qmNotes !== undefined && grn.qcPayload.qmNotes !== '' && existingReport.qmNotes !== grn.qcPayload.qmNotes) {
             existingReport.qmNotes = grn.qcPayload.qmNotes;
             needsUpdate = true;
+            if (!matchedD1 || (matchedD1.qm_notes || '') !== grn.qcPayload.qmNotes) needsD1Sync = true;
           }
-          if (grn.qcPayload.qmDeviationNumber !== undefined && grn.qcPayload.qmDeviationNumber !== '') {
+          if (grn.qcPayload.qmDeviationNumber !== undefined && grn.qcPayload.qmDeviationNumber !== '' && existingReport.qmDeviationNumber !== grn.qcPayload.qmDeviationNumber) {
             existingReport.qmDeviationNumber = grn.qcPayload.qmDeviationNumber;
             needsUpdate = true;
+            if (!matchedD1 || (matchedD1.qm_deviation_number || '') !== grn.qcPayload.qmDeviationNumber) needsD1Sync = true;
           }
-          if (grn.qcPayload.parameters && Array.isArray(grn.qcPayload.parameters) && grn.qcPayload.parameters.length > 0) {
+          if (grn.qcPayload.parameters && Array.isArray(grn.qcPayload.parameters) && grn.qcPayload.parameters.length > 0 && (!d1Params || d1Params.length === 0)) {
             const isAuthorizedByQm = [
               'PASSED',
               'PASSED_WITH_DEVIATION',
@@ -673,20 +706,24 @@ export const qualityService = {
               };
             });
             needsUpdate = true;
+            needsD1Sync = true;
           }
           if (grn.qcPayload.aiAssessment && !existingReport.aiAssessment) {
             existingReport.aiAssessment = grn.qcPayload.aiAssessment;
             needsUpdate = true;
+            if (!matchedD1 || !d1AiAssessment) needsD1Sync = true;
           }
           if (grn.qcPayload.lotInternalNumber && (!existingReport.lotInternalNumber || existingReport.lotInternalNumber !== grn.qcPayload.lotInternalNumber)) {
             existingReport.lotInternalNumber = grn.qcPayload.lotInternalNumber;
             existingReport.reportNumber = grn.qcPayload.lotInternalNumber;
             needsUpdate = true;
+            if (!matchedD1 || matchedD1.lot_internal_number !== grn.qcPayload.lotInternalNumber) needsD1Sync = true;
           }
           const targetRetest = grn.qcPayload.retestDate || grn.retestDate || (existingReport.materialType === 'raw' ? calculateAutoRetestDate('raw', existingReport.expiryDate, existingReport.receivedDate) : undefined);
           if (targetRetest && existingReport.retestDate !== targetRetest) {
             existingReport.retestDate = targetRetest;
             needsUpdate = true;
+            if (!matchedD1 || (matchedD1.retest_date || '') !== targetRetest) needsD1Sync = true;
           }
         }
 
@@ -701,6 +738,7 @@ export const qualityService = {
             existingReport.lotInternalNumber = normalized;
             existingReport.reportNumber = normalized;
             needsUpdate = true;
+            if (!matchedD1 || matchedD1.lot_internal_number !== normalized) needsD1Sync = true;
           }
           if (!existingReport.staffSignature || existingReport.staffSignature.signerName === 'Staf Analis QC') {
             existingReport.staffSignature = {
@@ -711,6 +749,7 @@ export const qualityService = {
               signatureHash: generateDigitalSignatureHash('LMS20001', existingReport.sampledBy || 'Ayu', existingReport.status === 'REJECTED' ? 'REJECT' : 'RELEASE', existingReport.lotInternalNumber || existingReport.grnNumber),
             };
             needsUpdate = true;
+            needsD1Sync = true;
           }
           if (!existingReport.qmSignature || existingReport.qmSignature.signerName === 'Quality Manager (Apoteker PJ)' || existingReport.qmSignature.signerName === 'Quality Manager') {
             existingReport.qmSignature = {
@@ -721,12 +760,14 @@ export const qualityService = {
               signatureHash: generateDigitalSignatureHash('LMS20003', 'Michael', existingReport.status === 'REJECTED' ? 'REJECT' : 'RELEASE', existingReport.lotInternalNumber || existingReport.grnNumber),
             };
             needsUpdate = true;
+            needsD1Sync = true;
           }
           if (!existingReport.qmDecision) {
             existingReport.qmDecision = existingReport.status === 'REJECTED' ? 'REJECT' : (existingReport.status === 'PASSED_WITH_DEVIATION' ? 'RELEASE_BY_DEVIATION' : 'RELEASE');
             needsUpdate = true;
+            if (!matchedD1 || !matchedD1.qm_decision) needsD1Sync = true;
           }
-          if (!grn.qcPayload) {
+          if (!grn.qcPayload && !matchedD1) {
             syncQcReportToSupabase(existingReport, grn.notes).catch((e) => {
               console.warn('[qualityService] Background payload sync to Supabase warning:', e);
             });
@@ -742,6 +783,7 @@ export const qualityService = {
             existingReport.actualSampleUnit = grn.actualSampleUnit;
           }
           needsUpdate = true;
+          if (!matchedD1 || matchedD1.sampled_containers !== grn.sampledContainers) needsD1Sync = true;
         }
         
         // If warehouse updated the status back to QUARANTINE from REVERTED_TO_WAREHOUSE:
@@ -749,6 +791,7 @@ export const qualityService = {
           existingReport.status = 'QUARANTINE';
           existingReport.updatedAt = new Date().toISOString();
           needsUpdate = true;
+          needsD1Sync = true;
         }
 
         if (
@@ -769,20 +812,31 @@ export const qualityService = {
             grn.containerType
           );
           needsUpdate = true;
+          if (
+            !matchedD1 ||
+            Number(matchedD1.quantity_received || 0) !== Number(grn.quantityReceived || 0) ||
+            Number(matchedD1.container_count || 1) !== Number(grn.containerCount || 1)
+          ) {
+            needsD1Sync = true;
+          }
         }
 
         if (grn.batchNumber && grn.batchNumber !== existingReport.batchNumberVendor) {
           existingReport.batchNumberVendor = grn.batchNumber;
           needsUpdate = true;
+          if (!matchedD1 || matchedD1.batch_number !== grn.batchNumber) needsD1Sync = true;
         }
         if (grn.manufacturer && grn.manufacturer !== existingReport.manufacturer) {
           existingReport.manufacturer = grn.manufacturer;
           needsUpdate = true;
+          if (!matchedD1 || matchedD1.manufacturer !== grn.manufacturer) needsD1Sync = true;
         }
         if (grn.distributor && grn.distributor !== existingReport.distributor) {
           existingReport.distributor = grn.distributor;
           needsUpdate = true;
+          if (!matchedD1 || matchedD1.distributor !== grn.distributor) needsD1Sync = true;
         }
+        // deliveryNoteNumber & poNumber are warehouse fields not persisted on qc_inspection_reports
         if (grn.deliveryNoteNumber && grn.deliveryNoteNumber !== existingReport.deliveryNoteNumber) {
           existingReport.deliveryNoteNumber = grn.deliveryNoteNumber;
           needsUpdate = true;
@@ -794,19 +848,20 @@ export const qualityService = {
         if (grn.expiryDate && grn.expiryDate !== existingReport.expiryDate) {
           existingReport.expiryDate = grn.expiryDate;
           needsUpdate = true;
+          if (!matchedD1 || matchedD1.expiry_date !== grn.expiryDate) needsD1Sync = true;
         }
-        if (grn.actualSampleSize !== undefined && grn.actualSampleSize !== existingReport.actualSampleSize) {
+        if (grn.actualSampleSize !== undefined && grn.actualSampleSize !== null && grn.actualSampleSize !== existingReport.actualSampleSize) {
           existingReport.actualSampleSize = grn.actualSampleSize;
           needsUpdate = true;
+          if (!matchedD1 || Number(matchedD1.actual_sample_size ?? -1) !== Number(grn.actualSampleSize)) needsD1Sync = true;
         }
         if (grn.actualSampleUnit && grn.actualSampleUnit !== existingReport.actualSampleUnit) {
           existingReport.actualSampleUnit = grn.actualSampleUnit;
           needsUpdate = true;
+          if (!matchedD1 || matchedD1.actual_sample_unit !== grn.actualSampleUnit) needsD1Sync = true;
         }
 
         // Live Synchronization with Master Bahan Kemas / Bahan Baku (Bagian B)
-        // ONLY freeze parameters AFTER Quality Manager authorization (PASSED, PASSED_WITH_DEVIATION, REJECTED, or qmSignature).
-        // Before QM authorization, parameters & specifications ALWAYS follow the latest master data while keeping entered results.
         const isAuthorizedByQm = [
           'PASSED',
           'PASSED_WITH_DEVIATION',
@@ -819,12 +874,17 @@ export const qualityService = {
 
         if (shouldSyncMasterParams) {
           const currentParams = existingReport.parameters || [];
-          const isParameterCountMismatch = currentParams.length !== effectiveParamTemplates.length;
           const isNameMismatch = effectiveParamTemplates.some(
             (ep, idx) => (currentParams[idx]?.parameterName || '').trim().toLowerCase() !== ep.name.trim().toLowerCase()
           );
           const isSpecMismatch = effectiveParamTemplates.some((ep) => {
-            const cp = currentParams.find((p) => (p.parameterName || '').trim().toLowerCase() === ep.name.trim().toLowerCase());
+            const cp = currentParams.find((p) => {
+              const pName = (p.parameterName || '').trim().toLowerCase();
+              const tName = ep.name.trim().toLowerCase();
+              return pName === tName ||
+                ((tName === 'ph' || tName.startsWith('ph ') || tName.startsWith('ph(')) &&
+                 (pName === 'ph' || pName.startsWith('ph ') || pName.startsWith('ph(')));
+            });
             return !cp || !cp.specification || cp.specification === '-' || cp.specification.trim() !== ep.spec.trim();
           });
           const isMissingAnyMasterParam = effectiveParamTemplates.some((ep) => {
@@ -837,8 +897,8 @@ export const qualityService = {
             });
           });
 
-          if (isParameterCountMismatch || isNameMismatch || isSpecMismatch || isMissingAnyMasterParam || currentParams.length === 0) {
-            existingReport.parameters = effectiveParamTemplates.map((item, idx) => {
+          if (isNameMismatch || isSpecMismatch || isMissingAnyMasterParam || currentParams.length === 0) {
+            const nextParams = effectiveParamTemplates.map((item, idx) => {
               const matchedP = currentParams.find((p) => {
                 const pName = (p.parameterName || '').trim().toLowerCase();
                 const tName = item.name.trim().toLowerCase();
@@ -869,16 +929,22 @@ export const qualityService = {
                    (pName === 'ph' || pName.startsWith('ph ') || pName.startsWith('ph(')));
               });
             });
-            if (extraCurrent.length > 0) {
-              existingReport.parameters = [...existingReport.parameters, ...extraCurrent];
-            }
+            const combinedParams = extraCurrent.length > 0 ? [...nextParams, ...extraCurrent] : nextParams;
+            const prevSerialized = JSON.stringify(d1Params || currentParams);
+            const nextSerialized = JSON.stringify(combinedParams);
 
+            existingReport.parameters = combinedParams;
             needsUpdate = true;
+            if (!matchedD1 || prevSerialized !== nextSerialized) {
+              needsD1Sync = true;
+            }
           }
         }
 
         if (needsUpdate) {
           isModified = true;
+        }
+        if (needsD1Sync) {
           syncQcReportToD1(existingReport).catch((e) => {
             console.warn('[qualityService] Failed to persist synchronized master params to D1:', e);
           });
@@ -942,12 +1008,24 @@ export const qualityService = {
     });
 
     memoryReports = storedReports;
+    lastReportsFetchTime = Date.now();
     if (typeof window !== 'undefined' && window.localStorage) {
       try {
         localStorage.setItem(QC_REPORTS_STORAGE_KEY, JSON.stringify(storedReports));
       } catch {}
     }
     return storedReports;
+    };
+
+    const runPromise = fetchAndSync().finally(() => {
+      if (pendingReportsPromise === runPromise) {
+        pendingReportsPromise = null;
+      }
+    });
+    if (!forceRefresh) {
+      pendingReportsPromise = runPromise;
+    }
+    return runPromise;
   },
 
   /**
