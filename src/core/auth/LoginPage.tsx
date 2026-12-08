@@ -476,7 +476,16 @@ export const LoginPage: React.FC = () => {
 
       {/* BOTTOM FOOTER */}
       <div className="relative z-10 max-w-7xl mx-auto w-full pt-6 border-t border-purple-900/40 flex flex-col sm:flex-row items-center justify-between text-[11px] text-purple-300/50 gap-2">
-        <span>© 2026 PT. Larassanti Makmur Sejahtera</span>
+        <div className="flex items-center gap-3 flex-wrap justify-center sm:justify-start">
+          <span>© 2026 PT. Larassanti Makmur Sejahtera</span>
+          <span>•</span>
+          <a
+            href="/privacy.html"
+            className="text-purple-200/80 hover:text-white underline underline-offset-2 transition-colors"
+          >
+            Privacy Policy
+          </a>
+        </div>
         <span className="font-mono text-[10px] font-bold text-purple-400/80 tracking-wider">
           CPKB ENTERPRISE V5.0
         </span>

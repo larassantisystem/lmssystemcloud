@@ -4755,6 +4755,13 @@ app.all('/api/*', (req: Request, res: Response) => {
   res.status(404).json({ error: `API route ${req.method} ${req.originalUrl} not found` });
 });
 
+app.get(['/privacy', '/privacy-policy'], (_req: Request, res: Response) => {
+  const staticTarget = isProduction
+    ? path.resolve(__dirname, 'dist', 'privacy.html')
+    : path.resolve(__dirname, 'public', 'privacy.html');
+  res.sendFile(staticTarget);
+});
+
 // -------------------------------------------------------------
 // VITE DEV SERVER / PRODUCTION STATIC SERVING
 // -------------------------------------------------------------
