@@ -32,6 +32,7 @@ type StatusGroupFilter =
   | 'ALL'
   | 'NEW_AND_QA'
   | 'CONTAINMENT'
+  | 'INITIAL_ANALYSIS'
   | 'INVESTIGATION'
   | 'CAPA_FLOW'
   | 'EFFECTIVENESS'
@@ -83,7 +84,10 @@ export const ComplaintModule: React.FC<ComplaintModuleProps> = ({
     const active = complaints.filter((c) => c.status !== 'CLOSED' && c.status !== 'REJECTED');
     const newOrQa = active.filter((c) => c.status === 'NEW_COMPLAINT' || c.status === 'QA_ASSESSMENT');
     const investigation = active.filter(
-      (c) => c.status === 'CONTAINMENT' || c.status === 'INVESTIGATION'
+      (c) =>
+        c.status === 'CONTAINMENT' ||
+        c.status === 'INITIAL_ANALYSIS' ||
+        c.status === 'INVESTIGATION'
     );
     const capaOrEff = active.filter(
       (c) =>
@@ -134,6 +138,7 @@ export const ComplaintModule: React.FC<ComplaintModuleProps> = ({
         return false;
       }
       if (statusFilter === 'CONTAINMENT' && c.status !== 'CONTAINMENT') return false;
+      if (statusFilter === 'INITIAL_ANALYSIS' && c.status !== 'INITIAL_ANALYSIS') return false;
       if (statusFilter === 'INVESTIGATION' && c.status !== 'INVESTIGATION') return false;
       if (
         statusFilter === 'CAPA_FLOW' &&
@@ -157,6 +162,7 @@ export const ComplaintModule: React.FC<ComplaintModuleProps> = ({
         c.contactPerson.toLowerCase().includes(q) ||
         c.productName.toLowerCase().includes(q) ||
         c.batchNumber.toLowerCase().includes(q) ||
+        c.complaintCategory.toLowerCase().includes(q) ||
         (c.productCode || '').toLowerCase().includes(q)
       );
     });
@@ -193,7 +199,7 @@ export const ComplaintModule: React.FC<ComplaintModuleProps> = ({
             )}
             <div>
               <h1 className="text-base sm:text-lg font-bold text-slate-900">
-                Complaint Handling CPKB (10 Tahap)
+                Complaint Handling CPKB (11 Tahap)
               </h1>
               <p className="text-xs text-slate-500 mt-0.5">
                 Pemantauan terpisah untuk status kasus utama, penugasan investigasi departemen, dan implementasi CAPA.
@@ -344,6 +350,7 @@ export const ComplaintModule: React.FC<ComplaintModuleProps> = ({
                 { id: 'ALL', label: 'Semua' },
                 { id: 'NEW_AND_QA', label: 'New & QA' },
                 { id: 'CONTAINMENT', label: 'Containment' },
+                { id: 'INITIAL_ANALYSIS', label: 'Analisa Awal' },
                 { id: 'INVESTIGATION', label: 'Investigasi' },
                 { id: 'CAPA_FLOW', label: 'RCA & CAPA' },
                 { id: 'EFFECTIVENESS', label: 'Efektivitas' },
@@ -421,7 +428,7 @@ export const ComplaintModule: React.FC<ComplaintModuleProps> = ({
                         : 'Tidak ada keluhan yang cocok dengan filter'}
                     </div>
                     <p className="text-xs text-slate-500 max-w-md mx-auto">
-                      Mulai catat keluhan baru melalui formulir 3 tab (Pelanggan, Produk Multi-Batch, dan Bukti Keluhan) untuk memantau progres 10 langkah CPKB.
+                      Mulai catat keluhan baru melalui formulir 3 tab (Pelanggan, Produk, dan Bukti Keluhan) untuk memantau progres 11 langkah CPKB.
                     </p>
                     {canRegister && complaints.length === 0 && (
                       <button
@@ -472,7 +479,9 @@ export const ComplaintModule: React.FC<ComplaintModuleProps> = ({
                           {cp.productName}
                         </div>
                         <div className="text-[11px] text-slate-500 font-mono truncate max-w-[220px]">
-                          {cp.affectedBatches.length} Batch ({cp.batchNumber})
+                          {cp.affectedBatches.length > 0
+                            ? `${cp.affectedBatches.length} Batch (${cp.batchNumber || '-'})`
+                            : 'Batch: -'}
                         </div>
                       </td>
 

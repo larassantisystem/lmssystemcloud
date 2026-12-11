@@ -9,6 +9,7 @@ export type ComplaintStatus =
   | 'NEW_COMPLAINT'
   | 'QA_ASSESSMENT'
   | 'CONTAINMENT'
+  | 'INITIAL_ANALYSIS'
   | 'INVESTIGATION'
   | 'ROOT_CAUSE_CAPA'
   | 'CAPA_IMPLEMENTATION'
@@ -63,11 +64,11 @@ export interface ComplaintEvidenceFile {
 
 export interface ComplaintBatchItem {
   id: string;
-  batchNumber: string;
+  batchNumber?: string;
   productionDate?: string;
   expiredDate?: string;
-  quantityComplained: number;
-  unit: string;
+  quantityComplained?: number;
+  unit?: string;
   quantityDistributed?: number;
   linkedIpcNo?: string;
   linkedIpcStatus?: string;
@@ -171,6 +172,23 @@ export interface ContainmentData {
   coordinatedAt?: string;
 }
 
+export type InitialSuspectedOrigin =
+  | 'BELUM_DIKETAHUI'
+  | 'INTERNAL_PRODUKSI'
+  | 'INTERNAL_KEMASAN_LOGISTIK'
+  | 'BAHAN_BAKU'
+  | 'EKSTERNAL_DISTRIBUSI_PENYIMPANAN';
+
+export interface InitialAnalysisData {
+  suspectedOrigin: InitialSuspectedOrigin;
+  preliminaryAnalysis: string;
+  retainedSampleCheckSummary?: string;
+  recommendedInvestigationScope?: string;
+  analyzedByName?: string;
+  analyzedByNik?: string;
+  analyzedAt?: string;
+}
+
 export interface EffectivenessVerificationData {
   criteria: string;
   evaluationResult: string;
@@ -222,9 +240,10 @@ export interface ComplaintInvestigationData {
   physicalSampleReceived: boolean;
   physicalSampleReceivedDate?: string;
   physicalSampleCondition?: string;
-  // Stage 2..10 structured workflow payloads
+  // Stage 2..11 structured workflow payloads
   qaAssessment: QaAssessmentData;
   containment: ContainmentData;
+  initialAnalysis?: InitialAnalysisData;
   investigationTasks: InvestigationTaskItem[];
   effectivenessVerification: EffectivenessVerificationData;
   customerResponse: CustomerResponseData;
@@ -269,6 +288,7 @@ export interface ComplaintTimelineEvent {
     | 'NEW_COMPLAINT'
     | 'QA_ASSESSMENT'
     | 'CONTAINMENT'
+    | 'INITIAL_ANALYSIS'
     | 'INVESTIGATION'
     | 'ROOT_CAUSE_CAPA'
     | 'EFFECTIVENESS'
@@ -366,12 +386,21 @@ export const COMPLAINT_STATUS_LABELS: Record<ComplaintStatus, string> = {
   NEW_COMPLAINT: 'New Complaint',
   QA_ASSESSMENT: 'QA Assessment',
   CONTAINMENT: 'Containment',
+  INITIAL_ANALYSIS: 'Analisa Awal Keluhan',
   INVESTIGATION: 'Investigation',
   ROOT_CAUSE_CAPA: 'Root Cause & CAPA',
   CAPA_IMPLEMENTATION: 'CAPA Implementation',
   EFFECTIVENESS_VERIFICATION: 'Effectiveness Verification',
   CLOSED: 'Closed',
   REJECTED: 'Rejected / Tidak Valid',
+};
+
+export const INITIAL_SUSPECTED_ORIGIN_LABELS: Record<InitialSuspectedOrigin, string> = {
+  BELUM_DIKETAHUI: 'Belum Diketahui / Masih Ditelaah',
+  INTERNAL_PRODUKSI: 'Internal — Proses Produksi / Mixing / Filling',
+  INTERNAL_KEMASAN_LOGISTIK: 'Internal — Kemasan / Coding / Gudang',
+  BAHAN_BAKU: 'Bahan Baku / Supplier',
+  EKSTERNAL_DISTRIBUSI_PENYIMPANAN: 'Eksternal — Pengiriman / Penyimpanan Pelanggan',
 };
 
 export const INVESTIGATION_TASK_STATUS_LABELS: Record<InvestigationTaskStatus, string> = {
@@ -428,15 +457,125 @@ export const COMPLAINT_RESOLUTION_LABELS: Record<ComplaintCustomerResolution, st
 };
 
 export const COMPLAINT_CATEGORIES = [
-  'Perubahan Warna / Aroma',
-  'Tekstur Memisah / Tidak Homogen',
-  'Kebocoran Kemasan / Segel Rusak',
-  'Volume / Bobot Netto Kurang',
-  'Salah Label / Batch / Kedaluwarsa',
-  'Kontaminasi Benda Asing / Jamur',
-  'Reaksi Iritasi / Efek Samping Kulit (KTD)',
-  'Lainnya',
+  'Keamanan',
+  'Kualitas',
+  'Kuantitas',
 ] as const;
+
+export type ComplaintCategoryType = (typeof COMPLAINT_CATEGORIES)[number];
+
+export function normalizeComplaintCategory(raw?: string | null): ComplaintCategoryType {
+  const val = String(raw || '').trim().toLowerCase();
+  if (!val) return 'Kualitas';
+  if (
+    val === 'keamanan' ||
+    val.includes('keamanan') ||
+    val.includes('iritasi') ||
+    val.includes('efek samping') ||
+    val.includes('ktd') ||
+    val.includes('kontaminasi')
+  ) {
+    return 'Keamanan';
+  }
+  if (
+    val === 'kuantitas' ||
+    val.includes('kuantitas') ||
+    val.includes('volume') ||
+    val.includes('bobot') ||
+    val.includes('netto') ||
+    val.includes('jumlah') ||
+    val.includes('qty')
+  ) {
+    return 'Kuantitas';
+  }
+  return 'Kualitas';
+}
+
+const COMPLAINT_MONTHS_SHORT = [
+  'Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun',
+  'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des',
+];
+
+export const COMPLAINT_MONTH_OPTIONS = [
+  { value: '01', label: 'Januari' },
+  { value: '02', label: 'Februari' },
+  { value: '03', label: 'Maret' },
+  { value: '04', label: 'April' },
+  { value: '05', label: 'Mei' },
+  { value: '06', label: 'Juni' },
+  { value: '07', label: 'Juli' },
+  { value: '08', label: 'Agustus' },
+  { value: '09', label: 'September' },
+  { value: '10', label: 'Oktober' },
+  { value: '11', label: 'November' },
+  { value: '12', label: 'Desember' },
+] as const;
+
+export function toMonthDayString(dateInput?: string | null): string {
+  if (!dateInput) return '';
+  const trimmed = dateInput.trim();
+  if (!trimmed || trimmed === '-') return '';
+
+  const isoFull = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (isoFull) {
+    return `${isoFull[2]}-${isoFull[3]}`;
+  }
+
+  const mmdd = trimmed.match(/^(\d{2})-(\d{2})$/);
+  if (mmdd) {
+    return `${mmdd[1]}-${mmdd[2]}`;
+  }
+
+  if (/^\d{2}-$/.test(trimmed) || /^-\d{2}$/.test(trimmed)) {
+    return trimmed;
+  }
+
+  return trimmed;
+}
+
+export function formatComplaintExpiredDate(dateInput?: string | null): string {
+  if (!dateInput) return '-';
+  const trimmed = dateInput.trim();
+  if (!trimmed || trimmed === '-') return '-';
+
+  const isoFull = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (isoFull) {
+    const monthIdx = parseInt(isoFull[2], 10) - 1;
+    const day = isoFull[3];
+    if (monthIdx >= 0 && monthIdx < 12) {
+      return `${day} ${COMPLAINT_MONTHS_SHORT[monthIdx]}`;
+    }
+  }
+
+  const mmdd = trimmed.match(/^(\d{2})-(\d{2})$/);
+  if (mmdd) {
+    const monthIdx = parseInt(mmdd[1], 10) - 1;
+    const day = mmdd[2];
+    if (monthIdx >= 0 && monthIdx < 12) {
+      return `${day} ${COMPLAINT_MONTHS_SHORT[monthIdx]}`;
+    }
+  }
+
+  const monthOnly = trimmed.match(/^(\d{2})-$/);
+  if (monthOnly) {
+    const monthIdx = parseInt(monthOnly[1], 10) - 1;
+    if (monthIdx >= 0 && monthIdx < 12) {
+      return COMPLAINT_MONTHS_SHORT[monthIdx];
+    }
+  }
+
+  const dayOnly = trimmed.match(/^-(\d{2})$/);
+  if (dayOnly) {
+    return `Tgl ${dayOnly[1]}`;
+  }
+
+  const ddMmmYyyy = trimmed.match(/^(\d{1,2}\s+[A-Za-z]{3,9})\s+\d{4}$/);
+  if (ddMmmYyyy) {
+    return ddMmmYyyy[1];
+  }
+
+  return trimmed;
+}
 
 export const TEN_STEP_DEFINITIONS: ReadonlyArray<{
   step: number;
@@ -468,48 +607,55 @@ export const TEN_STEP_DEFINITIONS: ReadonlyArray<{
   },
   {
     step: 4,
+    key: 'INITIAL_ANALYSIS',
+    title: 'Analisa Awal Keluhan',
+    actor: 'QA / QC',
+    description: 'Analisa awal dugaan penyebab keluhan, cek retained/batch, dan arah investigasi setelah containment.',
+  },
+  {
+    step: 5,
     key: 'INVESTIGATION_ASSIGNMENT',
     title: 'Investigation Assignment',
     actor: 'QA',
     description: 'Pemberian multi-tugas investigasi kepada departemen terkait.',
   },
   {
-    step: 5,
+    step: 6,
     key: 'INVESTIGATION_SUBMISSION',
     title: 'Investigation Submission',
     actor: 'Departemen Terkait',
     description: 'Pengisian hasil pemeriksaan masing-masing departemen dan unggah bukti.',
   },
   {
-    step: 6,
+    step: 7,
     key: 'QA_INVESTIGATION_REVIEW',
     title: 'QA Investigation Review',
     actor: 'QA',
     description: 'Evaluasi bukti dan persetujuan atau pengembalian hasil investigasi.',
   },
   {
-    step: 7,
+    step: 8,
     key: 'ROOT_CAUSE_CAPA',
     title: 'Root Cause & CAPA',
     actor: 'QA & Dept Terkait',
     description: 'RCA bertingkat (Fishbone 5M, investigasi penyebab, Why dinamis) & rencana CAPA.',
   },
   {
-    step: 8,
+    step: 9,
     key: 'CAPA_IMPLEMENTATION',
     title: 'CAPA Implementation',
     actor: 'PIC Departemen',
     description: 'Pelaksanaan tindakan CAPA sesuai PIC dan target waktu.',
   },
   {
-    step: 9,
+    step: 10,
     key: 'EFFECTIVENESS_VERIFICATION',
     title: 'Effectiveness Verification',
     actor: 'QA',
     description: 'Evaluasi efektivitas tindakan berdasarkan kriteria keberhasilan.',
   },
   {
-    step: 10,
+    step: 11,
     key: 'CUSTOMER_RESPONSE_CLOSURE',
     title: 'Customer Response & Closure',
     actor: 'QA / QM & CS',
@@ -610,6 +756,12 @@ export function createDefaultInvestigation(
       coordinationNotes: '',
       warehouseHoldExecuted: false,
     },
+    initialAnalysis: {
+      suspectedOrigin: 'BELUM_DIKETAHUI',
+      preliminaryAnalysis: '',
+      retainedSampleCheckSummary: '',
+      recommendedInvestigationScope: '',
+    },
     investigationTasks: [],
     effectivenessVerification: {
       criteria: '',
@@ -631,7 +783,7 @@ export function createDefaultInvestigation(
     rootCauseFiveWhys: {
       method: '5_WHYS',
       category: 'METHOD',
-      problemStatement: `Keluhan pada produk ${productName} (Batch ${batchNumber})`,
+      problemStatement: `Keluhan pada produk ${productName}${batchNumber && batchNumber !== '-' ? ` (Batch ${batchNumber})` : ''}`,
       why1: '',
       why2: '',
       why3: '',

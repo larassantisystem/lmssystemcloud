@@ -17,12 +17,14 @@ import {
   COMPLAINT_CHANNEL_LABELS,
   COMPLAINT_CUSTOMER_TYPE_LABELS,
   COMPLAINT_EVIDENCE_ROLE_LABELS,
+  COMPLAINT_MONTH_OPTIONS,
   ComplaintBatchItem,
   ComplaintChannel,
   ComplaintCustomerType,
   ComplaintEvidenceFile,
   ComplaintEvidenceRole,
   QualityComplaintRecord,
+  toMonthDayString,
 } from '../../types/complaintTypes';
 import { BatchContextLookupItem, complaintService } from '../../services/complaintService';
 import { googleDriveService } from '../../../../core/google/googleDriveService';
@@ -59,11 +61,7 @@ const EVIDENCE_UPLOAD_ROLES: Array<{
 const createEmptyBatchRow = (): ComplaintBatchItem => ({
   id: `b-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
   batchNumber: '',
-  productionDate: '',
   expiredDate: '',
-  quantityComplained: 1,
-  unit: 'Pcs',
-  quantityDistributed: undefined,
 });
 
 export const ComplaintCreateModal: React.FC<ComplaintCreateModalProps> = ({
@@ -161,9 +159,7 @@ export const ComplaintCreateModal: React.FC<ComplaintCreateModalProps> = ({
 
   if (!isOpen) return null;
 
-  const isAdverseCategory =
-    complaintCategory.toLowerCase().includes('iritasi') ||
-    complaintCategory.toLowerCase().includes('efek samping');
+  const isAdverseCategory = complaintCategory === 'Keamanan';
 
   const handleProductSelect = (selectedIdOrName: string) => {
     const match = products.find(
@@ -197,9 +193,8 @@ export const ComplaintCreateModal: React.FC<ComplaintCreateModalProps> = ({
   const handleSelectBatchContext = (rowId: string, ctx: BatchContextLookupItem) => {
     updateBatchRow(rowId, {
       batchNumber: ctx.batchNumber,
-      productionDate: ctx.mixingDate ? String(ctx.mixingDate).slice(0, 10) : undefined,
       expiredDate: ctx.retainedSample?.expiryDate
-        ? String(ctx.retainedSample.expiryDate).slice(0, 10)
+        ? toMonthDayString(String(ctx.retainedSample.expiryDate))
         : undefined,
       linkedIpcNo: ctx.ipcNo,
       linkedIpcStatus: ctx.ipcStatus,
@@ -249,25 +244,30 @@ export const ComplaintCreateModal: React.FC<ComplaintCreateModalProps> = ({
       return;
     }
 
-    const validBatches = affectedBatches.filter((b) => b.batchNumber.trim().length > 0);
-    if (!productName.trim() || validBatches.length === 0 || !complaintDescription.trim()) {
-      setActiveTab('product');
-      setErrorMsg('Nama produk, minimal 1 nomor batch, dan uraian keluhan pada Tab 2 wajib diisi.');
-      return;
-    }
+    const normalizedBatches = affectedBatches
+      .map((b) => ({
+        ...b,
+        batchNumber: (b.batchNumber || '').trim(),
+        expiredDate: toMonthDayString(b.expiredDate) || undefined,
+      }))
+      .filter((b) => Boolean(b.batchNumber || b.expiredDate));
 
-    if (isAdverseCategory && !symptoms.trim()) {
+    if (!productName.trim() || !complaintDescription.trim()) {
       setActiveTab('product');
-      setErrorMsg('Untuk kategori Efek Samping (KTD), gejala klinis wajib diisi.');
+      setErrorMsg('Nama produk dan uraian keluhan pada Tab 2 wajib diisi.');
       return;
     }
 
     setSubmitting(true);
     try {
       setSubmitStageText('Menyimpan registrasi keluhan (Step 1)...');
-      const contexts = validBatches
+      const contexts = normalizedBatches
         .map((b) => matchedBatchContexts[b.id])
         .filter(Boolean);
+
+      const hasAdverseDetails =
+        isAdverseCategory &&
+        Boolean(symptoms.trim() || onsetDuration.trim() || medicalAttentionRequired);
 
       const created = await complaintService.createComplaint(
         {
@@ -281,17 +281,17 @@ export const ComplaintCreateModal: React.FC<ComplaintCreateModalProps> = ({
           productId,
           productCode,
           productName,
-          affectedBatches: validBatches,
+          affectedBatches: normalizedBatches,
           complaintCategory,
           complaintDescription,
           physicalSampleReceived,
           physicalSampleReceivedDate: physicalSampleReceived ? physicalSampleReceivedDate : undefined,
           physicalSampleCondition: physicalSampleReceived ? physicalSampleCondition : undefined,
           batchContexts: contexts,
-          adverseEvent: isAdverseCategory
+          adverseEvent: hasAdverseDetails
             ? {
-                symptoms,
-                onsetDuration: onsetDuration || '-',
+                symptoms: symptoms.trim(),
+                onsetDuration: onsetDuration.trim() || '-',
                 medicalAttentionRequired,
                 bpomCosmetovigilanceRequired,
               }
@@ -360,11 +360,7 @@ export const ComplaintCreateModal: React.FC<ComplaintCreateModalProps> = ({
   };
 
   const tab1Ready = Boolean(customerName.trim() && contactPerson.trim());
-  const tab2Ready = Boolean(
-    productName.trim() &&
-      affectedBatches.some((b) => b.batchNumber.trim()) &&
-      complaintDescription.trim()
-  );
+  const tab2Ready = Boolean(productName.trim() && complaintDescription.trim());
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[2px] flex items-center justify-center p-4 overflow-y-auto">
@@ -413,7 +409,7 @@ export const ComplaintCreateModal: React.FC<ComplaintCreateModalProps> = ({
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              <span>2. Informasi Produk ({affectedBatches.length} Batch)</span>
+              <span>2. Informasi Produk</span>
               {tab2Ready && <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />}
             </button>
             <button
@@ -595,15 +591,15 @@ export const ComplaintCreateModal: React.FC<ComplaintCreateModalProps> = ({
                 </div>
               </div>
 
-              {/* Multi-batch container */}
+              {/* Multi-batch container (Batch & Expired Date opsional) */}
               <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
                 <div className="flex items-center justify-between gap-2">
                   <div>
                     <div className="text-xs font-bold text-slate-900">
-                      Daftar Batch Terdampak ({affectedBatches.length} Batch)
+                      Informasi Batch &amp; Expired Date (Opsional)
                     </div>
                     <p className="text-[11px] text-slate-500">
-                      Satu keluhan dapat menampung lebih dari satu nomor batch beserta kuantitas & tanggal masing-masing.
+                      Isi nomor batch dan/atau expired date (bulan &amp; tanggal) jika tersedia; keduanya tidak wajib diisi.
                     </p>
                   </div>
                   <button
@@ -618,7 +614,7 @@ export const ComplaintCreateModal: React.FC<ComplaintCreateModalProps> = ({
 
                 <div className="space-y-3">
                   {affectedBatches.map((batchRow, idx) => {
-                    const q = batchRow.batchNumber.trim().toLowerCase();
+                    const q = (batchRow.batchNumber || '').trim().toLowerCase();
                     const suggestions = batchOptions
                       .filter((opt) =>
                         !q
@@ -627,6 +623,17 @@ export const ComplaintCreateModal: React.FC<ComplaintCreateModalProps> = ({
                             opt.productName.toLowerCase().includes(q)
                       )
                       .slice(0, 6);
+
+                    const rawExp = batchRow.expiredDate || '';
+                    const expMatch = rawExp.match(/^(\d{2})?-(\d{2})?$/);
+                    const expMonth = expMatch ? expMatch[1] || '' : '';
+                    const expDay = expMatch ? expMatch[2] || '' : '';
+                    const maxDaysForMonth =
+                      expMonth === '02'
+                        ? 29
+                        : ['04', '06', '09', '11'].includes(expMonth)
+                        ? 30
+                        : 31;
 
                     return (
                       <div
@@ -651,20 +658,22 @@ export const ComplaintCreateModal: React.FC<ComplaintCreateModalProps> = ({
                           )}
                         </div>
 
-                        <div className="grid grid-cols-1 sm:grid-cols-6 gap-2.5">
-                          <div className="sm:col-span-2 relative space-y-1">
-                            <label className="text-[11px] font-medium text-slate-600 block">Batch Number *</label>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div className="relative space-y-1">
+                            <label className="text-[11px] font-medium text-slate-600 block">
+                              Batch Number (Opsional)
+                            </label>
                             <div className="relative">
                               <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
                               <input
                                 type="text"
-                                value={batchRow.batchNumber}
+                                value={batchRow.batchNumber || ''}
                                 onFocus={() => setActiveBatchSuggestRowId(batchRow.id)}
                                 onChange={(e) => {
                                   updateBatchRow(batchRow.id, { batchNumber: e.target.value });
                                   setActiveBatchSuggestRowId(batchRow.id);
                                 }}
-                                placeholder="No. Batch"
+                                placeholder="No. Batch (jika ada)"
                                 className="w-full pl-8 pr-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900"
                               />
                             </div>
@@ -700,63 +709,66 @@ export const ComplaintCreateModal: React.FC<ComplaintCreateModalProps> = ({
                           </div>
 
                           <div className="space-y-1">
-                            <label className="text-[11px] font-medium text-slate-600 block">Production Date</label>
-                            <input
-                              type="date"
-                              value={batchRow.productionDate || ''}
-                              onChange={(e) => updateBatchRow(batchRow.id, { productionDate: e.target.value })}
-                              className="w-full px-2 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-lg"
-                            />
-                          </div>
-
-                          <div className="space-y-1">
-                            <label className="text-[11px] font-medium text-slate-600 block">Expired Date</label>
-                            <input
-                              type="date"
-                              value={batchRow.expiredDate || ''}
-                              onChange={(e) => updateBatchRow(batchRow.id, { expiredDate: e.target.value })}
-                              className="w-full px-2 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-lg"
-                            />
-                          </div>
-
-                          <div className="space-y-1">
-                            <label className="text-[11px] font-medium text-slate-600 block">Qty Keluhan *</label>
-                            <div className="flex items-center gap-1">
-                              <input
-                                type="number"
-                                min={1}
-                                value={batchRow.quantityComplained}
-                                onChange={(e) =>
+                            <label className="text-[11px] font-medium text-slate-600 block">
+                              Expired Date — Bulan &amp; Tanggal (Opsional)
+                            </label>
+                            <div className="grid grid-cols-2 gap-2">
+                              <select
+                                value={expMonth}
+                                onChange={(e) => {
+                                  const nextMonth = e.target.value;
+                                  if (!nextMonth && !expDay) {
+                                    updateBatchRow(batchRow.id, { expiredDate: '' });
+                                    return;
+                                  }
+                                  const nextMax =
+                                    nextMonth === '02'
+                                      ? 29
+                                      : ['04', '06', '09', '11'].includes(nextMonth)
+                                      ? 30
+                                      : 31;
+                                  const clampedDay =
+                                    expDay && parseInt(expDay, 10) > nextMax
+                                      ? String(nextMax).padStart(2, '0')
+                                      : expDay;
                                   updateBatchRow(batchRow.id, {
-                                    quantityComplained: Math.max(1, Number(e.target.value) || 1),
-                                  })
-                                }
-                                className="w-16 px-2 py-1.5 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded-lg"
-                              />
-                              <input
-                                type="text"
-                                value={batchRow.unit}
-                                onChange={(e) => updateBatchRow(batchRow.id, { unit: e.target.value })}
-                                className="w-14 px-2 py-1.5 text-xs bg-white border border-slate-200 rounded-lg"
-                                title="Satuan"
-                              />
-                            </div>
-                          </div>
+                                    expiredDate: `${nextMonth}-${clampedDay}`,
+                                  });
+                                }}
+                                className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900"
+                              >
+                                <option value="">-- Bulan --</option>
+                                {COMPLAINT_MONTH_OPTIONS.map((m) => (
+                                  <option key={m.value} value={m.value}>
+                                    {m.label}
+                                  </option>
+                                ))}
+                              </select>
 
-                          <div className="space-y-1">
-                            <label className="text-[11px] font-medium text-slate-600 block">Qty Terdistribusi</label>
-                            <input
-                              type="number"
-                              min={0}
-                              placeholder="Opsional"
-                              value={batchRow.quantityDistributed ?? ''}
-                              onChange={(e) =>
-                                updateBatchRow(batchRow.id, {
-                                  quantityDistributed: e.target.value === '' ? undefined : Math.max(0, Number(e.target.value)),
-                                })
-                              }
-                              className="w-full px-2 py-1.5 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded-lg"
-                            />
+                              <select
+                                value={expDay}
+                                onChange={(e) => {
+                                  const nextDay = e.target.value;
+                                  if (!expMonth && !nextDay) {
+                                    updateBatchRow(batchRow.id, { expiredDate: '' });
+                                    return;
+                                  }
+                                  updateBatchRow(batchRow.id, {
+                                    expiredDate: `${expMonth}-${nextDay}`,
+                                  });
+                                }}
+                                className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900"
+                              >
+                                <option value="">-- Tanggal --</option>
+                                {Array.from({ length: maxDaysForMonth }, (_, i) =>
+                                  String(i + 1).padStart(2, '0')
+                                ).map((d) => (
+                                  <option key={d} value={d}>
+                                    {d}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
                           </div>
                         </div>
                       </div>
@@ -783,11 +795,11 @@ export const ComplaintCreateModal: React.FC<ComplaintCreateModalProps> = ({
               {isAdverseCategory && (
                 <div className="p-4 rounded-xl bg-red-50 border border-red-200 space-y-3">
                   <div className="text-xs font-bold text-red-900">
-                    Detail Kejadian Tidak Diinginkan (Cosmetovigilance / KTD CPKB)
+                    Detail Kejadian Tidak Diinginkan / Keamanan (Opsional — isi jika terkait KTD CPKB)
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div className="space-y-1">
-                      <label className="text-xs font-medium text-red-900 block">Gejala Klinis *</label>
+                      <label className="text-xs font-medium text-red-900 block">Gejala Klinis (Opsional)</label>
                       <input
                         type="text"
                         value={symptoms}

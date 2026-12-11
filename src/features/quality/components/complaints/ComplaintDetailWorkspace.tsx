@@ -35,11 +35,15 @@ import {
   ComplaintValidityDecision,
   INVESTIGATION_DEPARTMENT_LABELS,
   INVESTIGATION_TASK_STATUS_LABELS,
+  INITIAL_SUSPECTED_ORIGIN_LABELS,
+  InitialSuspectedOrigin,
   InvestigationDepartment,
   InvestigationTaskItem,
   QualityComplaintRecord,
   TEN_STEP_DEFINITIONS,
+  formatComplaintExpiredDate,
   isComplaintOverdue,
+  normalizeComplaintCategory,
 } from '../../types/complaintTypes';
 import { complaintService } from '../../services/complaintService';
 import { googleDriveService } from '../../../../core/google/googleDriveService';
@@ -129,17 +133,19 @@ function getDefaultOpenStepForStatus(status: ComplaintStatus): number {
       return 2;
     case 'CONTAINMENT':
       return 3;
-    case 'INVESTIGATION':
+    case 'INITIAL_ANALYSIS':
       return 4;
+    case 'INVESTIGATION':
+      return 5;
     case 'ROOT_CAUSE_CAPA':
-      return 7;
-    case 'CAPA_IMPLEMENTATION':
       return 8;
-    case 'EFFECTIVENESS_VERIFICATION':
+    case 'CAPA_IMPLEMENTATION':
       return 9;
+    case 'EFFECTIVENESS_VERIFICATION':
+      return 10;
     case 'CLOSED':
     case 'REJECTED':
-      return 10;
+      return 11;
     default:
       return 1;
   }
@@ -482,7 +488,64 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
     }
   };
 
-  // Step 4: Assign Department Investigation Task
+  // Step 4: Analisa Awal Keluhan (setelah Containment)
+  const handleSaveInitialAnalysis = async () => {
+    const ia = inv.initialAnalysis || {
+      suspectedOrigin: 'BELUM_DIKETAHUI' as InitialSuspectedOrigin,
+      preliminaryAnalysis: '',
+      retainedSampleCheckSummary: '',
+      recommendedInvestigationScope: '',
+    };
+    if (!ia.preliminaryAnalysis.trim()) {
+      showToast('error', 'Uraian analisa awal keluhan wajib diisi.');
+      return;
+    }
+    setSavingKey('initial-analysis');
+    try {
+      const nextInv: ComplaintInvestigationData = {
+        ...inv,
+        initialAnalysis: {
+          ...ia,
+          preliminaryAnalysis: ia.preliminaryAnalysis.trim(),
+          retainedSampleCheckSummary: ia.retainedSampleCheckSummary?.trim() || '',
+          recommendedInvestigationScope: ia.recommendedInvestigationScope?.trim() || '',
+          analyzedByName: currentUser.name,
+          analyzedByNik: currentUser.nik,
+          analyzedAt: new Date().toISOString(),
+        },
+      };
+      const nextStatus: ComplaintStatus =
+        complaint.status === 'NEW_COMPLAINT' ||
+        complaint.status === 'QA_ASSESSMENT' ||
+        complaint.status === 'CONTAINMENT'
+          ? 'INITIAL_ANALYSIS'
+          : complaint.status;
+
+      const updated = await complaintService.updateComplaint(
+        complaint.id,
+        {
+          investigation: nextInv,
+          status: nextStatus,
+        },
+        {
+          actorName: currentUser.name,
+          actorNik: currentUser.nik,
+          actorDepartment: currentUser.department,
+          actionTitle: 'Step 4 — Analisa Awal Keluhan Disimpan',
+          detail: `Dugaan Awal: ${INITIAL_SUSPECTED_ORIGIN_LABELS[ia.suspectedOrigin] || ia.suspectedOrigin} · ${ia.preliminaryAnalysis.trim()}`,
+          stage: 'INITIAL_ANALYSIS',
+        }
+      );
+      onUpdated(updated);
+      showToast('success', 'Analisa Awal Keluhan (Step 4) tersimpan.', 4);
+    } catch (err: any) {
+      showToast('error', err?.message || 'Gagal menyimpan analisa awal keluhan.');
+    } finally {
+      setSavingKey(null);
+    }
+  };
+
+  // Step 5: Assign Department Investigation Task
   const handleAssignTask = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!taskTitle.trim() || !taskInstruction.trim()) {
@@ -507,7 +570,7 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
       showToast(
         'success',
         `Tugas investigasi dikirim ke ${INVESTIGATION_DEPARTMENT_LABELS[taskDept]} dengan notifikasi otomatis.`,
-        4
+        5
       );
     } catch (err: any) {
       showToast('error', err?.message || 'Gagal menugaskan investigasi.');
@@ -516,7 +579,7 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
     }
   };
 
-  // Step 5: Department Task Start / Upload Evidence / Submit
+  // Step 6: Department Task Start / Upload Evidence / Submit
   const handleTaskStartProgress = async (task: InvestigationTaskItem) => {
     setSavingKey(`task-start-${task.id}`);
     try {
@@ -529,7 +592,7 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
         currentUser
       );
       onUpdated(updated);
-      showToast('success', `Tugas ${task.departmentLabel} ditandai sedang dikerjakan.`, 5);
+      showToast('success', `Tugas ${task.departmentLabel} ditandai sedang dikerjakan.`, 6);
     } catch (err: any) {
       showToast('error', err?.message || 'Gagal memperbarui status tugas.');
     } finally {
@@ -592,12 +655,12 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
           submittedByNik: currentUser.nik,
           submittedAt: new Date().toISOString(),
         },
-        `Step 5 — Hasil Investigasi Dikirim (${task.departmentLabel})`,
+        `Step 6 — Hasil Investigasi Dikirim (${task.departmentLabel})`,
         `${currentUser.name} mengirim hasil "${task.title}" untuk Review QA.`,
         currentUser
       );
       onUpdated(updated);
-      showToast('success', `Hasil investigasi ${task.departmentLabel} dikirim untuk evaluasi QA (Step 6).`, 5);
+      showToast('success', `Hasil investigasi ${task.departmentLabel} dikirim untuk evaluasi QA (Step 7).`, 6);
     } catch (err: any) {
       showToast('error', err?.message || 'Gagal mengirim hasil investigasi.');
     } finally {
@@ -605,7 +668,7 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
     }
   };
 
-  // Step 6: QA Investigation Review (Approve or Return)
+  // Step 7: QA Investigation Review (Approve or Return)
   const handleQaReviewTask = async (
     task: InvestigationTaskItem,
     decision: 'APPROVED' | 'RETURNED'
@@ -628,8 +691,8 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
           revisionCount: decision === 'RETURNED' ? (task.revisionCount || 0) + 1 : task.revisionCount || 0,
         },
         decision === 'APPROVED'
-          ? `Step 6 — Hasil Investigasi Disetujui QA (${task.departmentLabel})`
-          : `Step 6 — Hasil Investigasi Dikembalikan QA (${task.departmentLabel})`,
+          ? `Step 7 — Hasil Investigasi Disetujui QA (${task.departmentLabel})`
+          : `Step 7 — Hasil Investigasi Dikembalikan QA (${task.departmentLabel})`,
         decision === 'APPROVED'
           ? `QA menyetujui tugas "${task.title}". ${note ? `Catatan: ${note}` : ''}`
           : `QA mengembalikan tugas "${task.title}" untuk revisi: "${note}".`,
@@ -641,7 +704,7 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
         decision === 'APPROVED'
           ? `Hasil investigasi ${task.departmentLabel} disetujui.`
           : `Hasil investigasi dikembalikan ke ${task.departmentLabel} dengan notifikasi revisi.`,
-        6
+        7
       );
     } catch (err: any) {
       showToast('error', err?.message || 'Gagal menyimpan review QA.');
@@ -742,6 +805,7 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
         (complaint.status === 'NEW_COMPLAINT' ||
           complaint.status === 'QA_ASSESSMENT' ||
           complaint.status === 'CONTAINMENT' ||
+          complaint.status === 'INITIAL_ANALYSIS' ||
           complaint.status === 'INVESTIGATION')
           ? 'ROOT_CAUSE_CAPA'
           : complaint.status;
@@ -756,7 +820,7 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
           actorName: currentUser.name,
           actorNik: currentUser.nik,
           actorDepartment: currentUser.department,
-          actionTitle: 'Step 7 — Analisa RCA Bertingkat Disimpan',
+          actionTitle: 'Step 8 — Analisa RCA Bertingkat Disimpan',
           detail:
             currentSummary ||
             `Tahap Fishbone & Investigasi (${hyps.length} faktor, ${hyps.filter((h) => h.status === 'SELECTED').length} terpilih)`,
@@ -764,7 +828,7 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
         }
       );
       onUpdated(updated);
-      showToast('success', 'Analisa RCA Bertingkat (Step 7) tersimpan.', 7);
+      showToast('success', 'Analisa RCA Bertingkat (Step 8) tersimpan.', 8);
     } catch (err: any) {
       showToast('error', err?.message || 'Gagal menyimpan akar penyebab.');
     } finally {
@@ -772,7 +836,7 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
     }
   };
 
-  // Step 9: Effectiveness Verification
+  // Step 10: Effectiveness Verification
   const handleSaveEffectiveness = async () => {
     const eff = inv.effectivenessVerification;
     if (!eff.criteria.trim()) {
@@ -803,13 +867,13 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
           actorName: currentUser.name,
           actorNik: currentUser.nik,
           actorDepartment: currentUser.department,
-          actionTitle: 'Step 9 — Evaluasi Efektivitas QA Disimpan',
+          actionTitle: 'Step 10 — Evaluasi Efektivitas QA Disimpan',
           detail: `Kesimpulan: ${eff.isEffective === true ? 'EFEKTIF' : eff.isEffective === false ? 'BELUM EFEKTIF' : 'Evaluasi berjalan'} · ${eff.evaluationResult || '-'}`,
           stage: 'EFFECTIVENESS',
         }
       );
       onUpdated(updated);
-      showToast('success', 'Evaluasi efektivitas (Step 9) tersimpan.', 9);
+      showToast('success', 'Evaluasi efektivitas (Step 10) tersimpan.', 10);
     } catch (err: any) {
       showToast('error', err?.message || 'Gagal menyimpan evaluasi efektivitas.');
     } finally {
@@ -817,7 +881,7 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
     }
   };
 
-  // Step 10: PDF Exports
+  // Step 11: PDF Exports
   const handleExportInvestigationPdf = async (archiveToDrive = false) => {
     setPdfBusyKey(archiveToDrive ? 'pdf-cpkb-archive' : 'pdf-cpkb');
     try {
@@ -843,14 +907,14 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
             }
           );
           onUpdated(updated);
-          showToast('success', 'Laporan Investigasi CPKB diunduh & diarsipkan ke Google Drive.', 10);
+          showToast('success', 'Laporan Investigasi CPKB diunduh & diarsipkan ke Google Drive.', 11);
           return;
         }
         if (res.queued) {
           showToast(
             'success',
             'PDF terunduh. Koneksi Google Drive terputus sehingga pengarsipan masuk ke antrean otomatis.',
-            10
+            11
           );
           return;
         }
@@ -907,14 +971,14 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
             }
           );
           onUpdated(updated);
-          showToast('success', 'Surat Tanggapan Pelanggan diunduh & diarsipkan ke Google Drive.', 10);
+          showToast('success', 'Surat Tanggapan Pelanggan diunduh & diarsipkan ke Google Drive.', 11);
           return;
         }
         if (res.queued) {
           showToast(
             'success',
             'PDF terunduh. Koneksi Google Drive terputus sehingga pengarsipan masuk ke antrean otomatis.',
-            10
+            11
           );
           return;
         }
@@ -929,7 +993,7 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
     }
   };
 
-  // Step 10: Save Customer Response Draft / Final Closure
+  // Step 11: Save Customer Response Draft / Final Closure
   const handleSaveCustomerResponse = async (closeCase: boolean, rejectCase = false) => {
     if (closeCase && !rejectCase) {
       if (validityDecision === 'PENDING' || customerResolution === 'PENDING') {
@@ -946,9 +1010,9 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
       if (inv.effectivenessVerification.isEffective !== true) {
         showToast(
           'error',
-          'Step 9 (Effectiveness Verification) harus berstatus EFEKTIF sebelum menutup kasus.'
+          'Step 10 (Effectiveness Verification) harus berstatus EFEKTIF sebelum menutup kasus.'
         );
-        setExpandedStep(9);
+        setExpandedStep(10);
         return;
       }
     }
@@ -990,10 +1054,10 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
           actorNik: currentUser.nik,
           actorDepartment: currentUser.department,
           actionTitle: rejectCase
-            ? 'Step 10 — Kasus Ditutup (Tidak Valid / Rejected)'
+            ? 'Step 11 — Kasus Ditutup (Tidak Valid / Rejected)'
             : closeCase
-            ? 'Step 10 — Persetujuan Akhir & Penutupan Kasus (CLOSED)'
-            : 'Step 10 — Draf Tanggapan Pelanggan Disimpan',
+            ? 'Step 11 — Persetujuan Akhir & Penutupan Kasus (CLOSED)'
+            : 'Step 11 — Draf Tanggapan Pelanggan Disimpan',
           detail: `Validitas: ${COMPLAINT_VALIDITY_LABELS[validityDecision]} · Resolusi: ${COMPLAINT_RESOLUTION_LABELS[customerResolution]}.`,
           stage: 'CLOSURE',
         }
@@ -1007,21 +1071,21 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
           : rejectCase
           ? `Kasus ${complaint.complaintNumber} ditandai Tidak Valid / Ditutup.`
           : 'Tanggapan pelanggan tersimpan.',
-        10
+        11
       );
     } catch (err: any) {
-      showToast('error', err?.message || 'Gagal menyimpan Step 10.');
+      showToast('error', err?.message || 'Gagal menyimpan Step 11.');
     } finally {
       setSavingKey(null);
     }
   };
 
-  // Compute brief per-step status summary text shown on the 10-step list header
+  // Compute brief per-step status summary text shown on the 11-step list header
   const getStepSummaryLabel = (stepNum: number): { text: string; tone: 'emerald' | 'amber' | 'red' | 'slate' } => {
     switch (stepNum) {
       case 1:
         return {
-          text: `${complaint.affectedBatches.length} Batch · ${complaint.evidenceFiles.length} Bukti`,
+          text: `${complaint.affectedBatches.length > 0 ? `${complaint.affectedBatches.length} Batch · ` : ''}${complaint.evidenceFiles.length} Bukti`,
           tone: 'emerald',
         };
       case 2:
@@ -1039,23 +1103,31 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
             }
           : { text: 'Belum Dievaluasi', tone: 'slate' };
       case 4:
+        if (inv.initialAnalysis?.analyzedAt) {
+          return { text: 'Analisa Awal Selesai', tone: 'emerald' };
+        }
+        if (inv.initialAnalysis?.preliminaryAnalysis?.trim()) {
+          return { text: 'Draf Analisa Awal', tone: 'amber' };
+        }
+        return { text: 'Menunggu Analisa Awal', tone: 'slate' };
+      case 5:
         return tasks.length > 0
           ? { text: `${tasks.length} Tugas Departemen`, tone: 'emerald' }
           : { text: 'Belum Ada Tugas', tone: 'slate' };
-      case 5:
+      case 6:
         if (tasks.length === 0) return { text: 'Menunggu Penugasan', tone: 'slate' };
         if (returnedTasksCount > 0) return { text: `${returnedTasksCount} Perlu Revisi`, tone: 'red' };
         if (approvedTasksCount + submittedTasksCount === tasks.length) {
           return { text: `${tasks.length}/${tasks.length} Terkirim`, tone: 'emerald' };
         }
         return { text: `${approvedTasksCount + submittedTasksCount}/${tasks.length} Terkirim`, tone: 'amber' };
-      case 6:
+      case 7:
         if (tasks.length === 0) return { text: 'Menunggu Tugas', tone: 'slate' };
         if (approvedTasksCount === tasks.length) return { text: `${approvedTasksCount}/${tasks.length} Disetujui QA`, tone: 'emerald' };
         if (submittedTasksCount > 0) return { text: `${submittedTasksCount} Menunggu Review QA`, tone: 'amber' };
         if (returnedTasksCount > 0) return { text: `${returnedTasksCount} Dikembalikan`, tone: 'red' };
         return { text: `${approvedTasksCount}/${tasks.length} Disetujui`, tone: 'slate' };
-      case 7: {
+      case 8: {
         const hyps = inv.rootCauseFiveWhys.fishboneHypotheses || [];
         if (inv.technicalSummary || inv.rootCauseFiveWhys.summary) {
           return { text: `RCA Selesai · ${linkedCapas.length} CAPA`, tone: 'emerald' };
@@ -1066,12 +1138,12 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
         }
         return { text: `${linkedCapas.length} CAPA`, tone: 'slate' };
       }
-      case 8:
+      case 9:
         if (linkedCapas.length === 0) return { text: 'Belum Ada CAPA', tone: 'slate' };
         return pendingCapas.length === 0
           ? { text: `${verifiedCapasCount}/${linkedCapas.length} CAPA Selesai`, tone: 'emerald' }
           : { text: `${verifiedCapasCount}/${linkedCapas.length} Terverifikasi`, tone: 'amber' };
-      case 9:
+      case 10:
         if (inv.effectivenessVerification.isEffective === true) {
           return { text: 'Efektif (Terverifikasi QA)', tone: 'emerald' };
         }
@@ -1079,7 +1151,7 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
           return { text: 'Belum Efektif', tone: 'red' };
         }
         return { text: 'Menunggu Verifikasi QA', tone: 'slate' };
-      case 10:
+      case 11:
         if (complaint.status === 'CLOSED') return { text: 'Kasus Ditutup', tone: 'emerald' };
         if (complaint.status === 'REJECTED') return { text: 'Ditutup (Tidak Valid)', tone: 'slate' };
         return { text: 'Menunggu Tanggapan & Tutup', tone: 'slate' };
@@ -1131,7 +1203,9 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
               <span>{COMPLAINT_CHANNEL_LABELS[complaint.complaintChannel]}</span>
               <span>·</span>
               <span>
-                {complaint.affectedBatches.length} Batch ({complaint.batchNumber})
+                {complaint.affectedBatches.length > 0
+                  ? `${complaint.affectedBatches.length} Batch (${complaint.batchNumber || '-'})`
+                  : 'Batch: -'}
               </span>
               <span>·</span>
               <span>Risiko: {complaint.severity}</span>
@@ -1376,34 +1450,32 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
                           <thead>
                             <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-600">
                               <th className="py-2 px-3">No. Batch</th>
-                              <th className="py-2 px-3">Tgl Produksi</th>
-                              <th className="py-2 px-3">Tgl Kedaluwarsa</th>
-                              <th className="py-2 px-3 text-right">Qty Keluhan</th>
-                              <th className="py-2 px-3 text-right">Qty Terdistribusi</th>
+                              <th className="py-2 px-3">Expired Date (Bulan &amp; Tgl)</th>
                               <th className="py-2 px-3">Ref. IPC / Retained</th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-slate-200">
-                            {complaint.affectedBatches.map((b) => (
-                              <tr key={b.id}>
-                                <td className="py-2 px-3 font-mono font-semibold text-slate-900">{b.batchNumber}</td>
-                                <td className="py-2 px-3 font-mono tabular-nums text-slate-600">
-                                  {b.productionDate ? formatDateDDMMMYYYY(b.productionDate) : '-'}
-                                </td>
-                                <td className="py-2 px-3 font-mono tabular-nums text-slate-600">
-                                  {b.expiredDate ? formatDateDDMMMYYYY(b.expiredDate) : '-'}
-                                </td>
-                                <td className="py-2 px-3 text-right font-mono tabular-nums font-medium text-slate-900">
-                                  {b.quantityComplained} {b.unit}
-                                </td>
-                                <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-600">
-                                  {b.quantityDistributed !== undefined ? `${b.quantityDistributed} ${b.unit}` : '-'}
-                                </td>
-                                <td className="py-2 px-3 text-slate-600">
-                                  {b.linkedIpcNo || '-'} {b.linkedRetainedRack ? `· Rak ${b.linkedRetainedRack}` : ''}
+                            {complaint.affectedBatches.length === 0 ? (
+                              <tr>
+                                <td className="py-2.5 px-3 text-slate-500" colSpan={3}>
+                                  Tidak ada nomor batch atau expired date dicantumkan.
                                 </td>
                               </tr>
-                            ))}
+                            ) : (
+                              complaint.affectedBatches.map((b) => (
+                                <tr key={b.id}>
+                                  <td className="py-2 px-3 font-mono font-semibold text-slate-900">
+                                    {b.batchNumber || '-'}
+                                  </td>
+                                  <td className="py-2 px-3 font-mono tabular-nums text-slate-600">
+                                    {formatComplaintExpiredDate(b.expiredDate)}
+                                  </td>
+                                  <td className="py-2 px-3 text-slate-600">
+                                    {b.linkedIpcNo || '-'} {b.linkedRetainedRack ? `· Rak ${b.linkedRetainedRack}` : ''}
+                                  </td>
+                                </tr>
+                              ))
+                            )}
                           </tbody>
                         </table>
                       </div>
@@ -1473,7 +1545,9 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
                           <label className="font-medium text-slate-700 block">Kategori Terverifikasi QA</label>
                           <select
                             disabled={!userIsAdminOrQa || isClosed}
-                            value={inv.qaAssessment.verifiedCategory || complaint.complaintCategory}
+                            value={normalizeComplaintCategory(
+                              inv.qaAssessment.verifiedCategory || complaint.complaintCategory
+                            )}
                             onChange={(e) =>
                               setInv((prev) => ({
                                 ...prev,
@@ -1789,8 +1863,148 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
                     </div>
                   )}
 
-                  {/* STEP 4: INVESTIGATION ASSIGNMENT */}
-                  {def.step === 4 && (
+                  {/* STEP 4: ANALISA AWAL KELUHAN (SETELAH CONTAINMENT) */}
+                  {def.step === 4 && (() => {
+                    const ia = inv.initialAnalysis || {
+                      suspectedOrigin: 'BELUM_DIKETAHUI' as InitialSuspectedOrigin,
+                      preliminaryAnalysis: '',
+                      retainedSampleCheckSummary: '',
+                      recommendedInvestigationScope: '',
+                    };
+                    const updateInitialAnalysis = (
+                      patch: Partial<NonNullable<ComplaintInvestigationData['initialAnalysis']>>
+                    ) => {
+                      setInv((prev) => ({
+                        ...prev,
+                        initialAnalysis: {
+                          suspectedOrigin: prev.initialAnalysis?.suspectedOrigin || 'BELUM_DIKETAHUI',
+                          preliminaryAnalysis: prev.initialAnalysis?.preliminaryAnalysis || '',
+                          retainedSampleCheckSummary: prev.initialAnalysis?.retainedSampleCheckSummary || '',
+                          recommendedInvestigationScope: prev.initialAnalysis?.recommendedInvestigationScope || '',
+                          ...prev.initialAnalysis,
+                          ...patch,
+                        },
+                      }));
+                    };
+
+                    return (
+                      <div className="space-y-4 text-xs">
+                        <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-slate-700">
+                          Diisi setelah tahap Containment (Step 03) untuk merangkum analisa awal penyebab keluhan, kondisi retained sample/catatan batch awal, serta fokus investigasi sebelum menugaskan departemen terkait.
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                          <div className="space-y-1">
+                            <label className="font-medium text-slate-700 block">
+                              Dugaan Sumber Penyebab Awal
+                            </label>
+                            <select
+                              disabled={!userIsAdminOrQa || isClosed}
+                              value={ia.suspectedOrigin}
+                              onChange={(e) =>
+                                updateInitialAnalysis({
+                                  suspectedOrigin: e.target.value as InitialSuspectedOrigin,
+                                })
+                              }
+                              className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
+                            >
+                              {(Object.keys(INITIAL_SUSPECTED_ORIGIN_LABELS) as InitialSuspectedOrigin[]).map(
+                                (originKey) => (
+                                  <option key={originKey} value={originKey}>
+                                    {INITIAL_SUSPECTED_ORIGIN_LABELS[originKey]}
+                                  </option>
+                                )
+                              )}
+                            </select>
+                          </div>
+
+                          <div className="space-y-1">
+                            <label className="font-medium text-slate-700 block">
+                              Ringkasan Cek Retained Sample / Catatan Batch (Opsional)
+                            </label>
+                            <input
+                              type="text"
+                              disabled={!userIsAdminOrQa || isClosed}
+                              value={ia.retainedSampleCheckSummary || ''}
+                              onChange={(e) =>
+                                updateInitialAnalysis({ retainedSampleCheckSummary: e.target.value })
+                              }
+                              placeholder="Mis. Retained sample normal/jernih, IPC release sesuai spesifikasi..."
+                              className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="space-y-1">
+                          <label className="font-medium text-slate-700 block">
+                            Uraian Analisa Awal Keluhan *
+                          </label>
+                          <textarea
+                            rows={3}
+                            disabled={!userIsAdminOrQa || isClosed}
+                            value={ia.preliminaryAnalysis}
+                            onChange={(e) =>
+                              updateInitialAnalysis({ preliminaryAnalysis: e.target.value })
+                            }
+                            placeholder="Tuliskan analisa awal terkait dugaan mekanisme kerusakan/keluhan, hasil telaah bukti foto/sampel, dan kesesuaian keluhan dengan data produksi awal..."
+                            className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
+                          />
+                        </div>
+
+                        <div className="space-y-1">
+                          <label className="font-medium text-slate-700 block">
+                            Rekomendasi Fokus &amp; Departemen Investigasi (Opsional)
+                          </label>
+                          <textarea
+                            rows={2}
+                            disabled={!userIsAdminOrQa || isClosed}
+                            value={ia.recommendedInvestigationScope || ''}
+                            onChange={(e) =>
+                              updateInitialAnalysis({ recommendedInvestigationScope: e.target.value })
+                            }
+                            placeholder="Mis. Perlu cek histori suhu mixing oleh Produksi & uji ulang viskositas/pH oleh QC..."
+                            className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
+                          />
+                        </div>
+
+                        {ia.analyzedByName && (
+                          <div className="text-[11px] text-slate-500">
+                            Terakhir dianalisa oleh {ia.analyzedByName} pada{' '}
+                            {formatDateDDMMMYYYY(ia.analyzedAt || '')}
+                          </div>
+                        )}
+
+                        {userIsAdminOrQa && !isClosed && (
+                          <div className="flex items-center justify-end gap-3">
+                            {lastSavedNotice?.step === 4 && savingKey !== 'initial-analysis' && (
+                              <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
+                                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                                <span>Tersimpan</span>
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              onClick={handleSaveInitialAnalysis}
+                              disabled={saving}
+                              className="px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap disabled:opacity-60 disabled:cursor-not-allowed"
+                            >
+                              {savingKey === 'initial-analysis' && (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                              )}
+                              <span>
+                                {savingKey === 'initial-analysis'
+                                  ? 'Menyimpan Analisa Awal...'
+                                  : 'Simpan Analisa Awal'}
+                              </span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+
+                  {/* STEP 5: INVESTIGATION ASSIGNMENT */}
+                  {def.step === 5 && (
                     <div className="space-y-4 text-xs">
                       <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-slate-700">
                         Satu keluhan dapat memiliki banyak tugas investigasi lintas departemen. Status setiap tugas berjalan independen dari status kasus utama dan langsung mengirim notifikasi ke departemen terkait.
@@ -1845,7 +2059,7 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
                             />
                           </div>
                           <div className="flex items-center justify-end gap-3">
-                            {lastSavedNotice?.step === 4 && savingKey !== 'assign-task' && (
+                            {lastSavedNotice?.step === 5 && savingKey !== 'assign-task' && (
                               <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
                                 <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                                 <span>Terkirim</span>
@@ -1924,12 +2138,12 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
                     </div>
                   )}
 
-                  {/* STEP 5: INVESTIGATION SUBMISSION */}
-                  {def.step === 5 && (
+                  {/* STEP 6: INVESTIGATION SUBMISSION */}
+                  {def.step === 6 && (
                     <div className="space-y-4 text-xs">
                       {tasks.length === 0 ? (
                         <div className="p-4 rounded-xl border border-dashed border-slate-200 text-center text-slate-500">
-                          Buat penugasan departemen terlebih dahulu di Step 4 (Investigation Assignment).
+                          Buat penugasan departemen terlebih dahulu di Step 5 (Investigation Assignment).
                         </div>
                       ) : (
                         <div className="space-y-3">
@@ -2064,8 +2278,8 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
                     </div>
                   )}
 
-                  {/* STEP 6: QA INVESTIGATION REVIEW */}
-                  {def.step === 6 && (
+                  {/* STEP 7: QA INVESTIGATION REVIEW */}
+                  {def.step === 7 && (
                     <div className="space-y-4 text-xs">
                       {tasks.length === 0 ? (
                         <div className="p-4 rounded-xl border border-dashed border-slate-200 text-center text-slate-500">
@@ -2179,8 +2393,8 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
                     </div>
                   )}
 
-                  {/* STEP 7: ROOT CAUSE & CAPA */}
-                  {def.step === 7 && (() => {
+                  {/* STEP 8: ROOT CAUSE & CAPA */}
+                  {def.step === 8 && (() => {
                     const currentHypotheses = inv.rootCauseFiveWhys.fishboneHypotheses || [];
                     const selectedHypothesesCount = currentHypotheses.filter(
                       (h) => h.status === 'SELECTED' && h.factorTitle.trim().length > 0
@@ -2197,13 +2411,23 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
                       productOrMaterial: `${complaint.productName}${complaint.productCode ? ` (${complaint.productCode})` : ''}`,
                       batchInfo:
                         complaint.affectedBatches
-                          .map((b) => `${b.batchNumber} (${b.quantityComplained} ${b.unit})`)
-                          .join(', ') || complaint.batchNumber,
+                          .map((b) => b.batchNumber || '')
+                          .filter(Boolean)
+                          .join(', ') ||
+                        complaint.batchNumber ||
+                        '-',
                       category:
                         inv.qaAssessment.verifiedCategory || complaint.complaintCategory,
                       severity: inv.qaAssessment.riskLevel || complaint.severity,
                       description: complaint.complaintDescription,
-                      qaAssessmentNotes: inv.qaAssessment.assessmentNotes,
+                      qaAssessmentNotes: [
+                        inv.qaAssessment.assessmentNotes,
+                        inv.initialAnalysis?.preliminaryAnalysis
+                          ? `Analisa Awal: ${inv.initialAnalysis.preliminaryAnalysis}`
+                          : '',
+                      ]
+                        .filter(Boolean)
+                        .join(' | '),
                       containmentSummary: [
                         inv.containment.containmentActionPlan,
                         inv.containment.coordinationNotes,
@@ -2475,7 +2699,7 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
 
                         {userIsAdminOrQa && !isClosed && (
                           <div className="flex items-center gap-3">
-                            {lastSavedNotice?.step === 7 && savingKey !== 'root-cause' && (
+                            {lastSavedNotice?.step === 8 && savingKey !== 'root-cause' && (
                               <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
                                 <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                                 <span>Tersimpan</span>
@@ -2503,8 +2727,8 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
                       );
                     })()}
 
-                  {/* STEP 8: CAPA IMPLEMENTATION */}
-                  {def.step === 8 && (
+                  {/* STEP 9: CAPA IMPLEMENTATION */}
+                  {def.step === 9 && (
                     <div className="space-y-4 text-xs">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="text-slate-600">
@@ -2539,7 +2763,7 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
                         <div className="p-4 text-center text-slate-500">Memuat tindakan CAPA...</div>
                       ) : linkedCapas.length === 0 ? (
                         <div className="p-4 rounded-xl border border-dashed border-slate-200 text-center text-slate-500">
-                          Belum ada tindakan CAPA terdaftar untuk keluhan ini. Buat CAPA baru di Step 7 atau klik Tambah CAPA.
+                          Belum ada tindakan CAPA terdaftar untuk keluhan ini. Buat CAPA baru di Step 8 atau klik Tambah CAPA.
                         </div>
                       ) : (
                         <div className="space-y-2.5">
@@ -2606,8 +2830,8 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
                     </div>
                   )}
 
-                  {/* STEP 9: EFFECTIVENESS VERIFICATION */}
-                  {def.step === 9 && (
+                  {/* STEP 10: EFFECTIVENESS VERIFICATION */}
+                  {def.step === 10 && (
                     <div className="space-y-4 text-xs">
                       <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between">
                         <span className="text-slate-700">
@@ -2713,7 +2937,7 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
 
                       {userIsAdminOrQa && !isClosed && (
                         <div className="flex items-center justify-end gap-3">
-                          {lastSavedNotice?.step === 9 && savingKey !== 'effectiveness' && (
+                          {lastSavedNotice?.step === 10 && savingKey !== 'effectiveness' && (
                             <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
                               <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                               <span>Tersimpan</span>
@@ -2739,8 +2963,8 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
                     </div>
                   )}
 
-                  {/* STEP 10: CUSTOMER RESPONSE & CLOSURE */}
-                  {def.step === 10 && (
+                  {/* STEP 11: CUSTOMER RESPONSE & CLOSURE */}
+                  {def.step === 11 && (
                     <div className="space-y-4 text-xs">
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                         <div className="space-y-1">
@@ -2903,7 +3127,7 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
 
                         {!isClosed && (userIsQm || userIsAdminOrQa) && (
                           <div className="flex flex-wrap items-center gap-2">
-                            {lastSavedNotice?.step === 10 && !saving && (
+                            {lastSavedNotice?.step === 11 && !saving && (
                               <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
                                 <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                                 <span>Tersimpan</span>

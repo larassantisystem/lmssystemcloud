@@ -33,6 +33,8 @@ import {
   COMPLAINT_VALIDITY_LABELS,
   COMPLAINT_RESOLUTION_LABELS,
   INVESTIGATION_TASK_STATUS_LABELS,
+  INITIAL_SUSPECTED_ORIGIN_LABELS,
+  formatComplaintExpiredDate,
 } from '../../features/quality/types/complaintTypes';
 import {
   DeviationReport,
@@ -1674,7 +1676,7 @@ export async function generateComplaintReportPdf(
     logoDataUrl,
     docNumber: 'FRM-QA-CMP-001',
     effectiveDate: formatDateDDMMMYYYY(complaint.closedAt || complaint.updatedAt || new Date().toISOString()),
-    replacesDocNumber: 'SOP-QA-014 (Rev. 03 - 10 Tahap CPKB)',
+    replacesDocNumber: 'SOP-QA-014 (Rev. 04 - 11 Tahap CPKB)',
     docTitle: 'LAPORAN PENANGANAN KELUHAN & INVESTIGASI CPKB',
     subTitle: `NO. KOMPLAIN: ${complaint.complaintNumber} • STATUS: ${COMPLAINT_STATUS_LABELS[complaint.status] || complaint.status} • RISIKO: ${complaint.severity}`,
     accentRgb: complaint.severity === 'CRITICAL' ? [185, 28, 28] : [30, 64, 175],
@@ -1735,6 +1737,34 @@ export async function generateComplaintReportPdf(
         colSpan: 3,
       },
     ],
+    [
+      { content: 'Analisa Awal Keluhan', styles: { fontStyle: 'bold', textColor: [71, 85, 105] } },
+      {
+        content: (() => {
+          const ia = complaint.investigation.initialAnalysis;
+          if (!ia || (!ia.preliminaryAnalysis?.trim() && !ia.retainedSampleCheckSummary?.trim())) {
+            return 'Belum diisi.';
+          }
+          const originLabel =
+            INITIAL_SUSPECTED_ORIGIN_LABELS[ia.suspectedOrigin] || ia.suspectedOrigin || '-';
+          const lines = [
+            `Dugaan Sumber Awal: ${originLabel}`,
+            ia.preliminaryAnalysis?.trim() ? `Analisa Awal: ${ia.preliminaryAnalysis.trim()}` : '',
+            ia.retainedSampleCheckSummary?.trim()
+              ? `Cek Retained / Batch: ${ia.retainedSampleCheckSummary.trim()}`
+              : '',
+            ia.recommendedInvestigationScope?.trim()
+              ? `Arah Investigasi: ${ia.recommendedInvestigationScope.trim()}`
+              : '',
+            ia.analyzedByName
+              ? `PIC Analisa Awal: ${ia.analyzedByName}${ia.analyzedAt ? ` (${formatDateDDMMMYYYY(ia.analyzedAt)})` : ''}`
+              : '',
+          ].filter(Boolean);
+          return lines.join('\n');
+        })(),
+        colSpan: 3,
+      },
+    ],
   ];
 
   if (qaAss?.isAdverseEvent || complaint.adverseEvent?.medicalAttentionRequired) {
@@ -1769,10 +1799,7 @@ export async function generateComplaintReportPdf(
   const batchRows = (complaint.affectedBatches || []).map((b, idx) => [
     String(idx + 1),
     b.batchNumber || '-',
-    b.productionDate ? formatDateDDMMMYYYY(b.productionDate) : '-',
-    b.expiredDate ? formatDateDDMMMYYYY(b.expiredDate) : '-',
-    `${b.quantityComplained || 0} ${b.unit || 'Pcs'}`,
-    b.quantityDistributed !== undefined ? `${b.quantityDistributed} ${b.unit || 'Pcs'}` : '-',
+    formatComplaintExpiredDate(b.expiredDate),
   ]);
 
   autoTable(doc, {
@@ -1782,20 +1809,23 @@ export async function generateComplaintReportPdf(
     styles: { fontSize: 7.1, cellPadding: 1.8, textColor: [15, 23, 42], lineColor: [203, 213, 225] },
     headStyles: { fillColor: [241, 245, 249], textColor: [15, 23, 42], fontStyle: 'bold' },
     head: [
-      [{ content: `DAFTAR BATCH PRODUK TERDAMPAK (${batchRows.length || 1} Batch)`, colSpan: 6 }],
-      ['No', 'Nomor Batch Terdampak', 'Tgl Produksi', 'Tgl Kedaluwarsa', 'Qty Keluhan', 'Qty Terdistribusi'],
+      [{ content: `DAFTAR BATCH PRODUK TERDAMPAK (${batchRows.length} Batch)`, colSpan: 3 }],
+      ['No', 'Nomor Batch Terdampak', 'Expired Date (Bulan & Tgl)'],
     ],
     body:
       batchRows.length > 0
         ? batchRows
-        : [['1', complaint.batchNumber || '-', '-', '-', `${complaint.affectedQty} ${complaint.affectedUnit}`, '-']],
+        : [
+            [
+              '1',
+              complaint.batchNumber && complaint.batchNumber !== '-' ? complaint.batchNumber : '-',
+              formatComplaintExpiredDate(complaint.expDate),
+            ],
+          ],
     columnStyles: {
-      0: { cellWidth: 9, halign: 'center' },
-      1: { cellWidth: 42, fontStyle: 'bold' },
-      2: { cellWidth: 28 },
-      3: { cellWidth: 28 },
-      4: { cellWidth: 39 },
-      5: { cellWidth: contentWidth - 146 },
+      0: { cellWidth: 12, halign: 'center' },
+      1: { cellWidth: contentWidth - 68, fontStyle: 'bold' },
+      2: { cellWidth: 56 },
     },
   });
 
@@ -2036,7 +2066,7 @@ export async function generateComplaintReportPdf(
     fileName,
     folderCategory: 'regulatory',
     parentFolderId,
-    description: `Laporan Investigasi Keluhan 10 Tahap CPKB ${complaint.complaintNumber} - ${complaint.productName}`,
+    description: `Laporan Investigasi Keluhan 11 Tahap CPKB ${complaint.complaintNumber} - ${complaint.productName}`,
     documentLabel: `Laporan Investigasi ${complaint.complaintNumber}`,
   };
 }
@@ -2089,9 +2119,7 @@ export async function generateCustomerResponsePdf(
   const batchRows = (complaint.affectedBatches || []).map((b, i) => [
     String(i + 1),
     b.batchNumber || '-',
-    b.productionDate ? formatDateDDMMMYYYY(b.productionDate) : '-',
-    b.expiredDate ? formatDateDDMMMYYYY(b.expiredDate) : '-',
-    `${b.quantityComplained || 0} ${b.unit || 'Pcs'}`,
+    formatComplaintExpiredDate(b.expiredDate),
   ]);
 
   autoTable(doc, {
@@ -2100,8 +2128,17 @@ export async function generateCustomerResponsePdf(
     theme: 'grid',
     styles: { fontSize: 8, cellPadding: 2.2 },
     headStyles: { fillColor: [241, 245, 249], textColor: [15, 23, 42], fontStyle: 'bold' },
-    head: [['No', 'Nomor Batch', 'Tgl Produksi', 'Tgl Kedaluwarsa', 'Kuantitas Keluhan']],
-    body: batchRows.length > 0 ? batchRows : [['1', complaint.batchNumber, '-', '-', `${complaint.affectedQty} ${complaint.affectedUnit}`]],
+    head: [['No', 'Nomor Batch', 'Expired Date (Bulan & Tgl)']],
+    body:
+      batchRows.length > 0
+        ? batchRows
+        : [
+            [
+              '1',
+              complaint.batchNumber && complaint.batchNumber !== '-' ? complaint.batchNumber : '-',
+              formatComplaintExpiredDate(complaint.expDate),
+            ],
+          ],
   });
 
   y = (doc as any).lastAutoTable.finalY + 6;

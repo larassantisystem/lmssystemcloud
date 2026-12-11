@@ -17,6 +17,8 @@ import {
   INVESTIGATION_DEPARTMENT_LABELS,
   createDefaultInvestigation,
   computeSlaDueAt,
+  normalizeComplaintCategory,
+  toMonthDayString,
 } from '../types/complaintTypes';
 import { deviationService } from './deviationService';
 import { ipcBulkService } from './ipcBulkService';
@@ -46,6 +48,7 @@ function normalizeStatus(rawStatus: any): ComplaintStatus {
     'NEW_COMPLAINT',
     'QA_ASSESSMENT',
     'CONTAINMENT',
+    'INITIAL_ANALYSIS',
     'INVESTIGATION',
     'ROOT_CAUSE_CAPA',
     'CAPA_IMPLEMENTATION',
@@ -65,21 +68,25 @@ function mapRowToComplaint(row: any): QualityComplaintRecord {
   const parsedInv = safeJsonParse<Partial<ComplaintInvestigationData>>(row.investigation_json, {});
   const schemaVersion = Number((parsedInv as any).schemaVersion || 1);
 
-  const affectedBatches: ComplaintBatchItem[] =
-    Array.isArray(parsedInv.affectedBatches) && parsedInv.affectedBatches.length > 0
-      ? parsedInv.affectedBatches
-      : [
-          {
-            id: `batch-fallback-${row.id}`,
-            batchNumber: row.batch_number || '-',
-            productionDate: row.mfg_date || undefined,
-            expiredDate: row.exp_date || undefined,
-            quantityComplained: Number(row.affected_qty || 1),
-            unit: row.affected_unit || 'Pcs',
-            linkedIpcNo: row.linked_ipc_ref || undefined,
-            linkedRetainedRack: row.linked_retained_id || undefined,
-          },
-        ];
+  const affectedBatches: ComplaintBatchItem[] = Array.isArray(parsedInv.affectedBatches)
+    ? parsedInv.affectedBatches.map((b) => ({
+        ...b,
+        batchNumber: b.batchNumber ? String(b.batchNumber).trim() : '',
+        expiredDate: b.expiredDate ? toMonthDayString(b.expiredDate) : undefined,
+      }))
+    : row.batch_number && row.batch_number !== '-'
+    ? [
+        {
+          id: `batch-fallback-${row.id}`,
+          batchNumber: row.batch_number,
+          expiredDate: row.exp_date ? toMonthDayString(row.exp_date) : undefined,
+          linkedIpcNo: row.linked_ipc_ref || undefined,
+          linkedRetainedRack: row.linked_retained_id || undefined,
+        },
+      ]
+    : [];
+
+  const normalizedCat = normalizeComplaintCategory(row.complaint_category);
 
   const investigation: ComplaintInvestigationData = {
     ...defaultInv,
@@ -98,12 +105,19 @@ function mapRowToComplaint(row: any): QualityComplaintRecord {
     qaAssessment: {
       ...defaultInv.qaAssessment,
       ...(parsedInv.qaAssessment || {}),
-      verifiedCategory: parsedInv.qaAssessment?.verifiedCategory || row.complaint_category || '',
+      verifiedCategory: normalizeComplaintCategory(parsedInv.qaAssessment?.verifiedCategory || normalizedCat),
       riskLevel: (parsedInv.qaAssessment?.riskLevel || row.severity || 'MAJOR') as ComplaintSeverity,
     },
     containment: {
       ...defaultInv.containment,
       ...(parsedInv.containment || {}),
+    },
+    initialAnalysis: {
+      suspectedOrigin: 'BELUM_DIKETAHUI',
+      preliminaryAnalysis: '',
+      retainedSampleCheckSummary: '',
+      recommendedInvestigationScope: '',
+      ...(parsedInv.initialAnalysis || {}),
     },
     investigationTasks: Array.isArray(parsedInv.investigationTasks) ? parsedInv.investigationTasks : [],
     effectivenessVerification: {
@@ -154,13 +168,16 @@ function mapRowToComplaint(row: any): QualityComplaintRecord {
     productId: row.product_id || undefined,
     productCode: row.product_code || undefined,
     productName: row.product_name || '-',
-    batchNumber: row.batch_number || affectedBatches.map((b) => b.batchNumber).join(', '),
+    batchNumber:
+      (row.batch_number && row.batch_number !== '-' ? row.batch_number : '') ||
+      affectedBatches.map((b) => (b.batchNumber || '').trim()).filter(Boolean).join(', ') ||
+      '-',
     affectedBatches,
-    mfgDate: row.mfg_date || affectedBatches[0]?.productionDate || undefined,
-    expDate: row.exp_date || affectedBatches[0]?.expiredDate || undefined,
-    affectedQty: Number(row.affected_qty || affectedBatches.reduce((sum, b) => sum + (Number(b.quantityComplained) || 0), 0) || 1),
-    affectedUnit: row.affected_unit || affectedBatches[0]?.unit || 'Pcs',
-    complaintCategory: row.complaint_category || 'Cacat Mutu Fisik',
+    mfgDate: undefined,
+    expDate: toMonthDayString(row.exp_date || affectedBatches.find((b) => b.expiredDate)?.expiredDate) || undefined,
+    affectedQty: 0,
+    affectedUnit: row.affected_unit || 'Pcs',
+    complaintCategory: normalizedCat,
     complaintDescription: row.complaint_description || '',
     physicalSampleReceived: investigation.physicalSampleReceived,
     physicalSampleReceivedDate: investigation.physicalSampleReceivedDate,
@@ -382,10 +399,10 @@ export const complaintService = {
     const complaintNumber = input.complaintNumber?.trim() || (await complaintService.generateNextNumber());
     const now = new Date();
 
+    const normalizedCategory = normalizeComplaintCategory(input.complaintCategory);
     const isAdverse =
-      Boolean(input.adverseEvent) ||
-      input.complaintCategory.toLowerCase().includes('iritasi') ||
-      input.complaintCategory.toLowerCase().includes('efek samping');
+      Boolean(input.adverseEvent?.symptoms?.trim()) ||
+      normalizedCategory === 'Keamanan';
 
     const sourceType: ComplaintSourceType = isAdverse
       ? 'ADVERSE_EVENT'
@@ -396,22 +413,21 @@ export const complaintService = {
     const initialSeverity: ComplaintSeverity = isAdverse ? 'CRITICAL' : 'MAJOR';
     const slaDueAt = computeSlaDueAt(initialSeverity, now);
 
-    const batches: ComplaintBatchItem[] =
-      input.affectedBatches && input.affectedBatches.length > 0
-        ? input.affectedBatches
-        : [
-            {
-              id: `batch-${Date.now()}`,
-              batchNumber: '-',
-              quantityComplained: 1,
-              unit: 'Pcs',
-            },
-          ];
+    const batches: ComplaintBatchItem[] = (input.affectedBatches || [])
+      .map((b) => ({
+        id: b.id,
+        batchNumber: (b.batchNumber || '').trim(),
+        expiredDate: toMonthDayString(b.expiredDate) || undefined,
+        linkedIpcNo: b.linkedIpcNo,
+        linkedIpcStatus: b.linkedIpcStatus,
+        linkedRetainedRack: b.linkedRetainedRack,
+        linkedRetainedStatus: b.linkedRetainedStatus,
+      }))
+      .filter((b) => Boolean(b.batchNumber || b.expiredDate));
 
     const primaryBatch = batches[0];
-    const batchSummaryStr = batches.map((b) => b.batchNumber.trim()).filter(Boolean).join(', ') || '-';
-    const totalQty = batches.reduce((acc, b) => acc + (Number(b.quantityComplained) || 0), 0) || 1;
-    const primaryUnit = primaryBatch?.unit || 'Pcs';
+    const batchSummaryStr = batches.map((b) => (b.batchNumber || '').trim()).filter(Boolean).join(', ') || '-';
+    const primaryExpStr = batches.find((b) => b.expiredDate)?.expiredDate || null;
 
     const investigation = createDefaultInvestigation(batchSummaryStr, input.productName, {
       schemaVersion: 2,
@@ -431,7 +447,7 @@ export const complaintService = {
       returnedSampleReceivedAt: input.physicalSampleReceived ? input.physicalSampleReceivedDate : undefined,
       qaAssessment: {
         infoValidated: false,
-        verifiedCategory: input.complaintCategory,
+        verifiedCategory: normalizedCategory,
         riskLevel: initialSeverity,
         isAdverseEvent: isAdverse,
         assessmentNotes: '',
@@ -472,7 +488,7 @@ export const complaintService = {
       actorNik: actor.nik,
       actorDepartment: actor.department || 'sales',
       actionTitle: 'Step 1 — Registrasi Keluhan Baru',
-      detail: `Tiket ${complaintNumber} dibuat untuk ${input.customerName} (${input.productName}, ${batches.length} batch: ${batchSummaryStr}).`,
+      detail: `Tiket ${complaintNumber} dibuat untuk ${input.customerName} (${input.productName}${batchSummaryStr !== '-' ? `, Batch: ${batchSummaryStr}` : ''}).`,
       stage: 'NEW_COMPLAINT',
     };
 
@@ -491,11 +507,11 @@ export const complaintService = {
       product_code: input.productCode || firstCtx?.productCode || null,
       product_name: input.productName.trim(),
       batch_number: batchSummaryStr,
-      mfg_date: primaryBatch?.productionDate || firstCtx?.mixingDate || null,
-      exp_date: primaryBatch?.expiredDate || firstCtx?.retainedSample?.expiryDate || null,
-      affected_qty: totalQty,
-      affected_unit: primaryUnit,
-      complaint_category: input.complaintCategory,
+      mfg_date: null,
+      exp_date: primaryExpStr,
+      affected_qty: 0,
+      affected_unit: 'Pcs',
+      complaint_category: normalizedCategory,
       complaint_description: input.complaintDescription.trim(),
       adverse_event_json: JSON.stringify(input.adverseEvent || {}),
       evidence_files_json: JSON.stringify(input.evidenceFiles || []),
@@ -635,7 +651,8 @@ export const complaintService = {
     const nextStatus: ComplaintStatus =
       complaint.status === 'NEW_COMPLAINT' ||
       complaint.status === 'QA_ASSESSMENT' ||
-      complaint.status === 'CONTAINMENT'
+      complaint.status === 'CONTAINMENT' ||
+      complaint.status === 'INITIAL_ANALYSIS'
         ? 'INVESTIGATION'
         : complaint.status;
 
@@ -705,18 +722,19 @@ export const complaintService = {
         ];
 
     for (const b of batches) {
+      const batchNo = (b.batchNumber || '').trim();
       await stockService.saveStockMovement({
         id: `hold-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
         timestamp: now,
-        materialCode: complaint.productCode || b.batchNumber,
+        materialCode: complaint.productCode || batchNo || complaint.complaintNumber,
         materialName: complaint.productName,
         materialType: 'raw',
-        lotInternalNumber: b.batchNumber,
+        lotInternalNumber: batchNo || '-',
         movementType: 'BATCH_HOLD_QUARANTINE',
         referenceNumber: complaint.complaintNumber,
-        qtyBefore: b.quantityComplained || complaint.affectedQty,
+        qtyBefore: b.quantityComplained || complaint.affectedQty || 0,
         qtyChange: 0,
-        qtyAfter: b.quantityComplained || complaint.affectedQty,
+        qtyAfter: b.quantityComplained || complaint.affectedQty || 0,
         unit: b.unit || complaint.affectedUnit || 'Pcs',
         performer: {
           name: actor.name,
@@ -726,15 +744,17 @@ export const complaintService = {
         notes: `KARANTINA / HOLD STOK BATCH akibat penanganan keluhan ${complaint.complaintNumber}. ${lotNote}`,
       });
 
-      try {
-        await supabase
-          .from('ipc_bulk_batches')
-          .update({
-            notes: `[QUARANTINE HOLD - ${complaint.complaintNumber}] ${lotNote}`,
-            updated_at: now,
-          })
-          .eq('batch_no', b.batchNumber);
-      } catch {}
+      if (batchNo && batchNo !== '-') {
+        try {
+          await supabase
+            .from('ipc_bulk_batches')
+            .update({
+              notes: `[QUARANTINE HOLD - ${complaint.complaintNumber}] ${lotNote}`,
+              updated_at: now,
+            })
+            .eq('batch_no', batchNo);
+        } catch {}
+      }
     }
 
     const nextActions = {
