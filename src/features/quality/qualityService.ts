@@ -50,6 +50,71 @@ function findMatchingQcReport(reports: QcInspectionReport[], targetId?: string |
   );
 }
 
+const syncParametersWithMasterTemplates = (
+  currentParams: QcParameterResult[] = [],
+  masterTemplates: Array<{ name: string; spec: string }>
+): { aligned: QcParameterResult[]; changed: boolean } => {
+  if (!masterTemplates || masterTemplates.length === 0) {
+    return { aligned: currentParams, changed: false };
+  }
+
+  const masterPhCount = masterTemplates.filter((t) => {
+    const tName = t.name.trim().toLowerCase();
+    return tName === 'ph' || tName.startsWith('ph ') || tName.startsWith('ph(');
+  }).length;
+  const allowPhFallback = masterPhCount <= 1;
+
+  const isParamMatch = (a: string, b: string, allowPh: boolean) => {
+    const nA = a.trim().toLowerCase();
+    const nB = b.trim().toLowerCase();
+    if (nA === nB) return true;
+    if (allowPh) {
+      const isPhA = nA === 'ph' || nA.startsWith('ph ') || nA.startsWith('ph(');
+      const isPhB = nB === 'ph' || nB.startsWith('ph ') || nB.startsWith('ph(');
+      return isPhA && isPhB;
+    }
+    return false;
+  };
+
+  const nextParams: QcParameterResult[] = masterTemplates.map((item, idx) => {
+    const matchedP =
+      currentParams.find((p) => isParamMatch(p.parameterName || '', item.name, false)) ||
+      (allowPhFallback ? currentParams.find((p) => isParamMatch(p.parameterName || '', item.name, true)) : undefined);
+    return {
+      id: matchedP?.id || `param-${Date.now()}-${idx}`,
+      parameterName: item.name,
+      specification: item.spec,
+      resultValue: matchedP?.resultValue || '',
+      isCompliant: matchedP?.isCompliant ?? true,
+      notes: matchedP?.notes || '',
+    };
+  });
+
+  const extraCurrent = currentParams.filter((p) => {
+    const pName = (p.parameterName || '').trim();
+    const inMaster = masterTemplates.some((t) => isParamMatch(pName, t.name, allowPhFallback));
+    if (inMaster) return false;
+    // Only retain extra parameters that already contain analyst measurements or notes
+    return String(p?.resultValue ?? '').trim() !== '' || String(p?.notes ?? '').trim() !== '';
+  });
+
+  const aligned = extraCurrent.length > 0 ? [...nextParams, ...extraCurrent] : nextParams;
+  const sig = (arr: QcParameterResult[]) =>
+    arr.map((p) => `${(p.parameterName || '').trim()}::${(p.specification || '').trim()}`).join('|');
+
+  return {
+    aligned,
+    changed: sig(aligned) !== sig(currentParams),
+  };
+};
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('master_materials_updated', () => {
+    lastReportsFetchTime = 0;
+    memoryReports = [];
+  });
+}
+
 export const qualityService = {
   invalidateCache: () => {
     lastReportsFetchTime = 0;
@@ -65,24 +130,7 @@ export const qualityService = {
         if (raw) {
           const parsed = JSON.parse(raw);
           if (Array.isArray(parsed) && parsed.length > 0) {
-            memoryReports = parsed.map((r: any) => {
-              const isDone = ['PASSED', 'PASSED_WITH_DEVIATION', 'REJECTED'].includes(r.status) || Boolean(r.qmSignature);
-              if (!isDone && (r.materialCode === 'B0345' || (r.materialName || '').toLowerCase().includes('aluminium chlorohidrate'))) {
-                if (Array.isArray(r.parameters)) {
-                  r.parameters = r.parameters.map((p: any) => {
-                    const pName = (p.parameterName || '').trim().toLowerCase();
-                    if (pName === 'ph' || pName.startsWith('ph ') || pName.startsWith('ph(')) {
-                      return { ...p, parameterName: 'pH', specification: '4,00 - 4,40' };
-                    }
-                    if (pName === 'density') {
-                      return { ...p, parameterName: 'Density', specification: '1.3300 - 1,3500' };
-                    }
-                    return p;
-                  });
-                }
-              }
-              return r;
-            });
+            memoryReports = parsed;
           }
         }
       } catch {}
@@ -236,6 +284,61 @@ export const qualityService = {
       }
     }
 
+    // Synchronize unfinished single report directly with latest Master Data specs
+    if (report) {
+      const isAuthorizedByQm =
+        ['PASSED', 'PASSED_WITH_DEVIATION', 'REJECTED'].includes(report.status) || Boolean(report.qmSignature);
+      if (!isAuthorizedByQm && (report.materialCode || report.materialName)) {
+        try {
+          const isPack =
+            ['packaging', 'pm', 'bahan kemas', 'packaging_material', 'bk'].includes(
+              (report.materialType || '').trim().toLowerCase()
+            ) ||
+            (report.materialType || '').toLowerCase().includes('kemas') ||
+            (report.materialType || '').toLowerCase().includes('pack');
+
+          const specRes = await fetch('/api/materials/qc-specs', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(
+              isPack
+                ? {
+                    packagingCodes: report.materialCode ? [report.materialCode] : [],
+                    packagingNames: report.materialName ? [report.materialName] : [],
+                  }
+                : {
+                    rawCodes: report.materialCode ? [report.materialCode] : [],
+                    rawNames: report.materialName ? [report.materialName] : [],
+                  }
+            ),
+          })
+            .then((r) => (r.ok ? r.json() : null))
+            .catch(() => null);
+
+          const list = isPack ? specRes?.packaging : specRes?.raw;
+          const cleanCode = (report.materialCode || '').trim().toLowerCase();
+          const cleanName = (report.materialName || '').trim().toLowerCase();
+          const matchedMat = Array.isArray(list)
+            ? (cleanCode ? list.find((m: any) => (m.code || '').trim().toLowerCase() === cleanCode) : undefined) ||
+              (cleanName ? list.find((m: any) => (m.name || '').trim().toLowerCase() === cleanName) : undefined)
+            : null;
+
+          if (matchedMat?.qcParameters && matchedMat.qcParameters.length > 0) {
+            const templates = matchedMat.qcParameters
+              .filter((p: any) => (p.name && p.name.trim()) || (p.parameterName && p.parameterName.trim()))
+              .map((p: any) => ({
+                name: (p.name || p.parameterName || 'Parameter').trim(),
+                spec: p.specification || p.acceptanceCondition || 'Sesuai Standar Spesifikasi Mutu',
+              }));
+            const { aligned, changed } = syncParametersWithMasterTemplates(report.parameters || [], templates);
+            if (changed) {
+              report.parameters = aligned;
+            }
+          }
+        } catch {}
+      }
+    }
+
     return report || null;
   },
 
@@ -258,16 +361,89 @@ export const qualityService = {
     const fetchAndSync = async (): Promise<QcInspectionReport[]> => {
     let storedReports: QcInspectionReport[] = [...memoryReports];
 
-    // Fetch master data from services and physical QC reports from Cloudflare D1
-    let [packagingMaterials, rawMaterials, grnRecords, d1QcRows] = await Promise.all([
-      packagingService.getPackagingMaterials(),
-      materialService.getMaterials(),
+    // Fetch GRN records and physical QC reports first; resolve ONLY missing master QC specs via targeted endpoint
+    const [grnRecords, d1QcRows] = await Promise.all([
       warehouseService.getGrnRecords(),
       fetch('/api/qc')
         .then((r) => (r.ok ? r.json() : { data: [] }))
         .then((j) => (Array.isArray(j?.data) ? j.data : []))
         .catch(() => []),
     ]);
+
+    // Start with local RAM cache as fallback, then overlay fresh Master QC specs for all active/unfinished GRNs (keyed strictly by code/id)
+    const packagingMap = new Map<string, any>();
+    const rawMap = new Map<string, any>();
+    const makeMatKey = (m: any) =>
+      m?.code ? `code:${String(m.code).trim().toLowerCase()}` : `id:${String(m?.id || m?.name || '').trim().toLowerCase()}`;
+    for (const pm of packagingService.getLocalPackagingMaterials()) {
+      packagingMap.set(makeMatKey(pm), pm);
+    }
+    for (const rm of materialService.getLocalMaterials()) {
+      rawMap.set(makeMatKey(rm), rm);
+    }
+
+    const rawCodesToFetch = new Set<string>();
+    const rawNamesToFetch = new Set<string>();
+    const packagingCodesToFetch = new Set<string>();
+    const packagingNamesToFetch = new Set<string>();
+
+    for (const grn of grnRecords) {
+      const st = String(grn.qcPayload?.status || grn.qcStatus || '').toUpperCase();
+      const isFinalized = ['PASSED', 'PASSED_WITH_DEVIATION', 'REJECTED', 'RELEASED', 'RELEASE_DEVIATION'].includes(st);
+      const stableId = grn.id ? (grn.id.startsWith('qc-rep-') ? grn.id : `qc-rep-${grn.id}`) : `qc-rep-${grn.grnNumber.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+      const existingMem = storedReports.find((r) => r.id === stableId || r.grnId === grn.id || r.grnNumber === grn.grnNumber);
+      // Skip master lookup only for finalized batches that already have saved parameters
+      if (isFinalized && ((existingMem?.parameters?.length || 0) > 0 || (grn.qcPayload?.parameters?.length || 0) > 0)) {
+        continue;
+      }
+
+      const isPack = ['packaging', 'pm', 'bahan kemas', 'packaging_material', 'bk'].includes((grn.materialType || '').trim().toLowerCase()) ||
+        (grn.materialType || '').toLowerCase().includes('kemas') ||
+        (grn.materialType || '').toLowerCase().includes('pack');
+
+      if (isPack) {
+        if (grn.materialCode?.trim()) packagingCodesToFetch.add(grn.materialCode.trim());
+        else if (grn.materialName?.trim()) packagingNamesToFetch.add(grn.materialName.trim());
+      } else {
+        if (grn.materialCode?.trim()) rawCodesToFetch.add(grn.materialCode.trim());
+        else if (grn.materialName?.trim()) rawNamesToFetch.add(grn.materialName.trim());
+      }
+    }
+
+    if (
+      rawCodesToFetch.size > 0 ||
+      rawNamesToFetch.size > 0 ||
+      packagingCodesToFetch.size > 0 ||
+      packagingNamesToFetch.size > 0
+    ) {
+      try {
+        const specRes = await fetch('/api/materials/qc-specs', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            rawCodes: Array.from(rawCodesToFetch),
+            rawNames: Array.from(rawNamesToFetch),
+            packagingCodes: Array.from(packagingCodesToFetch),
+            packagingNames: Array.from(packagingNamesToFetch),
+          }),
+        }).then((r) => (r.ok ? r.json() : null));
+
+        if (Array.isArray(specRes?.raw)) {
+          for (const rm of specRes.raw) {
+            rawMap.set(makeMatKey(rm), rm);
+          }
+        }
+        if (Array.isArray(specRes?.packaging)) {
+          for (const pm of specRes.packaging) {
+            packagingMap.set(makeMatKey(pm), pm);
+          }
+        }
+      } catch (err) {
+        console.warn('[qualityService] Targeted QC spec fetch notice:', err);
+      }
+    }
+    const rawMaterials: any[] = Array.from(rawMap.values());
+    const packagingMaterials: any[] = Array.from(packagingMap.values());
     let isModified = false;
 
     // Prune orphan quarantine reports if the GRN was deleted in warehouse
@@ -289,14 +465,12 @@ export const qualityService = {
       const stableId = grn.id ? (grn.id.startsWith('qc-rep-') ? grn.id : `qc-rep-${grn.id}`) : `qc-rep-${grn.grnNumber.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
       const existingReport = storedReports.find((r) => r.id === stableId || r.grnId === grn.id || r.grnNumber === grn.grnNumber || (grn.internalLotNumber && r.lotInternalNumber === grn.internalLotNumber));
 
-      const matchedD1 = d1QcRows.find((d: any) =>
-        d.id === stableId ||
-        d.id === grn.id ||
-        d.id === `qc-rep-${grn.id}` ||
-        d.grn_id === grn.id ||
-        d.grn_number === grn.grnNumber ||
-        (grn.internalLotNumber && d.lot_internal_number === grn.internalLotNumber)
-      );
+      const matchedD1 =
+        d1QcRows.find((d: any) => d.id === stableId) ||
+        d1QcRows.find((d: any) => d.id === grn.id || d.id === `qc-rep-${grn.id}`) ||
+        d1QcRows.find((d: any) => d.grn_id === grn.id) ||
+        d1QcRows.find((d: any) => d.grn_number === grn.grnNumber) ||
+        (grn.internalLotNumber ? d1QcRows.find((d: any) => d.lot_internal_number === grn.internalLotNumber) : undefined);
 
       let d1Params: any[] = [];
       let d1StaffSig: any = undefined;
@@ -338,8 +512,8 @@ export const qualityService = {
         }
         if (matchedPM?.qcParameters && matchedPM.qcParameters.length > 0) {
           resolvedParams = matchedPM.qcParameters
-            .filter((p) => (p.name && p.name.trim()) || (p.parameterName && p.parameterName.trim()))
-            .map((p) => ({
+            .filter((p: any) => (p.name && p.name.trim()) || (p.parameterName && p.parameterName.trim()))
+            .map((p: any) => ({
               name: (p.name || p.parameterName || 'Parameter').trim(),
               spec: p.specification || p.acceptanceCondition || 'Sesuai Standar Spesifikasi Mutu',
             }));
@@ -354,8 +528,8 @@ export const qualityService = {
         }
         if (matchedRM?.qcParameters && matchedRM.qcParameters.length > 0) {
           resolvedParams = matchedRM.qcParameters
-            .filter((p) => (p.name && p.name.trim()) || (p.parameterName && p.parameterName.trim()))
-            .map((p) => ({
+            .filter((p: any) => (p.name && p.name.trim()) || (p.parameterName && p.parameterName.trim()))
+            .map((p: any) => ({
               name: (p.name || p.parameterName || 'Parameter').trim(),
               spec: p.specification || p.acceptanceCondition || 'Sesuai Standar Spesifikasi Mutu',
             }));
@@ -423,41 +597,9 @@ export const qualityService = {
           const currentSavedParams = (d1Params && d1Params.length > 0)
             ? d1Params
             : (grn.qcPayload?.parameters || (existingReport as any)?.parameters || []);
-          parameters = effectiveParamTemplates.map((templateItem, idx) => {
-            const matchedExisting = currentSavedParams.find((p: any) => {
-              const pName = (p.parameterName || '').trim().toLowerCase();
-              const tName = templateItem.name.trim().toLowerCase();
-              if (pName === tName) return true;
-              if ((tName === 'ph' || tName.startsWith('ph ') || tName.startsWith('ph(')) &&
-                  (pName === 'ph' || pName.startsWith('ph ') || pName.startsWith('ph('))) {
-                return true;
-              }
-              return false;
-            });
-            return {
-              id: matchedExisting?.id || `param-${Date.now()}-${idx}`,
-              parameterName: templateItem.name,
-              specification: templateItem.spec,
-              resultValue: matchedExisting?.resultValue || '',
-              isCompliant: matchedExisting?.isCompliant ?? true,
-              notes: matchedExisting?.notes || '',
-            };
-          });
-
-          // Also preserve any saved parameters that were not part of template
-          const extraSaved = currentSavedParams.filter((p: any) => {
-            const pName = (p.parameterName || '').trim().toLowerCase();
-            return !effectiveParamTemplates.some(t => {
-              const tName = t.name.trim().toLowerCase();
-              return pName === tName ||
-                ((tName === 'ph' || tName.startsWith('ph ') || tName.startsWith('ph(')) &&
-                 (pName === 'ph' || pName.startsWith('ph ') || pName.startsWith('ph(')));
-            });
-          });
-          if (extraSaved.length > 0) {
-            parameters = [...parameters, ...extraSaved];
-          }
-        } 
+          const { aligned } = syncParametersWithMasterTemplates(currentSavedParams, effectiveParamTemplates);
+          parameters = aligned;
+        }
         
         if (!retestDate && grn.materialType === 'raw') {
           retestDate = grn.retestDate || calculateAutoRetestDate('raw', grn.expiryDate, grn.receivedDate);
@@ -874,62 +1016,12 @@ export const qualityService = {
 
         if (shouldSyncMasterParams) {
           const currentParams = existingReport.parameters || [];
-          const isNameMismatch = effectiveParamTemplates.some(
-            (ep, idx) => (currentParams[idx]?.parameterName || '').trim().toLowerCase() !== ep.name.trim().toLowerCase()
+          const { aligned: combinedParams, changed } = syncParametersWithMasterTemplates(
+            currentParams,
+            effectiveParamTemplates
           );
-          const isSpecMismatch = effectiveParamTemplates.some((ep) => {
-            const cp = currentParams.find((p) => {
-              const pName = (p.parameterName || '').trim().toLowerCase();
-              const tName = ep.name.trim().toLowerCase();
-              return pName === tName ||
-                ((tName === 'ph' || tName.startsWith('ph ') || tName.startsWith('ph(')) &&
-                 (pName === 'ph' || pName.startsWith('ph ') || pName.startsWith('ph(')));
-            });
-            return !cp || !cp.specification || cp.specification === '-' || cp.specification.trim() !== ep.spec.trim();
-          });
-          const isMissingAnyMasterParam = effectiveParamTemplates.some((ep) => {
-            return !currentParams.some((p) => {
-              const pName = (p.parameterName || '').trim().toLowerCase();
-              const tName = ep.name.trim().toLowerCase();
-              return pName === tName ||
-                ((tName === 'ph' || tName.startsWith('ph ') || tName.startsWith('ph(')) &&
-                 (pName === 'ph' || pName.startsWith('ph ') || pName.startsWith('ph(')));
-            });
-          });
 
-          if (isNameMismatch || isSpecMismatch || isMissingAnyMasterParam || currentParams.length === 0) {
-            const nextParams = effectiveParamTemplates.map((item, idx) => {
-              const matchedP = currentParams.find((p) => {
-                const pName = (p.parameterName || '').trim().toLowerCase();
-                const tName = item.name.trim().toLowerCase();
-                if (pName === tName) return true;
-                if ((tName === 'ph' || tName.startsWith('ph ') || tName.startsWith('ph(')) &&
-                    (pName === 'ph' || pName.startsWith('ph ') || pName.startsWith('ph('))) {
-                  return true;
-                }
-                return false;
-              });
-              return {
-                id: matchedP?.id || `param-${Date.now()}-${idx}`,
-                parameterName: item.name,
-                specification: item.spec,
-                resultValue: matchedP?.resultValue || '',
-                isCompliant: matchedP?.isCompliant ?? true,
-                notes: matchedP?.notes || '',
-              };
-            });
-
-            // Also preserve extra parameters
-            const extraCurrent = currentParams.filter((p) => {
-              const pName = (p.parameterName || '').trim().toLowerCase();
-              return !effectiveParamTemplates.some((t) => {
-                const tName = t.name.trim().toLowerCase();
-                return pName === tName ||
-                  ((tName === 'ph' || tName.startsWith('ph ') || tName.startsWith('ph(')) &&
-                   (pName === 'ph' || pName.startsWith('ph ') || pName.startsWith('ph(')));
-              });
-            });
-            const combinedParams = extraCurrent.length > 0 ? [...nextParams, ...extraCurrent] : nextParams;
+          if (changed || currentParams.length === 0) {
             const prevSerialized = JSON.stringify(d1Params || currentParams);
             const nextSerialized = JSON.stringify(combinedParams);
 
@@ -1919,16 +2011,43 @@ export const qualityService = {
    * Manually synchronize quarantine reports with latest Master Data criteria
    */
   syncQuarantineWithMaster: async (reportId?: string): Promise<{ updatedCount: number; message: string }> => {
-    const [reports, packagingMaterials, rawMaterials] = await Promise.all([
-      qualityService.getReports(),
-      packagingService.getPackagingMaterials(),
-      materialService.getMaterials(),
-    ]);
+    const reports = await qualityService.getReports();
 
     let updatedCount = 0;
     const targetReports = reportId
       ? reports.filter((r) => r.id === reportId || r.grnNumber === reportId)
       : reports.filter((r) => r.status === 'QUARANTINE' || r.status === 'QUALITY_CONTROL_PROCESS');
+
+    const packagingMaterials: any[] = [...packagingService.getLocalPackagingMaterials()];
+    const rawMaterials: any[] = [...materialService.getLocalMaterials()];
+
+    const rawCodes: string[] = [];
+    const rawNames: string[] = [];
+    const packagingCodes: string[] = [];
+    const packagingNames: string[] = [];
+
+    for (const rep of targetReports) {
+      const isPack = ['packaging', 'pm', 'bahan kemas', 'packaging_material', 'bk'].includes((rep.materialType || '').trim().toLowerCase()) ||
+        (rep.materialType || '').toLowerCase().includes('kemas') ||
+        (rep.materialType || '').toLowerCase().includes('pack');
+      if (isPack) {
+        if (rep.materialCode) packagingCodes.push(rep.materialCode);
+        if (rep.materialName) packagingNames.push(rep.materialName);
+      } else {
+        if (rep.materialCode) rawCodes.push(rep.materialCode);
+        if (rep.materialName) rawNames.push(rep.materialName);
+      }
+    }
+
+    if (rawCodes.length || rawNames.length || packagingCodes.length || packagingNames.length) {
+      const specRes = await fetch('/api/materials/qc-specs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ rawCodes, rawNames, packagingCodes, packagingNames }),
+      }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+      if (Array.isArray(specRes?.raw)) rawMaterials.push(...specRes.raw);
+      if (Array.isArray(specRes?.packaging)) packagingMaterials.push(...specRes.packaging);
+    }
 
     for (const rep of targetReports) {
       let masterParams: Array<{ name: string; spec: string }> = [];
@@ -1949,8 +2068,8 @@ export const qualityService = {
         const pm = matchedPM;
         if (pm?.qcParameters && pm.qcParameters.length > 0) {
           masterParams = pm.qcParameters
-            .filter((p) => (p.name && p.name.trim()) || (p.parameterName && p.parameterName.trim()))
-            .map((p) => ({
+            .filter((p: any) => (p.name && p.name.trim()) || (p.parameterName && p.parameterName.trim()))
+            .map((p: any) => ({
               name: (p.name || p.parameterName || 'Parameter').trim(),
               spec: p.specification || p.acceptanceCondition || 'Sesuai Standar Spesifikasi Mutu'
             }));
@@ -1966,8 +2085,8 @@ export const qualityService = {
         const rm = matchedRM;
         if (rm?.qcParameters && rm.qcParameters.length > 0) {
           masterParams = rm.qcParameters
-            .filter((p) => (p.name && p.name.trim()) || (p.parameterName && p.parameterName.trim()))
-            .map((p) => ({
+            .filter((p: any) => (p.name && p.name.trim()) || (p.parameterName && p.parameterName.trim()))
+            .map((p: any) => ({
               name: (p.name || p.parameterName || 'Parameter').trim(),
               spec: p.specification || p.acceptanceCondition || 'Sesuai Standar Spesifikasi Mutu'
             }));

@@ -436,9 +436,9 @@ export const DeviationCreateModal: React.FC<DeviationCreateModalProps> = ({
                     onChange={(e) => setSeverity(e.target.value as DeviationSeverity)}
                     className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white font-semibold text-slate-800"
                   >
-                    <option value="MINOR">Minor (SLA 14 hari)</option>
-                    <option value="MAJOR">Mayor (SLA 7 hari)</option>
-                    <option value="CRITICAL">Kritis (SLA 3 hari)</option>
+                    <option value="MINOR">Minor (SLA 5 HK)</option>
+                    <option value="MAJOR">Mayor (SLA 3 HK)</option>
+                    <option value="CRITICAL">Kritis (SLA 1 HK)</option>
                   </select>
                 </div>
               </div>

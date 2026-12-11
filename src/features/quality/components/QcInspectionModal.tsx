@@ -193,24 +193,50 @@ export const QcInspectionModal: React.FC<QcInspectionModalProps> = ({
 
       let masterParams: Array<{ name: string; specification: string }> = [];
 
-      // 1. Direct fetch to D1 backend to get 100% fresh master parameters directly from database
+      // 1. Direct fetch to D1 backend (Code-first priority, bypassing cache) to get 100% fresh master parameters
       try {
-        const sql = isPackaging
-          ? 'SELECT qc_parameters, qc_parameters_json FROM packaging_materials WHERE code = ? COLLATE NOCASE OR name = ? COLLATE NOCASE LIMIT 1'
-          : 'SELECT qc_parameters, qc_parameters_json FROM raw_materials WHERE code = ? COLLATE NOCASE OR name = ? COLLATE NOCASE LIMIT 1';
-        const d1Res = await fetch('/api/d1/query', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ sql, params: [report.materialCode || '', report.materialName || ''] }),
-        }).then((r) => (r.ok ? r.json() : null));
+        const table = isPackaging ? 'packaging_materials' : 'raw_materials';
+        const trimmedCode = (report.materialCode || '').trim();
+        const trimmedName = (report.materialName || '').trim();
+        let row: any = null;
 
-        if (d1Res?.results?.[0]) {
-          const row = d1Res.results[0];
+        if (trimmedCode) {
+          const d1ByCode = await fetch('/api/d1/query', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              sql: `SELECT qc_parameters, qc_parameters_json FROM ${table} WHERE code = ? COLLATE NOCASE LIMIT 1`,
+              params: [trimmedCode],
+              bypassCache: true,
+            }),
+          }).then((r) => (r.ok ? r.json() : null));
+          row = d1ByCode?.results?.[0] || null;
+        }
+
+        if (!row && trimmedName) {
+          const d1ByName = await fetch('/api/d1/query', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              sql: `SELECT qc_parameters, qc_parameters_json FROM ${table} WHERE name = ? COLLATE NOCASE LIMIT 1`,
+              params: [trimmedName],
+              bypassCache: true,
+            }),
+          }).then((r) => (r.ok ? r.json() : null));
+          row = d1ByName?.results?.[0] || null;
+        }
+
+        if (row) {
+          const hasPrimaryValue =
+            row.qc_parameters !== null &&
+            row.qc_parameters !== undefined &&
+            String(row.qc_parameters).trim() !== '';
           let parsed: any[] = [];
-          try {
-            parsed = typeof row.qc_parameters === 'string' ? JSON.parse(row.qc_parameters) : (row.qc_parameters || []);
-          } catch {}
-          if (!parsed.length && row.qc_parameters_json) {
+          if (hasPrimaryValue) {
+            try {
+              parsed = typeof row.qc_parameters === 'string' ? JSON.parse(row.qc_parameters) : (row.qc_parameters || []);
+            } catch {}
+          } else if (row.qc_parameters_json) {
             try {
               parsed = typeof row.qc_parameters_json === 'string' ? JSON.parse(row.qc_parameters_json) : (row.qc_parameters_json || []);
             } catch {}
@@ -228,62 +254,89 @@ export const QcInspectionModal: React.FC<QcInspectionModalProps> = ({
         console.warn('[QcInspectionModal] Direct D1 query for master parameters failed:', d1Err);
       }
 
-      // 2. Fallback to services if not returned by direct query
+      // 2. Fallback to fresh server /api/materials/qc-specs BEFORE local RAM cache (strictly Code-first)
       if (masterParams.length === 0) {
-        if (isPackaging) {
-          const pms = await packagingService.getPackagingMaterials();
-          const matched = pms.find((pm) => {
-            const pmCode = (pm.code || '').trim().toLowerCase();
-            const pmName = (pm.name || '').trim().toLowerCase();
-            return (cleanCode && pmCode === cleanCode) ||
-                   (cleanName && (pmName === cleanName || pmName.includes(cleanName) || cleanName.includes(pmName)));
-          });
-          if (matched?.qcParameters && matched.qcParameters.length > 0) {
-            masterParams = matched.qcParameters
-              .filter((p) => (p.name && p.name.trim()) || (p.parameterName && p.parameterName.trim()))
-              .map((p) => ({
+        try {
+          const specRes = await fetch('/api/materials/qc-specs', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(
+              isPackaging
+                ? { packagingCodes: report.materialCode ? [report.materialCode] : [], packagingNames: !cleanCode && report.materialName ? [report.materialName] : [] }
+                : { rawCodes: report.materialCode ? [report.materialCode] : [], rawNames: !cleanCode && report.materialName ? [report.materialName] : [] }
+            ),
+          }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+          const list = isPackaging ? specRes?.packaging : specRes?.raw;
+          const matchedSpec = Array.isArray(list)
+            ? (cleanCode ? list.find((m: any) => (m.code || '').trim().toLowerCase() === cleanCode) : undefined) ||
+              (!cleanCode && cleanName ? list.find((m: any) => (m.name || '').trim().toLowerCase() === cleanName) : undefined)
+            : null;
+          if (matchedSpec?.qcParameters && matchedSpec.qcParameters.length > 0) {
+            masterParams = matchedSpec.qcParameters
+              .filter((p: any) => (p.name && p.name.trim()) || (p.parameterName && p.parameterName.trim()))
+              .map((p: any) => ({
                 name: (p.name || p.parameterName || 'Parameter').trim(),
                 specification: p.specification || p.acceptanceCondition || 'Sesuai Standar Spesifikasi Mutu',
               }));
           }
-        } else {
-          materialService.invalidateCache();
-          const rms = await materialService.getMaterials(true);
-          const matched = rms.find((rm) => {
-            const rmCode = (rm.code || '').trim().toLowerCase();
-            const rmName = (rm.name || '').trim().toLowerCase();
-            return (cleanCode && rmCode === cleanCode) ||
-                   (cleanName && (rmName === cleanName || rmName.includes(cleanName) || cleanName.includes(rmName)));
-          });
-          if (matched?.qcParameters && matched.qcParameters.length > 0) {
-            masterParams = matched.qcParameters
-              .filter((p) => (p.name && p.name.trim()) || (p.parameterName && p.parameterName.trim()))
-              .map((p) => ({
-                name: (p.name || p.parameterName || 'Parameter').trim(),
-                specification: p.specification || p.acceptanceCondition || 'Sesuai Standar Spesifikasi Mutu',
-              }));
-          }
+        } catch {}
+      }
+
+      // 3. Last-resort offline fallback to local RAM cache (strictly Code-first, never let same-named material shadow code)
+      if (masterParams.length === 0) {
+        const localList = isPackaging
+          ? packagingService.getLocalPackagingMaterials()
+          : materialService.getLocalMaterials();
+        const localMatched =
+          (cleanCode
+            ? localList.find((m) => (m.code || '').trim().toLowerCase() === cleanCode)
+            : undefined) ||
+          (!cleanCode && cleanName
+            ? localList.find((m) => {
+                const mName = (m.name || '').trim().toLowerCase();
+                return mName === cleanName || mName.includes(cleanName) || cleanName.includes(mName);
+              })
+            : undefined);
+        if (localMatched?.qcParameters && localMatched.qcParameters.length > 0) {
+          masterParams = localMatched.qcParameters
+            .filter((p) => (p.name && p.name.trim()) || (p.parameterName && p.parameterName.trim()))
+            .map((p) => ({
+              name: (p.name || p.parameterName || 'Parameter').trim(),
+              specification: p.specification || p.acceptanceCondition || 'Sesuai Standar Spesifikasi Mutu',
+            }));
         }
       }
 
       if (masterParams.length > 0) {
+        const masterPhCount = masterParams.filter((mp) => {
+          const mName = mp.name.trim().toLowerCase();
+          return mName === 'ph' || mName.startsWith('ph ') || mName.startsWith('ph(');
+        }).length;
+        const allowPhFallback = masterPhCount <= 1;
+
+        const isParamMatch = (a: string, b: string, allowPh: boolean) => {
+          const nA = a.trim().toLowerCase();
+          const nB = b.trim().toLowerCase();
+          if (nA === nB) return true;
+          if (allowPh) {
+            const isPhA = nA === 'ph' || nA.startsWith('ph ') || nA.startsWith('ph(');
+            const isPhB = nB === 'ph' || nB.startsWith('ph ') || nB.startsWith('ph(');
+            return isPhA && isPhB;
+          }
+          return false;
+        };
+
         setParameters((prevParams) => {
           const current = prevParams || [];
           let hasChanges = false;
 
           const updated = masterParams.map((mp, idx) => {
-            const existing = current.find((p) => {
-              const pName = (p.parameterName || '').trim().toLowerCase();
-              const mName = mp.name.trim().toLowerCase();
-              if (pName === mName) return true;
-              if ((mName === 'ph' || mName.startsWith('ph ') || mName.startsWith('ph(')) &&
-                  (pName === 'ph' || pName.startsWith('ph ') || pName.startsWith('ph('))) {
-                return true;
-              }
-              return false;
-            });
+            const existing =
+              current.find((p) => isParamMatch(p.parameterName || '', mp.name, false)) ||
+              (allowPhFallback ? current.find((p) => isParamMatch(p.parameterName || '', mp.name, true)) : undefined);
 
             if (existing) {
+              const nameNeedsUpdate = (existing.parameterName || '').trim() !== mp.name.trim();
               const specNeedsUpdate =
                 forceOverwrite ||
                 !existing.specification ||
@@ -291,7 +344,7 @@ export const QcInspectionModal: React.FC<QcInspectionModalProps> = ({
                 existing.specification.trim() === '' ||
                 existing.specification.trim() !== mp.specification.trim();
 
-              if (specNeedsUpdate) {
+              if (nameNeedsUpdate || specNeedsUpdate) {
                 hasChanges = true;
               }
 
@@ -316,18 +369,18 @@ export const QcInspectionModal: React.FC<QcInspectionModalProps> = ({
             }
           });
 
-          // Retain custom extra parameters if any
+          // Retain extra parameters ONLY if the analyst has already entered results or notes
           const extraParams = current.filter((p) => {
-            const pName = (p.parameterName || '').trim().toLowerCase();
-            return !masterParams.some((mp) => {
-              const mName = mp.name.trim().toLowerCase();
-              return pName === mName ||
-                ((mName === 'ph' || mName.startsWith('ph ') || mName.startsWith('ph(')) &&
-                 (pName === 'ph' || pName.startsWith('ph ') || pName.startsWith('ph(')));
-            });
+            const pName = (p.parameterName || '').trim();
+            const inMaster = masterParams.some((mp) => isParamMatch(pName, mp.name, allowPhFallback));
+            if (inMaster) return false;
+            return String(p?.resultValue ?? '').trim() !== '' || String(p?.notes ?? '').trim() !== '';
           });
 
           const finalParams = extraParams.length > 0 ? [...updated, ...extraParams] : updated;
+          if (finalParams.length !== current.length) {
+            hasChanges = true;
+          }
 
           // Update local draft in localStorage if exists so stale specifications are sanitized
           const draftKey = report.lotInternalNumber || report.grnNumber || report.id;
@@ -338,13 +391,16 @@ export const QcInspectionModal: React.FC<QcInspectionModalProps> = ({
                 const draftObj = JSON.parse(rawDraft);
                 if (draftObj && Array.isArray(draftObj.parameters)) {
                   draftObj.parameters = finalParams.map((fp) => {
-                    const matchD = draftObj.parameters.find((dp: any) =>
-                      (dp.parameterName || '').trim().toLowerCase() === fp.parameterName.trim().toLowerCase()
-                    );
+                    const matchD =
+                      draftObj.parameters.find((dp: any) => isParamMatch(dp.parameterName || '', fp.parameterName, false)) ||
+                      (allowPhFallback
+                        ? draftObj.parameters.find((dp: any) => isParamMatch(dp.parameterName || '', fp.parameterName, true))
+                        : undefined);
                     return {
                       ...fp,
                       resultValue: matchD?.resultValue !== undefined ? matchD.resultValue : fp.resultValue,
                       isCompliant: matchD?.isCompliant !== undefined ? matchD.isCompliant : fp.isCompliant,
+                      notes: matchD?.notes || fp.notes || '',
                     };
                   });
                   localStorage.setItem(`lsm_qc_draft_${draftKey}`, JSON.stringify(draftObj));
@@ -354,6 +410,7 @@ export const QcInspectionModal: React.FC<QcInspectionModalProps> = ({
           }
 
           if (hasChanges || forceOverwrite) {
+            qualityService.invalidateCache();
             setMasterSyncInfo(`Spesifikasi disinkronkan dari Master Data (${masterParams.length} parameter).`);
             return finalParams;
           }
@@ -416,29 +473,11 @@ export const QcInspectionModal: React.FC<QcInspectionModalProps> = ({
         'REJECTED',
       ].includes(report.status) || Boolean(report.qmSignature);
 
-      // Pre-sanitize instant mismatches on initial frame for B0345 or known raw materials before async query finishes
-      const cleanMatCode = (report.materialCode || '').trim().toUpperCase();
-      if (!isAuthorizedByQm && (cleanMatCode === 'B0345' || (report.materialName || '').toLowerCase().includes('aluminium chlorohidrate'))) {
-        initialParams = initialParams.map((p: any) => {
-          const pName = (p.parameterName || '').trim().toLowerCase();
-          if (pName === 'ph' || pName.startsWith('ph ') || pName.startsWith('ph(')) {
-            return { ...p, parameterName: 'pH', specification: '4,00 - 4,40' };
-          }
-          if (pName === 'density') {
-            return { ...p, parameterName: 'Density', specification: '1.3300 - 1,3500' };
-          }
-          if (pName === 'solubility') {
-            return { ...p, parameterName: 'Solubility', specification: 'Larut Dalam Air' };
-          }
-          return p;
-        });
-      }
-
       setParameters(initialParams);
       setMasterSyncInfo(null);
 
       if (!isAuthorizedByQm) {
-        // Otomatis sinkronkan spesifikasi dengan Master Data secara paksa (forceOverwrite = true)
+        // Otomatis sinkronkan spesifikasi dengan Master Data terbaru
         syncWithMasterData(true);
       }
 

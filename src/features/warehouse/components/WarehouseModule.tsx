@@ -48,6 +48,8 @@ export const WarehouseModule: React.FC<WarehouseModuleProps> = ({
   // Master Data from RnD - instant cache initializers (0ms)
   const [rawMaterials, setRawMaterials] = useState<RawMaterial[]>(() => materialService.getLocalMaterials());
   const [packagingMaterials, setPackagingMaterials] = useState<PackagingMaterial[]>(() => packagingService.getLocalPackagingMaterials());
+  const [rawMasterCount, setRawMasterCount] = useState<number>(() => materialService.getLocalMaterials().length);
+  const [packagingMasterCount, setPackagingMasterCount] = useState<number>(() => packagingService.getLocalPackagingMaterials().length);
   const [isLoadingMaster, setIsLoadingMaster] = useState(false);
 
   // GRN records - instant cache initializers (0ms paint)
@@ -89,18 +91,40 @@ export const WarehouseModule: React.FC<WarehouseModuleProps> = ({
         setIsLoadingGrn(false);
       });
 
-    // 3. Refresh Master Materials in the background if empty for modal entries without blocking the table
+    // 3. Fetch lightweight COUNT(*) only (full catalogs lazy-loaded only when user opens GRN entry modal)
+    Promise.all([
+      materialService.getMaterialsCount().catch(() => rawMaterials.length),
+      packagingService.getPackagingMaterialsCount().catch(() => packagingMaterials.length),
+    ])
+      .then(([rmCount, pmCount]) => {
+        if (typeof rmCount === 'number') setRawMasterCount(rmCount);
+        if (typeof pmCount === 'number') setPackagingMasterCount(pmCount);
+      })
+      .finally(() => {
+        setIsLoadingMaster(false);
+      });
+  };
+
+  const handleOpenGrnModal = () => {
+    setIsModalOpen(true);
     if (rawMaterials.length === 0 || packagingMaterials.length === 0) {
+      setIsLoadingMaster(true);
       Promise.all([
-        materialService.getMaterials(),
-        packagingService.getPackagingMaterials(),
+        rawMaterials.length === 0 ? materialService.getMaterials() : Promise.resolve(rawMaterials),
+        packagingMaterials.length === 0 ? packagingService.getPackagingMaterials() : Promise.resolve(packagingMaterials),
       ])
         .then(([rms, pms]) => {
-          if (rms && rms.length > 0) setRawMaterials(rms);
-          if (pms && pms.length > 0) setPackagingMaterials(pms);
+          if (rms && rms.length > 0) {
+            setRawMaterials(rms);
+            setRawMasterCount(rms.length);
+          }
+          if (pms && pms.length > 0) {
+            setPackagingMaterials(pms);
+            setPackagingMasterCount(pms.length);
+          }
         })
         .catch((err) => {
-          console.warn('[WarehouseModule] Master materials fetch notice:', err);
+          console.warn('[WarehouseModule] Master materials lazy fetch notice:', err);
         })
         .finally(() => {
           setIsLoadingMaster(false);
@@ -204,7 +228,7 @@ export const WarehouseModule: React.FC<WarehouseModuleProps> = ({
             </button>
 
             <button
-              onClick={() => setIsModalOpen(true)}
+              onClick={handleOpenGrnModal}
               className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-md shadow-emerald-600/20 flex items-center gap-2 transition-all cursor-pointer"
             >
               <PackagePlus className="w-4 h-4" />
@@ -281,14 +305,14 @@ export const WarehouseModule: React.FC<WarehouseModuleProps> = ({
       {currentTab === 'stock-raw' && (
         <StockRawMaterialPage
           onSwitchToPackaging={() => handleTabChange('stock-packaging')}
-          packagingCount={packagingMaterials.length}
+          packagingCount={packagingMaterials.length || packagingMasterCount}
         />
       )}
 
       {currentTab === 'stock-packaging' && (
         <StockPackagingPage
           onSwitchToRaw={() => handleTabChange('stock-raw')}
-          rawCount={rawMaterials.length}
+          rawCount={rawMaterials.length || rawMasterCount}
         />
       )}
 

@@ -466,26 +466,14 @@ export const RndMaterialsTab: React.FC<RndMaterialsTabProps> = ({
     setFilterSimilarCategoryOnly(false);
     setFilterSameInciOnly(true);
     
-    // Jika data lama tidak memiliki qcParameters, sediakan parameter default
     const currentQc = parseQcParameters(rm.qcParameters);
-    setRmQcParams(currentQc.length > 0 
-      ? [...currentQc]
-      : [
-          { name: 'Bentuk', specification: 'Bubuk' },
-          { name: 'Warna', specification: 'Putih' },
-          { name: 'Bau', specification: 'Tidak berbau' },
-          { name: 'pH', specification: '5.5 - 7.5' },
-          { name: 'Kelarutan', specification: 'Mudah larut dalam air' },
-          { name: 'Densitas', specification: '1.2 g/cm³' },
-          { name: 'Viskositas', specification: 'N/A' }
-        ]
-    );
+    setRmQcParams(currentQc.length > 0 ? [...currentQc] : []);
 
     setShowFormModal(true);
 
     // Ambil detail lengkap secara on-demand (qc_parameters, SDS, reorder_point, substitutes)
     try {
-      const full = await materialService.getMaterialById(rm.id);
+      const full = await materialService.getMaterialById(rm.id, true);
       if (full) {
         setEditingRM(full);
         if (full.sdsDocNumber) setRmSds(full.sdsDocNumber);
@@ -500,6 +488,16 @@ export const RndMaterialsTab: React.FC<RndMaterialsTabProps> = ({
         const fullQc = parseQcParameters(full.qcParameters);
         if (fullQc.length > 0) {
           setRmQcParams([...fullQc]);
+        } else if (currentQc.length === 0) {
+          setRmQcParams([
+            { name: 'Bentuk', specification: 'Bubuk' },
+            { name: 'Warna', specification: 'Putih' },
+            { name: 'Bau', specification: 'Tidak berbau' },
+            { name: 'pH', specification: '5.5 - 7.5' },
+            { name: 'Kelarutan', specification: 'Mudah larut dalam air' },
+            { name: 'Densitas', specification: '1.2 g/cm³' },
+            { name: 'Viskositas', specification: 'N/A' }
+          ]);
         }
       }
     } catch (e) {

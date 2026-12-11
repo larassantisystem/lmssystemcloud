@@ -96,12 +96,38 @@ function getCloudflareConfig() {
   };
 }
 
-async function executeD1Query(sql: string, params: any[] = []): Promise<{ results: any[]; meta?: any }> {
+const D1_CACHE_TTL_MS = 15_000;
+const D1_CACHE_MAX_ENTRIES = 200;
+const d1QueryCache = new Map<string, { timestamp: number; data: { results: any[]; meta?: any } }>();
+
+function invalidateD1Cache(): void {
+  d1QueryCache.clear();
+}
+
+async function executeD1Query(
+  sql: string,
+  params: any[] = [],
+  bypassCache = false
+): Promise<{ results: any[]; meta?: any }> {
   const cf = getCloudflareConfig();
   if (!cf.configured) {
     throw new Error(
       'Cloudflare D1 credentials (CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_DATABASE_ID, CLOUDFLARE_API_TOKEN) belum dikonfigurasi di Vercel Environment Variables.'
     );
+  }
+
+  const trimmed = sql.trim();
+  const isSelect = /^SELECT/i.test(trimmed) || /^PRAGMA/i.test(trimmed);
+  const canCache = isSelect && !bypassCache && !/RANDOM\s*\(/i.test(trimmed);
+  const cacheKey = canCache ? `${trimmed}::${JSON.stringify(params)}` : '';
+
+  if (!isSelect) {
+    invalidateD1Cache();
+  } else if (canCache) {
+    const cached = d1QueryCache.get(cacheKey);
+    if (cached && Date.now() - cached.timestamp < D1_CACHE_TTL_MS) {
+      return cached.data;
+    }
   }
 
   const cfUrl = `https://api.cloudflare.com/client/v4/accounts/${cf.accountId}/d1/database/${cf.databaseId}/query`;
@@ -151,10 +177,20 @@ async function executeD1Query(sql: string, params: any[] = []): Promise<{ result
   }
 
   const resultObj = cfData.result?.[0] || {};
-  return {
+  const finalResult = {
     results: resultObj.results || [],
     meta: resultObj.meta,
   };
+
+  if (canCache) {
+    if (d1QueryCache.size >= D1_CACHE_MAX_ENTRIES) {
+      const oldestKey = d1QueryCache.keys().next().value;
+      if (oldestKey) d1QueryCache.delete(oldestKey);
+    }
+    d1QueryCache.set(cacheKey, { timestamp: Date.now(), data: finalResult });
+  }
+
+  return finalResult;
 }
 
 function parseServiceAccountCredentials(): ServiceAccountCredentials | null {
@@ -231,6 +267,21 @@ async function ensureDriveSystemTables(): Promise<void> {
     );
     await executeD1Query(
       'CREATE INDEX IF NOT EXISTS idx_qc_reports_created_at ON qc_inspection_reports(created_at DESC)'
+    );
+    await executeD1Query(
+      'CREATE INDEX IF NOT EXISTS idx_qc_reports_status_created ON qc_inspection_reports(status, created_at DESC)'
+    );
+    await executeD1Query(
+      'CREATE INDEX IF NOT EXISTS idx_raw_code_nocase ON raw_materials(code COLLATE NOCASE)'
+    );
+    await executeD1Query(
+      'CREATE INDEX IF NOT EXISTS idx_raw_name_nocase ON raw_materials(name COLLATE NOCASE)'
+    );
+    await executeD1Query(
+      'CREATE INDEX IF NOT EXISTS idx_packaging_code_nocase ON packaging_materials(code COLLATE NOCASE)'
+    );
+    await executeD1Query(
+      'CREATE INDEX IF NOT EXISTS idx_packaging_name_nocase ON packaging_materials(name COLLATE NOCASE)'
     );
   } catch {
     driveTablesEnsured = false;
@@ -834,20 +885,212 @@ export default async function handler(req: any, res: any) {
     }
   }
 
+  // 4a. OPTIMIZED DASHBOARD COUNTS & LIGHTWEIGHT NOTIFICATION SUMMARY
+  if (pathname === '/api/dashboard/counts' && method === 'GET') {
+    try {
+      const statsSql = `
+        SELECT
+          (SELECT COUNT(*) FROM raw_materials) as rawMaterialsCount,
+          (SELECT COUNT(*) FROM packaging_materials) as packagingCount,
+          (SELECT COUNT(*) FROM products) as productsCount,
+          (SELECT COUNT(*) FROM bulk_formulations) as formulasCount,
+          (SELECT COUNT(*) FROM warehouse_grn WHERE grn_number != 'SYSTEM-STOCK-LEDGER') as grnCount,
+          (SELECT COUNT(*) FROM qc_inspection_reports) as qcCount,
+          (SELECT COUNT(*) FROM stock_movements) as stockMovementsCount
+      `;
+      const resStats = await executeD1Query(statsSql);
+      return res.status(200).json({ success: true, counts: resStats.results?.[0] || {} });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to load dashboard counts' });
+    }
+  }
+
+  if (pathname === '/api/notifications/summary' && method === 'GET') {
+    try {
+      const [
+        activeQcRes,
+        grnAggRes,
+        shelveRes,
+        formulaAggRes,
+        complaintsRes,
+        capaRes,
+        deviationsRes,
+      ] = await Promise.all([
+        executeD1Query(
+          `SELECT id, grn_id, grn_number, lot_internal_number, material_name, status, revert_reason, reverted_at, updated_at
+           FROM qc_inspection_reports
+           WHERE status IN ('QUARANTINE', 'QUALITY_CONTROL_PROCESS', 'AWAITING_QM_AUTHORIZATION')
+           ORDER BY created_at DESC LIMIT 200`
+        ).catch(() => ({ results: [] })),
+        executeD1Query(
+          `SELECT
+             SUM(CASE WHEN qc_status = 'QUARANTINE' THEN 1 ELSE 0 END) as quarantineCount,
+             SUM(CASE WHEN qc_status = 'REJECTED' THEN 1 ELSE 0 END) as rejectedCount,
+             SUM(CASE WHEN qc_status IN ('RELEASED', 'PASSED', 'RELEASE_DEVIATION', 'PASSED_WITH_DEVIATION') THEN 1 ELSE 0 END) as releasedCount
+           FROM warehouse_grn
+           WHERE grn_number != 'SYSTEM-STOCK-LEDGER'`
+        ).catch(() => ({ results: [{}] })),
+        executeD1Query(
+          `SELECT COUNT(*) as count
+           FROM warehouse_grn
+           WHERE grn_number != 'SYSTEM-STOCK-LEDGER'
+             AND qc_status IN ('RELEASED', 'PASSED', 'RELEASE_DEVIATION', 'PASSED_WITH_DEVIATION')
+             AND storage_location LIKE '%Karantina%'`
+        ).catch(() => ({ results: [{ count: 0 }] })),
+        executeD1Query(
+          `SELECT
+             SUM(CASE WHEN status = 'ACTIVE' OR status IS NULL THEN 1 ELSE 0 END) as activeCount,
+             SUM(CASE WHEN status IN ('DRAFT', 'IN_DEVELOPMENT') THEN 1 ELSE 0 END) as draftCount
+           FROM bulk_formulations`
+        ).catch(() => ({ results: [{}] })),
+        executeD1Query(
+          `SELECT id, complaint_number, product_name, batch_number, severity, source_type, status, sla_due_at, reporter_name, customer_company, investigation_json, created_at, updated_at
+           FROM quality_complaints
+           WHERE status NOT IN ('CLOSED', 'REJECTED')
+           ORDER BY created_at DESC LIMIT 200`
+        ).catch(() => ({ results: [] })),
+        executeD1Query(
+          `SELECT id, capa_number, title, department, assignee_name, due_date, status, rejection_reason, completed_at, created_at, updated_at
+           FROM capa_actions
+           WHERE status != 'VERIFIED'
+           ORDER BY due_date ASC LIMIT 200`
+        ).catch(() => ({ results: [] })),
+        executeD1Query(
+          `SELECT id, deviation_number, title, severity, status, initiator_name, schema_version, workflow_json, created_at, updated_at
+           FROM deviations
+           WHERE status != 'CLOSED'
+           ORDER BY created_at DESC LIMIT 200`
+        ).catch(() => ({ results: [] })),
+      ]);
+
+      const grnAgg = grnAggRes.results?.[0] || {};
+      const formulaAgg = formulaAggRes.results?.[0] || {};
+
+      return res.status(200).json({
+        success: true,
+        activeQcReports: activeQcRes.results || [],
+        grnCounts: {
+          quarantine: Number(grnAgg.quarantineCount || 0),
+          rejected: Number(grnAgg.rejectedCount || 0),
+          released: Number(grnAgg.releasedCount || 0),
+          shelvingNeeded: Number(shelveRes.results?.[0]?.count || 0),
+        },
+        formulaCounts: {
+          active: Number(formulaAgg.activeCount || 0),
+          draft: Number(formulaAgg.draftCount || 0),
+        },
+        activeComplaints: complaintsRes.results || [],
+        activeCapas: capaRes.results || [],
+        activeDeviations: deviationsRes.results || [],
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to load notification summary' });
+    }
+  }
+
+  if (pathname === '/api/materials/qc-specs' && method === 'POST') {
+    try {
+      const body = await parseRequestJsonBody(req);
+      const rawCodes: string[] = Array.from(
+        new Set((Array.isArray(body?.rawCodes) ? body.rawCodes : []).map((v: any) => String(v || '').trim()).filter(Boolean))
+      );
+      const rawNames: string[] = Array.from(
+        new Set((Array.isArray(body?.rawNames) ? body.rawNames : []).map((v: any) => String(v || '').trim()).filter(Boolean))
+      );
+      const packagingCodes: string[] = Array.from(
+        new Set((Array.isArray(body?.packagingCodes) ? body.packagingCodes : []).map((v: any) => String(v || '').trim()).filter(Boolean))
+      );
+      const packagingNames: string[] = Array.from(
+        new Set((Array.isArray(body?.packagingNames) ? body.packagingNames : []).map((v: any) => String(v || '').trim()).filter(Boolean))
+      );
+
+      const queryByFieldChunks = async (table: 'raw_materials' | 'packaging_materials', col: 'code' | 'name', values: string[]) => {
+        const rows: any[] = [];
+        const CHUNK = 30;
+        for (let i = 0; i < values.length; i += CHUNK) {
+          const slice = values.slice(i, i + CHUNK);
+          const orConds = slice.map(() => `${col} = ? COLLATE NOCASE`).join(' OR ');
+          const { results } = await executeD1Query(
+            `SELECT id, code, name, qc_parameters, qc_parameters_json FROM ${table} WHERE ${orConds}`,
+            slice,
+            true
+          );
+          if (Array.isArray(results)) rows.push(...results);
+        }
+        return rows;
+      };
+
+      const parseParams = (row: any) => {
+        const hasPrimaryValue =
+          row?.qc_parameters !== null &&
+          row?.qc_parameters !== undefined &&
+          String(row.qc_parameters).trim() !== '';
+        const candidates = hasPrimaryValue ? [row.qc_parameters] : [row?.qc_parameters_json];
+        for (const rawVal of candidates) {
+          if (Array.isArray(rawVal)) return rawVal;
+          if (typeof rawVal === 'string' && rawVal.trim()) {
+            try {
+              const parsed = JSON.parse(rawVal);
+              if (Array.isArray(parsed)) return parsed;
+            } catch {}
+          }
+        }
+        return [];
+      };
+
+      const dedupeMap = (rows: any[]) => {
+        const byId = new Map<string, any>();
+        for (const r of rows) {
+          const key = String(r.id || r.code || r.name);
+          if (!byId.has(key)) {
+            byId.set(key, {
+              id: r.id,
+              code: r.code,
+              name: r.name,
+              qcParameters: parseParams(r),
+            });
+          }
+        }
+        return Array.from(byId.values());
+      };
+
+      const [rawByCode, rawByName, packByCode, packByName] = await Promise.all([
+        rawCodes.length ? queryByFieldChunks('raw_materials', 'code', rawCodes) : Promise.resolve([]),
+        rawNames.length ? queryByFieldChunks('raw_materials', 'name', rawNames) : Promise.resolve([]),
+        packagingCodes.length ? queryByFieldChunks('packaging_materials', 'code', packagingCodes) : Promise.resolve([]),
+        packagingNames.length ? queryByFieldChunks('packaging_materials', 'name', packagingNames) : Promise.resolve([]),
+      ]);
+
+      return res.status(200).json({
+        success: true,
+        raw: dedupeMap([...rawByCode, ...rawByName]),
+        packaging: dedupeMap([...packByCode, ...packByName]),
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to resolve material QC specs' });
+    }
+  }
+
   // 4b. QC INSPECTION REPORTS (/api/qc & /api/qc/draft)
   if (pathname === '/api/qc' && method === 'GET') {
     try {
       const id = url.searchParams.get('id');
       if (id) {
         const { results } = await executeD1Query(
-          'SELECT * FROM qc_inspection_reports WHERE id = ? OR grn_number = ? OR lot_internal_number = ? LIMIT 1',
-          [id, id, id]
+          `SELECT * FROM qc_inspection_reports
+           WHERE id = ? OR grn_id = ? OR grn_number = ? OR lot_internal_number = ?
+           ORDER BY CASE WHEN id = ? THEN 0 WHEN grn_id = ? THEN 1 WHEN grn_number = ? THEN 2 ELSE 3 END, updated_at DESC
+           LIMIT 1`,
+          [id, id, id, id, id, id, id],
+          true
         );
         if (!results.length) return res.status(404).json({ error: 'QC Report not found' });
         return res.status(200).json({ data: results[0] });
       }
       const { results } = await executeD1Query(
-        'SELECT * FROM qc_inspection_reports ORDER BY created_at DESC LIMIT 500'
+        'SELECT * FROM qc_inspection_reports ORDER BY updated_at DESC, created_at DESC LIMIT 500',
+        [],
+        true
       );
       return res.status(200).json({ data: results });
     } catch (err: any) {
@@ -995,16 +1238,119 @@ export default async function handler(req: any, res: any) {
       }
 
       const { results } = await executeD1Query(
-        'SELECT * FROM qc_inspection_reports WHERE id = ? OR grn_number = ? OR lot_internal_number = ? LIMIT 1',
-        [targetId || '', grnNumber || '', lotNumber || '']
+        `SELECT * FROM qc_inspection_reports
+         WHERE id = ? OR grn_number = ? OR lot_internal_number = ?
+         ORDER BY CASE WHEN id = ? THEN 0 WHEN grn_number = ? THEN 1 ELSE 2 END, updated_at DESC
+         LIMIT 1`,
+        [targetId || '', grnNumber || '', lotNumber || '', targetId || '', grnNumber || ''],
+        true
       );
       const existing = results[0];
       const finalId = existing?.id || targetId || `qc-rep-${Date.now()}`;
-      const incomingParams = Array.isArray(b.parameters)
+      let incomingParams = Array.isArray(b.parameters)
         ? b.parameters
         : typeof b.parameters === 'string'
           ? JSON.parse(b.parameters || '[]')
           : [];
+
+      const isAuthorized = existing && (['PASSED', 'PASSED_WITH_DEVIATION', 'REJECTED'].includes(existing.status) || Boolean(existing.qm_decision));
+      if (!isAuthorized) {
+        const matCode = (b.materialCode || b.material_code || existing?.material_code || '').trim();
+        const matName = (b.materialName || b.material_name || existing?.material_name || '').trim();
+        const matType = String(b.materialType || b.material_type || existing?.material_type || '').trim().toLowerCase();
+        const isPackType = ['packaging', 'pm', 'bahan kemas', 'packaging_material', 'bk'].includes(matType) ||
+          matType.includes('kemas') || matType.includes('pack');
+        if (matCode || matName) {
+          try {
+            const primaryTable = isPackType ? 'packaging_materials' : 'raw_materials';
+            const secondaryTable = isPackType ? 'raw_materials' : 'packaging_materials';
+            let matRows: any[] = [];
+            if (matCode) {
+              const byCodeRes = await executeD1Query(
+                `SELECT qc_parameters, qc_parameters_json FROM ${primaryTable} WHERE code = ? COLLATE NOCASE UNION ALL SELECT qc_parameters, qc_parameters_json FROM ${secondaryTable} WHERE code = ? COLLATE NOCASE LIMIT 1`,
+                [matCode, matCode],
+                true
+              );
+              matRows = byCodeRes.results || [];
+            }
+            if ((!matRows || matRows.length === 0) && matName) {
+              const byNameRes = await executeD1Query(
+                `SELECT qc_parameters, qc_parameters_json FROM ${primaryTable} WHERE name = ? COLLATE NOCASE UNION ALL SELECT qc_parameters, qc_parameters_json FROM ${secondaryTable} WHERE name = ? COLLATE NOCASE LIMIT 1`,
+                [matName, matName],
+                true
+              );
+              matRows = byNameRes.results || [];
+            }
+            const row = matRows?.[0];
+            const hasPrimaryValue =
+              row?.qc_parameters !== null &&
+              row?.qc_parameters !== undefined &&
+              String(row.qc_parameters).trim() !== '';
+            const candidates = hasPrimaryValue ? [row.qc_parameters] : [row?.qc_parameters_json];
+            let masterList: any[] = [];
+            for (const rawVal of candidates) {
+              if (Array.isArray(rawVal)) {
+                masterList = rawVal;
+                break;
+              }
+              if (typeof rawVal === 'string' && rawVal.trim()) {
+                try {
+                  const parsed = JSON.parse(rawVal);
+                  if (Array.isArray(parsed)) {
+                    masterList = parsed;
+                    break;
+                  }
+                } catch {}
+              }
+            }
+            if (Array.isArray(masterList) && masterList.length > 0) {
+              const masterPhCount = masterList.filter((mp: any) => {
+                const tName = (mp.name || mp.parameterName || '').trim().toLowerCase();
+                return tName === 'ph' || tName.startsWith('ph ') || tName.startsWith('ph(');
+              }).length;
+              const allowPhFallback = masterPhCount <= 1;
+
+              const isMatch = (a: string, bName: string, allowPh: boolean) => {
+                const nA = a.trim().toLowerCase();
+                const nB = bName.trim().toLowerCase();
+                if (nA === nB) return true;
+                if (allowPh) {
+                  const isPhA = nA === 'ph' || nA.startsWith('ph ') || nA.startsWith('ph(');
+                  const isPhB = nB === 'ph' || nB.startsWith('ph ') || nB.startsWith('ph(');
+                  return isPhA && isPhB;
+                }
+                return false;
+              };
+
+              const aligned = masterList.map((mp: any, idx: number) => {
+                const tName = (mp.name || mp.parameterName || '').trim();
+                const matched =
+                  incomingParams.find((p: any) => isMatch(p.parameterName || '', tName, false)) ||
+                  (allowPhFallback ? incomingParams.find((p: any) => isMatch(p.parameterName || '', tName, true)) : undefined);
+                return {
+                  id: matched?.id || `param-draft-${Date.now()}-${idx}`,
+                  parameterName: tName,
+                  specification: mp.specification || mp.acceptanceCondition || matched?.specification || 'Sesuai Standar',
+                  resultValue: matched?.resultValue ?? '',
+                  isCompliant: matched?.isCompliant ?? true,
+                  notes: matched?.notes || '',
+                };
+              });
+
+              const extraFilled = incomingParams.filter((p: any) => {
+                const pName = (p.parameterName || '').trim();
+                const inMaster = masterList.some((mp: any) =>
+                  isMatch(pName, (mp.name || mp.parameterName || '').trim(), allowPhFallback)
+                );
+                if (inMaster) return false;
+                return String(p?.resultValue ?? '').trim() !== '' || String(p?.notes ?? '').trim() !== '';
+              });
+
+              incomingParams = [...aligned, ...extraFilled];
+            }
+          } catch {}
+        }
+      }
       const paramsJson = JSON.stringify(incomingParams);
 
       if (existing) {
@@ -1677,6 +2023,14 @@ export default async function handler(req: any, res: any) {
 
     const body = await parseRequestJsonBody(req);
     const moduleType = body?.moduleType === 'DEVIATION' ? 'DEVIATION' : 'COMPLAINT';
+    const analysisStage: 'FISHBONE' | 'WHY_CAPA' | 'FULL' =
+      body?.analysisStage === 'FISHBONE'
+        ? 'FISHBONE'
+        : body?.analysisStage === 'WHY_CAPA'
+        ? 'WHY_CAPA'
+        : 'FULL';
+    const capaScope: 'PREVENTIVE_PRIMARY' | 'ALL' =
+      body?.capaScope === 'PREVENTIVE_PRIMARY' ? 'PREVENTIVE_PRIMARY' : 'ALL';
     const caseNumber = String(body?.caseNumber || '-').trim().slice(0, 80);
     const title = String(body?.title || '-').trim().slice(0, 240);
     const productOrMaterial = String(body?.productOrMaterial || '-').trim().slice(0, 240);
@@ -1692,6 +2046,46 @@ export default async function handler(req: any, res: any) {
       return res.status(400).json({
         success: false,
         error: 'Data deskripsi kasus atau judul kasus wajib tersedia untuk dianalisa AI.',
+      });
+    }
+
+    const selectedCauses: Array<{
+      hypothesisId: string;
+      category: string;
+      factorTitle: string;
+      investigationNotes: string;
+    }> = Array.isArray(body?.selectedCauses)
+      ? body.selectedCauses
+          .slice(0, 10)
+          .map((c: any) => ({
+            hypothesisId: String(c?.hypothesisId || '').trim().slice(0, 80),
+            category: String(c?.category || 'METHOD').toUpperCase(),
+            factorTitle: String(c?.factorTitle || '').trim().slice(0, 500),
+            investigationNotes: String(c?.investigationNotes || '').trim().slice(0, 1200),
+          }))
+          .filter((c: any) => Boolean(c.factorTitle))
+      : [];
+
+    const eliminatedCauses: Array<{
+      category: string;
+      factorTitle: string;
+      investigationNotes: string;
+    }> = Array.isArray(body?.eliminatedCauses)
+      ? body.eliminatedCauses
+          .slice(0, 15)
+          .map((c: any) => ({
+            category: String(c?.category || 'METHOD').toUpperCase(),
+            factorTitle: String(c?.factorTitle || '').trim().slice(0, 400),
+            investigationNotes: String(c?.investigationNotes || '').trim().slice(0, 600),
+          }))
+          .filter((c: any) => Boolean(c.factorTitle))
+      : [];
+
+    if (analysisStage === 'WHY_CAPA' && selectedCauses.length === 0) {
+      return res.status(400).json({
+        success: false,
+        error:
+          'Pilih minimal 1 faktor penyebab berstatus Terpilih pada Fishbone 5M terlebih dahulu sebelum menjalankan analisa Why & CAPA dengan AI.',
       });
     }
 
@@ -1722,19 +2116,76 @@ export default async function handler(req: any, res: any) {
             .join('\n')
         : 'Belum ada tindakan CAPA terdaftar.';
 
+    const existingHypothesesText =
+      Array.isArray(existingRootCause?.fishboneHypotheses) && existingRootCause.fishboneHypotheses.length > 0
+        ? existingRootCause.fishboneHypotheses
+            .map(
+              (h: any, idx: number) =>
+                `${idx + 1}. [${h.category || 'METHOD'} | ${h.status || 'INVESTIGATING'}] ${h.factorTitle || '-'}${h.investigationNotes ? ` -> Catatan: ${h.investigationNotes}` : ''}`
+            )
+            .join('\n')
+        : '';
+
+    const existingWhyChainsText =
+      Array.isArray(existingRootCause?.whyChains) && existingRootCause.whyChains.length > 0
+        ? existingRootCause.whyChains
+            .map((c: any, idx: number) => {
+              const steps = Array.isArray(c.steps) ? c.steps.filter(Boolean) : [];
+              return `Cabang ${idx + 1} (${c.category || 'METHOD'} - ${c.causeTitle || '-'}):\n` +
+                steps.map((s: string, sIdx: number) => `  Why ${sIdx + 1}: ${s}`).join('\n');
+            })
+            .join('\n')
+        : '';
+
     const existingRcaText = existingRootCause
       ? [
           existingRootCause.problemStatement ? `Problem Statement: ${existingRootCause.problemStatement}` : '',
-          existingRootCause.why1 ? `Why 1: ${existingRootCause.why1}` : '',
-          existingRootCause.why2 ? `Why 2: ${existingRootCause.why2}` : '',
-          existingRootCause.why3 ? `Why 3: ${existingRootCause.why3}` : '',
-          existingRootCause.why4 ? `Why 4: ${existingRootCause.why4}` : '',
-          existingRootCause.why5 ? `Why 5: ${existingRootCause.why5}` : '',
+          existingHypothesesText ? `Hipotesis Fishbone 5M Saat Ini:\n${existingHypothesesText}` : '',
+          existingWhyChainsText ? `Cabang Why Saat Ini:\n${existingWhyChainsText}` : '',
+          !existingWhyChainsText && existingRootCause.why1 ? `Why 1: ${existingRootCause.why1}` : '',
+          !existingWhyChainsText && existingRootCause.why2 ? `Why 2: ${existingRootCause.why2}` : '',
+          !existingWhyChainsText && existingRootCause.why3 ? `Why 3: ${existingRootCause.why3}` : '',
+          !existingWhyChainsText && existingRootCause.why4 ? `Why 4: ${existingRootCause.why4}` : '',
+          !existingWhyChainsText && existingRootCause.why5 ? `Why 5: ${existingRootCause.why5}` : '',
           existingRootCause.summary ? `Draft Ringkasan: ${existingRootCause.summary}` : '',
         ]
           .filter(Boolean)
           .join('\n')
       : '';
+
+    const selectedCausesText =
+      selectedCauses.length > 0
+        ? selectedCauses
+            .map(
+              (c, idx) =>
+                `${idx + 1}. [hypothesisId="${c.hypothesisId || `sel-${idx + 1}`}" | Kategori: ${c.category}] ${c.factorTitle}\n   Hasil Investigasi QA: ${c.investigationNotes || 'Sudah dipilih QA untuk pendalaman akar masalah.'}`
+            )
+            .join('\n')
+        : '';
+
+    const eliminatedCausesText =
+      eliminatedCauses.length > 0
+        ? eliminatedCauses
+            .map(
+              (c, idx) =>
+                `${idx + 1}. [${c.category}] ${c.factorTitle}${c.investigationNotes ? ` (Alasan gugur: ${c.investigationNotes})` : ''}`
+            )
+            .join('\n')
+        : '';
+
+    const capaFocusNote =
+      capaScope === 'PREVENTIVE_PRIMARY'
+        ? 'Catatan Alur Mutu Deviasi: Corrective Action (CA) dikelola di tahap Kajian Dampak. Fokuskan 3-4 rekomendasi CAPA pada PREVENTIVE ACTION (actionType = "PREVENTIVE") berbasis akar penyebab sistemik (revisi SOP, poka-yoke, pelatihan, kontrol proses). Maksimal 1 CORRECTIVE bila ada perbaikan korektif susulan kritis yang belum ada.'
+        : '';
+
+    const stagePromptTask =
+      analysisStage === 'FISHBONE'
+        ? `\nTugas Anda (TAHAP 1 - PEMETAAN FISHBONE 5M):\n1) Rumuskan problemStatement yang ringkas, objektif, dan terukur;\n2) Tentukan primaryFactor (kategori 5M dominan);\n3) Petakan daftar kemungkinan penyebab pada Fishbone 5M (fishboneHypotheses) mencakup kategori relevan (MAN, MACHINE, MATERIAL, METHOD, ENVIRONMENT) beserta poin verifikasi lapangan pada investigationNotes dan status default 'INVESTIGATING'. Jangan buat Why maupun CAPA pada tahap ini.`
+        : analysisStage === 'WHY_CAPA'
+        ? `\nFAKTOR PENYEBAB TERPILIH DARI FISHBONE 5M:\n${selectedCausesText}\n${
+            eliminatedCausesText ? `\nFAKTOR GUGUR (JANGAN DIULANG):\n${eliminatedCausesText}` : ''
+          }\n\nTugas Anda (TAHAP 3 - WHY DINAMIS & CAPA):\n1) Untuk SETIAP faktor pada daftar FAKTOR PENYEBAB TERPILIH di atas (salin hypothesisId & kategorinya), buat cabang Why berantai (whyChains) hingga akar sistemik (bebas, boleh >5 langkah);\n2) Susun rootCauseSummary, analyticalNotes, suggestedEffectivenessCriteria, dan 3-4 rekomendasi CAPA SMART.${capaFocusNote ? `\n3) ${capaFocusNote}` : ''}`
+        : `\nTugas Anda: Susun analisa Root Cause BERTINGKAT: (1) pemetaan hipotesis Fishbone 5M beserta catatan investigasi dan status penyaringan (SELECTED / ELIMINATED / INVESTIGATING), (2) cabang pertanyaan Why berantai untuk setiap faktor SELECTED dengan jumlah langkah bebas hingga akar sistemik (boleh >5 langkah), dan (3) kesimpulan serta 3-4 rekomendasi CAPA.${capaFocusNote ? `\n4) ${capaFocusNote}` : ''}`;
 
     const prompt = [
       `Konteks Kasus Mutu (${moduleType === 'DEVIATION' ? 'Laporan Deviasi CPKB' : 'Keluhan Pelanggan Kosmetik'}):`,
@@ -1748,12 +2199,127 @@ export default async function handler(req: any, res: any) {
       containmentSummary ? `- Tindakan Pengamanan / Containment: ${containmentSummary}` : '',
       `\nHasil Investigasi / Kajian Lintas Departemen:\n${invText}`,
       existingRcaText ? `\nDraf Root Cause Saat Ini:\n${existingRcaText}` : '',
-      `\nDaftar CAPA yang Sudah Ada:\n${existingCapaText}`,
+      analysisStage !== 'FISHBONE' ? `\nDaftar CAPA yang Sudah Ada:\n${existingCapaText}` : '',
       userFocusHint ? `\nFokus / Arahan Tambahan dari Tim QA:\n${userFocusHint}` : '',
-      `\nTugas Anda: Susun analisa Root Cause (5-Why berantai, Fishbone 5M, dan kesimpulan akar masalah) serta 3 sampai 4 rekomendasi tindakan CAPA beserta kriteria verifikasi efektivitas.`,
+      stagePromptTask,
     ]
       .filter(Boolean)
       .join('\n');
+
+    const fishboneHypothesisSchema = {
+      type: Type.OBJECT,
+      properties: {
+        category: { type: Type.STRING },
+        factorTitle: { type: Type.STRING },
+        investigationNotes: { type: Type.STRING },
+        status: { type: Type.STRING },
+      },
+      required: ['category', 'factorTitle', 'investigationNotes', 'status'],
+    };
+
+    const whyChainSchema = {
+      type: Type.OBJECT,
+      properties: {
+        hypothesisId: { type: Type.STRING },
+        category: { type: Type.STRING },
+        causeTitle: { type: Type.STRING },
+        steps: { type: Type.ARRAY, items: { type: Type.STRING } },
+        branchRootCause: { type: Type.STRING },
+      },
+      required:
+        analysisStage === 'WHY_CAPA'
+          ? ['hypothesisId', 'category', 'causeTitle', 'steps', 'branchRootCause']
+          : ['category', 'causeTitle', 'steps', 'branchRootCause'],
+    };
+
+    const capaRecommendationSchema = {
+      type: Type.OBJECT,
+      properties: {
+        actionType: {
+          type: Type.STRING,
+          description:
+            capaScope === 'PREVENTIVE_PRIMARY'
+              ? 'Utamakan PREVENTIVE untuk pencegahan sistemik dari RCA; gunakan CORRECTIVE hanya untuk koreksi susulan mendesak yang belum ada.'
+              : 'Harus CORRECTIVE atau PREVENTIVE',
+        },
+        title: { type: Type.STRING },
+        description: { type: Type.STRING },
+        recommendedDepartment: { type: Type.STRING },
+        suggestedDueDays: { type: Type.INTEGER },
+        rationale: { type: Type.STRING },
+      },
+      required: [
+        'actionType',
+        'title',
+        'description',
+        'recommendedDepartment',
+        'suggestedDueDays',
+        'rationale',
+      ],
+    };
+
+    const stageSystemInstruction =
+      analysisStage === 'FISHBONE'
+        ? 'Anda adalah QA Lead & Auditor Senior CPKB di pabrik manufaktur kosmetik. Petakan kemungkinan penyebab pada Fishbone 5M secara objektif dalam Bahasa Indonesia baku dengan status default INVESTIGATING dan panduan verifikasi lapangan di investigationNotes.'
+        : analysisStage === 'WHY_CAPA'
+        ? 'Anda adalah QA Lead & Auditor Senior CPKB di pabrik manufaktur kosmetik. Buat cabang Why berantai (whyChains) dengan kedalaman bebas (boleh >5 langkah) khusus untuk setiap faktor terpilih beserta kesimpulan akar masalah, kriteria efektivitas, dan rekomendasi CAPA SMART.'
+        : 'Anda adalah QA Lead & Auditor Senior CPKB (Cara Pembuatan Kosmetika yang Baik / BPOM GMP) di pabrik manufaktur kosmetik. ' +
+          'Analisa data investigasi secara objektif, mendalam, bertingkat, dan praktis dalam Bahasa Indonesia baku. ' +
+          'Mulailah dari pemetaan Fishbone 5M (fishboneHypotheses), catat hasil investigasi per hipotesis, tentukan status SELECTED (penyebab terpilih), ELIMINATED (gugur), atau INVESTIGATING, lalu buat cabang Why berantai (whyChains) untuk setiap hipotesis SELECTED tanpa membatasi maksimal 5 pertanyaan (boleh 3 sampai 8+ langkah sesuai kedalaman masalah).';
+
+    const stageResponseSchema =
+      analysisStage === 'FISHBONE'
+        ? {
+            type: Type.OBJECT,
+            properties: {
+              problemStatement: { type: Type.STRING },
+              primaryFactor: { type: Type.STRING },
+              fishboneHypotheses: { type: Type.ARRAY, items: fishboneHypothesisSchema },
+              analyticalNotes: { type: Type.STRING },
+            },
+            required: ['problemStatement', 'primaryFactor', 'fishboneHypotheses', 'analyticalNotes'],
+          }
+        : analysisStage === 'WHY_CAPA'
+        ? {
+            type: Type.OBJECT,
+            properties: {
+              whyChains: { type: Type.ARRAY, items: whyChainSchema },
+              rootCauseSummary: { type: Type.STRING },
+              analyticalNotes: { type: Type.STRING },
+              suggestedEffectivenessCriteria: { type: Type.STRING },
+              capaRecommendations: { type: Type.ARRAY, items: capaRecommendationSchema },
+            },
+            required: [
+              'whyChains',
+              'rootCauseSummary',
+              'analyticalNotes',
+              'suggestedEffectivenessCriteria',
+              'capaRecommendations',
+            ],
+          }
+        : {
+            type: Type.OBJECT,
+            properties: {
+              problemStatement: { type: Type.STRING },
+              primaryFactor: { type: Type.STRING },
+              fishboneHypotheses: { type: Type.ARRAY, items: fishboneHypothesisSchema },
+              whyChains: { type: Type.ARRAY, items: whyChainSchema },
+              rootCauseSummary: { type: Type.STRING },
+              analyticalNotes: { type: Type.STRING },
+              suggestedEffectivenessCriteria: { type: Type.STRING },
+              capaRecommendations: { type: Type.ARRAY, items: capaRecommendationSchema },
+            },
+            required: [
+              'problemStatement',
+              'primaryFactor',
+              'fishboneHypotheses',
+              'whyChains',
+              'rootCauseSummary',
+              'analyticalNotes',
+              'suggestedEffectivenessCriteria',
+              'capaRecommendations',
+            ],
+          };
 
     const ai = new GoogleGenAI({
       apiKey: geminiApiKey,
@@ -1772,74 +2338,10 @@ export default async function handler(req: any, res: any) {
           model: 'gemini-4-hydrogen',
           contents: prompt,
           config: {
-            systemInstruction:
-              'Anda adalah QA Lead & Auditor Senior CPKB (Cara Pembuatan Kosmetika yang Baik / BPOM GMP) di pabrik manufaktur kosmetik. ' +
-              'Analisa data investigasi secara objektif, mendalam, dan praktis dalam Bahasa Indonesia baku.',
+            systemInstruction: stageSystemInstruction,
             thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
             responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                problemStatement: { type: Type.STRING },
-                fiveWhys: {
-                  type: Type.OBJECT,
-                  properties: {
-                    why1: { type: Type.STRING },
-                    why2: { type: Type.STRING },
-                    why3: { type: Type.STRING },
-                    why4: { type: Type.STRING },
-                    why5: { type: Type.STRING },
-                  },
-                  required: ['why1', 'why2', 'why3', 'why4', 'why5'],
-                },
-                fishbone5M: {
-                  type: Type.OBJECT,
-                  properties: {
-                    primaryFactor: { type: Type.STRING },
-                    man: { type: Type.STRING },
-                    machine: { type: Type.STRING },
-                    material: { type: Type.STRING },
-                    method: { type: Type.STRING },
-                    environment: { type: Type.STRING },
-                  },
-                  required: ['primaryFactor', 'man', 'machine', 'material', 'method', 'environment'],
-                },
-                rootCauseSummary: { type: Type.STRING },
-                analyticalNotes: { type: Type.STRING },
-                suggestedEffectivenessCriteria: { type: Type.STRING },
-                capaRecommendations: {
-                  type: Type.ARRAY,
-                  items: {
-                    type: Type.OBJECT,
-                    properties: {
-                      actionType: { type: Type.STRING },
-                      title: { type: Type.STRING },
-                      description: { type: Type.STRING },
-                      recommendedDepartment: { type: Type.STRING },
-                      suggestedDueDays: { type: Type.INTEGER },
-                      rationale: { type: Type.STRING },
-                    },
-                    required: [
-                      'actionType',
-                      'title',
-                      'description',
-                      'recommendedDepartment',
-                      'suggestedDueDays',
-                      'rationale',
-                    ],
-                  },
-                },
-              },
-              required: [
-                'problemStatement',
-                'fiveWhys',
-                'fishbone5M',
-                'rootCauseSummary',
-                'analyticalNotes',
-                'suggestedEffectivenessCriteria',
-                'capaRecommendations',
-              ],
-            },
+            responseSchema: stageResponseSchema,
           },
         });
 
@@ -1847,47 +2349,114 @@ export default async function handler(req: any, res: any) {
         if (!rawText) throw new Error('Model AI mengembalikan respons kosong.');
         const parsed = JSON.parse(rawText);
         const validFactors = new Set(['MAN', 'MACHINE', 'MATERIAL', 'METHOD', 'ENVIRONMENT']);
+        const validStatuses = new Set(['INVESTIGATING', 'ELIMINATED', 'SELECTED']);
         const validDepts = new Set(['production', 'quality', 'warehouse', 'rnd', 'ppic', 'procurement', 'sales']);
-        const primaryFactorRaw = String(parsed?.fishbone5M?.primaryFactor || 'METHOD').toUpperCase();
+        const fallbackPrimary =
+          selectedCauses[0]?.category && validFactors.has(selectedCauses[0].category)
+            ? selectedCauses[0].category
+            : 'METHOD';
+        const primaryFactorRaw = String(
+          parsed?.primaryFactor || parsed?.fishbone5M?.primaryFactor || fallbackPrimary
+        ).toUpperCase();
+        const primaryFactor = validFactors.has(primaryFactorRaw) ? primaryFactorRaw : fallbackPrimary;
+
+        const fishboneHypotheses =
+          analysisStage === 'WHY_CAPA'
+            ? []
+            : Array.isArray(parsed?.fishboneHypotheses)
+            ? parsed.fishboneHypotheses
+                .slice(0, 15)
+                .map((h: any) => {
+                  const catRaw = String(h?.category || 'METHOD').toUpperCase();
+                  const statusRaw = String(h?.status || 'INVESTIGATING').toUpperCase();
+                  return {
+                    category: validFactors.has(catRaw) ? catRaw : 'METHOD',
+                    factorTitle: String(h?.factorTitle || '').trim(),
+                    investigationNotes: String(h?.investigationNotes || '').trim(),
+                    status: validStatuses.has(statusRaw) ? statusRaw : 'INVESTIGATING',
+                  };
+                })
+                .filter((h: any) => Boolean(h.factorTitle))
+            : [];
+
+        const whyChains =
+          analysisStage === 'FISHBONE'
+            ? []
+            : Array.isArray(parsed?.whyChains)
+            ? parsed.whyChains
+                .slice(0, 10)
+                .map((c: any) => {
+                  const catRaw = String(c?.category || primaryFactor).toUpperCase();
+                  const steps = Array.isArray(c?.steps)
+                    ? c.steps.map((s: any) => String(s || '').trim()).filter(Boolean).slice(0, 12)
+                    : [];
+                  return {
+                    hypothesisId: String(c?.hypothesisId || '').trim() || undefined,
+                    category: validFactors.has(catRaw) ? catRaw : primaryFactor,
+                    causeTitle: String(c?.causeTitle || '').trim(),
+                    steps,
+                    branchRootCause: String(c?.branchRootCause || steps[steps.length - 1] || '').trim(),
+                  };
+                })
+                .filter((c: any) => Boolean(c.causeTitle) && c.steps.length > 0)
+            : [];
+
+        const sumCat = (cat: string) =>
+          (fishboneHypotheses.length > 0 ? fishboneHypotheses : selectedCauses)
+            .filter((h: any) => h.category === cat)
+            .map((h: any) => (h.investigationNotes ? `${h.factorTitle} (${h.investigationNotes})` : h.factorTitle))
+            .join('; ');
+        const leadSteps = whyChains[0]?.steps || [];
 
         return res.status(200).json({
           success: true,
           analysis: {
-            problemStatement: String(parsed?.problemStatement || '').trim(),
+            problemStatement: String(
+              parsed?.problemStatement || existingRootCause?.problemStatement || ''
+            ).trim(),
             fiveWhys: {
-              why1: String(parsed?.fiveWhys?.why1 || '').trim(),
-              why2: String(parsed?.fiveWhys?.why2 || '').trim(),
-              why3: String(parsed?.fiveWhys?.why3 || '').trim(),
-              why4: String(parsed?.fiveWhys?.why4 || '').trim(),
-              why5: String(parsed?.fiveWhys?.why5 || '').trim(),
+              why1: leadSteps[0] || '',
+              why2: leadSteps[1] || '',
+              why3: leadSteps[2] || '',
+              why4: leadSteps[3] || '',
+              why5: leadSteps.length > 5 ? leadSteps.slice(4).join(' -> ') : leadSteps[4] || '',
             },
             fishbone5M: {
-              primaryFactor: validFactors.has(primaryFactorRaw) ? primaryFactorRaw : 'METHOD',
-              man: String(parsed?.fishbone5M?.man || '').trim(),
-              machine: String(parsed?.fishbone5M?.machine || '').trim(),
-              material: String(parsed?.fishbone5M?.material || '').trim(),
-              method: String(parsed?.fishbone5M?.method || '').trim(),
-              environment: String(parsed?.fishbone5M?.environment || '').trim(),
+              primaryFactor,
+              man: sumCat('MAN'),
+              machine: sumCat('MACHINE'),
+              material: sumCat('MATERIAL'),
+              method: sumCat('METHOD'),
+              environment: sumCat('ENVIRONMENT'),
             },
-            rootCauseSummary: String(parsed?.rootCauseSummary || '').trim(),
+            fishboneHypotheses,
+            whyChains,
+            rootCauseSummary:
+              analysisStage === 'FISHBONE' ? '' : String(parsed?.rootCauseSummary || '').trim(),
             analyticalNotes: String(parsed?.analyticalNotes || '').trim(),
-            suggestedEffectivenessCriteria: String(parsed?.suggestedEffectivenessCriteria || '').trim(),
-            capaRecommendations: Array.isArray(parsed?.capaRecommendations)
-              ? parsed.capaRecommendations.slice(0, 6).map((c: any) => {
-                  const dept = String(c?.recommendedDepartment || 'quality').toLowerCase();
-                  return {
-                    actionType:
-                      String(c?.actionType || 'CORRECTIVE').toUpperCase() === 'PREVENTIVE'
-                        ? 'PREVENTIVE'
-                        : 'CORRECTIVE',
-                    title: String(c?.title || '').trim(),
-                    description: String(c?.description || '').trim(),
-                    recommendedDepartment: validDepts.has(dept) ? dept : 'quality',
-                    suggestedDueDays: Math.min(60, Math.max(1, Number(c?.suggestedDueDays) || 7)),
-                    rationale: String(c?.rationale || '').trim(),
-                  };
-                })
-              : [],
+            suggestedEffectivenessCriteria:
+              analysisStage === 'FISHBONE'
+                ? ''
+                : String(parsed?.suggestedEffectivenessCriteria || '').trim(),
+            capaRecommendations:
+              analysisStage === 'FISHBONE'
+                ? []
+                : Array.isArray(parsed?.capaRecommendations)
+                ? parsed.capaRecommendations.slice(0, 6).map((c: any) => {
+                    const dept = String(c?.recommendedDepartment || 'quality').toLowerCase();
+                    return {
+                      actionType:
+                        String(c?.actionType || 'CORRECTIVE').toUpperCase() === 'PREVENTIVE'
+                          ? 'PREVENTIVE'
+                          : 'CORRECTIVE',
+                      title: String(c?.title || '').trim(),
+                      description: String(c?.description || '').trim(),
+                      recommendedDepartment: validDepts.has(dept) ? dept : 'quality',
+                      suggestedDueDays: Math.min(60, Math.max(1, Number(c?.suggestedDueDays) || 7)),
+                      rationale: String(c?.rationale || '').trim(),
+                    };
+                  })
+                : [],
           },
         });
       } catch (err: any) {

@@ -100,31 +100,26 @@ export const DepartmentWorkspaceDashboard: React.FC<DepartmentWorkspaceDashboard
     }
   }, [user]);
 
-  const loadData = async () => {
-    try {
-      // 1. QC Reports & Warehouse GRNs
-      const [reports, grns, notifs] = await Promise.all([
-        qualityService.getReports(),
-        warehouseService.getGrnRecords(),
-        departmentNotificationService.getNotifications()
-      ]);
-      setQcReports(reports);
-      setGrnRecords(grns);
-      setNotifications(notifs);
+  const [summaryStats, setSummaryStats] = useState(() => departmentNotificationService.getSummaryStatsSnapshot());
 
-      // 2. Master Data Counts (Fast count query without loading thousands of full records)
-      try {
-        const countsRes = await fetch('/api/dashboard/counts');
-        const countsData = await countsRes.json();
-        if (countsData.counts) {
-          setRawMaterialsCount(countsData.counts.rawMaterialsCount || 0);
-          setPackagingCount(countsData.counts.packagingCount || 0);
-          setProductsCount(countsData.counts.productsCount || 0);
-          setFormulasCount(countsData.counts.formulasCount || 0);
-          setStockItemsCount(countsData.counts.grnCount || 0);
-        }
-      } catch (err) {
-        // Fallback to local memory caches if available
+  const loadData = async (forceRefresh = false) => {
+    try {
+      const [notifs, countsRes] = await Promise.all([
+        departmentNotificationService.getNotifications(forceRefresh),
+        fetch('/api/dashboard/counts')
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null),
+      ]);
+      setNotifications(notifs);
+      setSummaryStats(departmentNotificationService.getSummaryStatsSnapshot());
+
+      if (countsRes?.counts) {
+        setRawMaterialsCount(countsRes.counts.rawMaterialsCount || 0);
+        setPackagingCount(countsRes.counts.packagingCount || 0);
+        setProductsCount(countsRes.counts.productsCount || 0);
+        setFormulasCount(countsRes.counts.formulasCount || 0);
+        setStockItemsCount(countsRes.counts.grnCount || 0);
+      } else {
         setRawMaterialsCount(materialService.getLocalMaterials().length);
         setPackagingCount(packagingService.getLocalPackagingMaterials().length);
       }
@@ -143,25 +138,17 @@ export const DepartmentWorkspaceDashboard: React.FC<DepartmentWorkspaceDashboard
 
   const handleManualRefresh = () => {
     setIsRefreshing(true);
-    loadData();
+    departmentNotificationService.invalidateCache();
+    loadData(true);
   };
 
   // Compute active department context
   const activeDept = selectedDeptView === 'all' ? user?.department || 'quality' : selectedDeptView;
 
-  // QC specific counts
-  const qcPendingLab = useMemo(() => qcReports.filter(r => r.status === 'QUARANTINE' || r.status === 'QUALITY_CONTROL_PROCESS'), [qcReports]);
-  const qcPendingQm = useMemo(() => qcReports.filter(r => r.status === 'AWAITING_QM_AUTHORIZATION' || (!r.qmSignature && r.status === 'QUALITY_CONTROL_PROCESS')), [qcReports]);
-  const qcReleased = useMemo(() => qcReports.filter(r => r.status === 'PASSED' || r.status === 'PASSED_WITH_DEVIATION' || r.qmDecision === 'RELEASE'), [qcReports]);
-  const qcRejected = useMemo(() => qcReports.filter(r => r.status === 'REJECTED' || r.qmDecision === 'REJECT'), [qcReports]);
-
-  // Warehouse specific counts
-  const whQuarantineGrns = useMemo(() => grnRecords.filter(g => g.qcStatus === 'QUARANTINE'), [grnRecords]);
-  const whReleasedGrns = useMemo(() => grnRecords.filter(g => g.qcStatus === 'RELEASED'), [grnRecords]);
-  const whTodayGrns = useMemo(() => {
-    const todayStr = new Date().toISOString().slice(0, 10);
-    return grnRecords.filter(g => g.receivedDate === todayStr);
-  }, [grnRecords]);
+  // Lightweight aggregate counts from summary endpoint
+  const qcPendingLab = useMemo(() => new Array(summaryStats.qcPendingLabCount || 0), [summaryStats.qcPendingLabCount]);
+  const qcPendingQm = useMemo(() => new Array(summaryStats.qcPendingQmCount || 0), [summaryStats.qcPendingQmCount]);
+  const whQuarantineGrns = useMemo(() => new Array(summaryStats.whQuarantineCount || 0), [summaryStats.whQuarantineCount]);
 
   // Determine current factory shift
   const currentShift = useMemo(() => {

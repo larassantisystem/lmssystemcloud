@@ -10,9 +10,30 @@ export interface DepartmentImpact {
   hasImpact: boolean;
 }
 
+export type FishboneFactorCategory = 'MAN' | 'MACHINE' | 'MATERIAL' | 'METHOD' | 'ENVIRONMENT';
+export type FishboneHypothesisStatus = 'INVESTIGATING' | 'ELIMINATED' | 'SELECTED';
+
+export interface FishboneHypothesisItem {
+  id: string;
+  category: FishboneFactorCategory;
+  factorTitle: string;
+  investigationNotes: string;
+  status: FishboneHypothesisStatus;
+  updatedAt?: string;
+}
+
+export interface WhyChainBranch {
+  id: string;
+  hypothesisId: string;
+  category: FishboneFactorCategory;
+  causeTitle: string;
+  steps: string[];
+  branchRootCause?: string;
+}
+
 export interface RootCauseAnalysis {
-  method: '5_WHYS' | 'FISHBONE' | 'GENERAL';
-  category: 'MAN' | 'MACHINE' | 'MATERIAL' | 'METHOD' | 'ENVIRONMENT';
+  method: '5_WHYS' | 'FISHBONE' | 'GENERAL' | 'TIERED_FISHBONE_WHY';
+  category: FishboneFactorCategory;
   problemStatement: string;
   why1?: string;
   why2?: string;
@@ -20,13 +41,15 @@ export interface RootCauseAnalysis {
   why4?: string;
   why5?: string;
   fishbone5M?: {
-    primaryFactor: 'MAN' | 'MACHINE' | 'MATERIAL' | 'METHOD' | 'ENVIRONMENT';
+    primaryFactor: FishboneFactorCategory;
     man?: string;
     machine?: string;
     material?: string;
     method?: string;
     environment?: string;
   };
+  fishboneHypotheses?: FishboneHypothesisItem[];
+  whyChains?: WhyChainBranch[];
   summary: string;
 }
 
@@ -86,6 +109,28 @@ export interface DeviationTimelineEvent {
   stage?: string;
 }
 
+export type DeviationProductRecoveryStatus =
+  | 'PENDING'
+  | 'NOT_REQUIRED'
+  | 'IN_PROGRESS'
+  | 'RELEASED'
+  | 'REJECTED';
+
+export interface DeviationProductRecoveryData {
+  status: DeviationProductRecoveryStatus;
+  recoveryMethod: string;
+  bulkLotRef: string;
+  actionPlan: string;
+  retestResult: string;
+  releaseDecisionNote: string;
+  picName?: string;
+  targetDate?: string;
+  evidenceFiles: DeviationEvidenceFile[];
+  updatedByName?: string;
+  updatedByNik?: string;
+  updatedAt?: string;
+}
+
 export interface DeviationWorkflowData {
   schemaVersion: 2;
   incidentDate: string;
@@ -108,6 +153,7 @@ export interface DeviationWorkflowData {
     executedBy?: string;
     executedAt?: string;
   };
+  productRecovery?: DeviationProductRecoveryData;
   deptReviews: DeviationDeptReviewItem[];
   effectiveness: {
     criteria: string;
@@ -140,29 +186,43 @@ export const SIX_STEP_DEVIATION_DEFINITIONS: Array<{
   },
   {
     step: 3,
-    key: 'DEPT_REVIEW',
-    title: 'Kajian Dampak Lintas Departemen',
-    subtitle: 'Pengisian dampak oleh departemen terkait & review kelayakan oleh QA',
+    key: 'PRODUCT_RECOVERY',
+    title: 'Product Recovery',
+    subtitle: 'Tindakan penyelamatan bulk, uji ulang QC, & verifikasi agar bulk tetap dapat dirilis',
   },
   {
     step: 4,
-    key: 'ROOT_CAUSE_CAPA',
-    title: 'Analisa Root Cause & Penetapan CAPA',
-    subtitle: 'Asisten AI RCA, 5-Why / Fishbone 5M, & pembuatan CA/PA terpusat',
+    key: 'DEPT_REVIEW',
+    title: 'Kajian Dampak Lintas Departemen',
+    subtitle: 'Pengisian penilaian dampak oleh departemen terkait & review kelayakan oleh QA',
   },
   {
     step: 5,
-    key: 'CAPA_IMPLEMENTATION',
-    title: 'Pelaksanaan CAPA',
-    subtitle: 'Tautan langsung per nomor CA/PA menuju menu Kontrol CAPA',
+    key: 'ROOT_CAUSE_CAPA',
+    title: 'Analisa Root Cause & CAPA (CA & PA)',
+    subtitle: 'RCA Bertingkat (Fishbone 5M -> Investigasi -> Why Dinamis) & penetapan Corrective + Preventive Action',
   },
   {
     step: 6,
+    key: 'CAPA_IMPLEMENTATION',
+    title: 'Pelaksanaan CAPA',
+    subtitle: 'Pemantauan tiket CA & PA beserta tautan langsung ke menu Kontrol CAPA',
+  },
+  {
+    step: 7,
     key: 'EFFECTIVENESS_CLOSURE',
     title: 'Verifikasi Efektivitas & Penutupan',
     subtitle: 'Evaluasi efektivitas QA/QM, penutupan laporan, & ekspor PDF CPKB',
   },
 ];
+
+export const PRODUCT_RECOVERY_STATUS_LABELS: Record<DeviationProductRecoveryStatus, string> = {
+  PENDING: 'Menunggu Rencana Recovery',
+  NOT_REQUIRED: 'Tidak Perlu Recovery',
+  IN_PROGRESS: 'Proses Recovery Berjalan',
+  RELEASED: 'Bulk Terselamatkan & Layak Rilis',
+  REJECTED: 'Recovery Gagal / Ditolak',
+};
 
 export const DEVIATION_EVIDENCE_ROLE_LABELS: Record<DeviationEvidenceRole, string> = {
   FIELD_PHOTO: 'Foto Kondisi Lapangan',
@@ -230,6 +290,15 @@ export function createDefaultDeviationWorkflow(params?: {
       required: false,
       executed: false,
     },
+    productRecovery: {
+      status: 'PENDING',
+      recoveryMethod: '',
+      bulkLotRef: '',
+      actionPlan: '',
+      retestResult: '',
+      releaseDecisionNote: '',
+      evidenceFiles: [],
+    },
     deptReviews: depts.map((dept) => {
       const key = String(dept || '').trim().toLowerCase();
       return {
@@ -277,9 +346,9 @@ export const DEVIATION_DEPARTMENT_LABELS: Record<string, string> = {
 };
 
 export const DEVIATION_SEVERITY_SLA_DAYS: Record<DeviationSeverity, number> = {
-  CRITICAL: 3,
-  MAJOR: 7,
-  MINOR: 14,
+  CRITICAL: 1,
+  MAJOR: 3,
+  MINOR: 5,
 };
 
 export function getDeviationDepartmentLabel(dept?: string): string {
@@ -287,18 +356,47 @@ export function getDeviationDepartmentLabel(dept?: string): string {
   return DEVIATION_DEPARTMENT_LABELS[key] || (dept ? dept.toUpperCase() : '-');
 }
 
+function toLocalDayUtcMs(dateInput: string | number | Date): number | null {
+  const d = dateInput instanceof Date ? dateInput : new Date(dateInput);
+  if (Number.isNaN(d.getTime())) return null;
+  return Date.UTC(d.getFullYear(), d.getMonth(), d.getDate());
+}
+
+/**
+ * Counts working days (Hari Kerja / HK: Senin–Jumat) elapsed after start date up to end date.
+ */
+export function countWorkingDaysElapsed(
+  startDateInput: string | number | Date,
+  endDateInput: string | number | Date = Date.now()
+): number {
+  const startDayMs = toLocalDayUtcMs(startDateInput);
+  const endDayMs = toLocalDayUtcMs(endDateInput);
+  if (startDayMs === null || endDayMs === null || endDayMs <= startDayMs) return 0;
+
+  const diffDays = Math.round((endDayMs - startDayMs) / 86400000);
+  const fullWeeks = Math.floor(diffDays / 7);
+  let workingDays = fullWeeks * 5;
+  const remDays = diffDays % 7;
+
+  for (let i = 1; i <= remDays; i += 1) {
+    const dow = new Date(startDayMs + i * 86400000).getUTCDay();
+    if (dow !== 0 && dow !== 6) {
+      workingDays += 1;
+    }
+  }
+  return workingDays;
+}
+
 export function getDeviationAgeDays(deviation: Pick<DeviationReport, 'createdAt' | 'closedAt' | 'status'>): number {
-  const startMs = new Date(deviation.createdAt).getTime();
-  if (Number.isNaN(startMs)) return 0;
-  const endMs =
+  const endSource =
     deviation.status === 'CLOSED' && deviation.closedAt && !Number.isNaN(new Date(deviation.closedAt).getTime())
-      ? new Date(deviation.closedAt).getTime()
+      ? deviation.closedAt
       : Date.now();
-  return Math.max(0, Math.floor((endMs - startMs) / 86400000));
+  return countWorkingDaysElapsed(deviation.createdAt, endSource);
 }
 
 export function getDeviationSlaDays(severity: DeviationSeverity): number {
-  return DEVIATION_SEVERITY_SLA_DAYS[severity] ?? 14;
+  return DEVIATION_SEVERITY_SLA_DAYS[severity] ?? 5;
 }
 
 export function getDeviationSlaOverdueDays(

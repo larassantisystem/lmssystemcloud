@@ -262,23 +262,21 @@ export const RndPackagingTab: React.FC<RndPackagingTabProps> = ({
     setValidationErrors([]);
 
     const currentQc = parseQcParameters(pm.qcParameters);
-    setPmQcParams(
-      currentQc.length > 0
-        ? [...currentQc]
-        : DEFAULT_QC_PARAMS.map(p => ({ ...p }))
-    );
+    setPmQcParams(currentQc.length > 0 ? [...currentQc] : []);
 
     setShowFormModal(true);
 
     // Ambil detail lengkap (qc_parameters & reorder_point) secara on-demand
     try {
-      const full = await packagingService.getPackagingMaterialDetail(pm.id);
+      const full = await packagingService.getPackagingMaterialDetail(pm.id, true);
       if (full) {
         setEditingPM(full);
         if (full.reorderPoint !== undefined) setPmReorderPoint(full.reorderPoint);
         const fullQc = parseQcParameters(full.qcParameters);
         if (fullQc.length > 0) {
           setPmQcParams([...fullQc]);
+        } else if (currentQc.length === 0) {
+          setPmQcParams(DEFAULT_QC_PARAMS.map(p => ({ ...p })));
         }
       }
     } catch (e) {

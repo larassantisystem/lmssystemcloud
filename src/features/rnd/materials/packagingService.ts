@@ -33,9 +33,9 @@ if (typeof window !== 'undefined' && window.localStorage) {
 }
 
 export const packagingService = {
-  getPackagingMaterialDetail: async (id: string): Promise<PackagingMaterial | null> => {
+  getPackagingMaterialDetail: async (id: string, forceRefresh = false): Promise<PackagingMaterial | null> => {
     if (!id) return null;
-    const cached = detailCache.get(id);
+    const cached = !forceRefresh ? detailCache.get(id) : undefined;
     if (cached && (Date.now() - cached.timestamp < CACHE_TTL_MS)) {
       return cached.data;
     }
@@ -56,6 +56,9 @@ export const packagingService = {
         return inMemoryPackaging.find(p => p.id === id) || null;
       }
 
+      const primaryParams = parseJsonArray(data.qc_parameters || data.qcParameters, []);
+      const resolvedParams = primaryParams.length > 0 ? primaryParams : parseJsonArray(data.qc_parameters_json, []);
+
       const fullItem: PackagingMaterial = {
         id: data.id,
         code: data.code,
@@ -68,7 +71,7 @@ export const packagingService = {
         manufacturer: data.manufacturer || data.supplier || '',
         storageLocation: data.storage_location || data.storageLocation || '',
         storageConditions: data.storage_conditions || data.storageConditions || '',
-        qcParameters: parseJsonArray(data.qc_parameters || data.qcParameters, []),
+        qcParameters: resolvedParams,
         reorderPoint: data.reorder_point ?? data.reorderPoint ?? 100,
         lastModifiedBy: data.last_modified_by || data.lastModifiedBy,
         lastModifiedAt: data.last_modified_at || data.lastModifiedAt,
@@ -337,28 +340,32 @@ export const packagingService = {
         try {
           const { data, error } = await supabase
             .from('packaging_materials')
-            .select('id, code, spec_number, name, type, unit, unit_capacity_grams, supplier, manufacturer, storage_conditions, qc_parameters')
+            .select('id, code, spec_number, name, type, unit, unit_capacity_grams, supplier, manufacturer, storage_conditions, qc_parameters, qc_parameters_json')
             .order('code', { ascending: true })
             .limit(5000);
 
           if (!error && data && data.length > 0) {
-            const mapped: PackagingMaterial[] = data.map((p: any) => ({
-              id: p.id,
-              code: p.code,
-              specNumber: p.spec_number || p.specNumber || `SP-BK-${p.code}`,
-              name: p.name,
-              type: p.type || 'primary',
-              unit: p.unit || 'Pcs',
-              unitCapacityGrams: p.unit_capacity_grams ?? p.unitCapacityGrams,
-              supplier: p.supplier || p.manufacturer || '',
-              manufacturer: p.manufacturer || p.supplier || '',
-              storageLocation: p.storage_location || '',
-              storageConditions: p.storage_conditions || p.storageConditions || '',
-              qcParameters: parseJsonArray(p.qc_parameters, []),
-              reorderPoint: p.reorder_point ?? 100,
-              lastModifiedBy: p.last_modified_by,
-              lastModifiedAt: p.last_modified_at,
-            }));
+            const mapped: PackagingMaterial[] = data.map((p: any) => {
+              const primaryParams = parseJsonArray(p.qc_parameters, []);
+              const resolvedParams = primaryParams.length > 0 ? primaryParams : parseJsonArray(p.qc_parameters_json, []);
+              return {
+                id: p.id,
+                code: p.code,
+                specNumber: p.spec_number || p.specNumber || `SP-BK-${p.code}`,
+                name: p.name,
+                type: p.type || 'primary',
+                unit: p.unit || 'Pcs',
+                unitCapacityGrams: p.unit_capacity_grams ?? p.unitCapacityGrams,
+                supplier: p.supplier || p.manufacturer || '',
+                manufacturer: p.manufacturer || p.supplier || '',
+                storageLocation: p.storage_location || '',
+                storageConditions: p.storage_conditions || p.storageConditions || '',
+                qcParameters: resolvedParams,
+                reorderPoint: p.reorder_point ?? 100,
+                lastModifiedBy: p.last_modified_by,
+                lastModifiedAt: p.last_modified_at,
+              };
+            });
             inMemoryPackaging = mapped;
             lastFetchTime = Date.now();
             return mapped;
@@ -421,6 +428,7 @@ export const packagingService = {
 
         const resolvedId = existingId || validId;
 
+        const normalizedQcParams = normalizedItem.qcParameters || [];
         const payload = {
           id: resolvedId,
           code: itemCode,
@@ -433,10 +441,22 @@ export const packagingService = {
           manufacturer: normalizedItem.manufacturer || normalizedItem.supplier || '',
           storage_location: normalizedItem.storageLocation || '',
           storage_conditions: normalizedItem.storageConditions || '',
-          qc_parameters: normalizedItem.qcParameters || [],
+          qc_parameters: normalizedQcParams,
+          qc_parameters_json: JSON.stringify(normalizedQcParams),
           reorder_point: normalizedItem.reorderPoint ?? 100,
           last_modified_by: normalizedItem.lastModifiedBy || 'Staff RnD',
           last_modified_at: normalizedItem.lastModifiedAt || new Date().toISOString(),
+        };
+
+        const notifyMasterUpdated = () => {
+          packagingService.invalidateCache();
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(
+              new CustomEvent('master_materials_updated', {
+                detail: { type: 'packaging', code: itemCode, name: normalizedItem.name },
+              })
+            );
+          }
         };
 
         if (existingId) {
@@ -457,6 +477,7 @@ export const packagingService = {
               return { success: false, error: `${fallbackError.message} (${fallbackError.code})` };
             }
           }
+          notifyMasterUpdated();
           return { success: true, updatedId: resolvedId };
         } else {
           // INSERT new record
@@ -474,17 +495,27 @@ export const packagingService = {
               if (retryUpdateError) {
                 return { success: false, error: `${retryUpdateError.message} (${retryUpdateError.code})` };
               }
+              notifyMasterUpdated();
               return { success: true, updatedId: resolvedId };
             }
             console.error('[Supabase Audit] Error inserting packaging_material:', insertError);
             return { success: false, error: `${insertError.message} (${insertError.code})` };
           }
+          notifyMasterUpdated();
           return { success: true, updatedId: resolvedId };
         }
       } catch (err: any) {
         console.error('[Supabase Audit] Exception during packaging_material save:', err);
         return { success: false, error: err.message || String(err) };
       }
+    }
+    packagingService.invalidateCache();
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('master_materials_updated', {
+          detail: { type: 'packaging', code: normalizedItem.code, name: normalizedItem.name },
+        })
+      );
     }
     return { success: true };
   },
@@ -507,6 +538,7 @@ export const packagingService = {
         const chunk = normalizedList.slice(i, i + CHUNK_SIZE);
         const payloads = chunk.map((item) => {
           const itemCode = item.code.trim().toUpperCase();
+          const normalizedQcParams = item.qcParameters || [];
           return {
             id: ensureUUID(item.id),
             code: itemCode,
@@ -519,7 +551,8 @@ export const packagingService = {
             manufacturer: item.manufacturer || item.supplier || '',
             storage_location: item.storageLocation || '',
             storage_conditions: item.storageConditions || '',
-            qc_parameters: item.qcParameters || [],
+            qc_parameters: normalizedQcParams,
+            qc_parameters_json: JSON.stringify(normalizedQcParams),
             last_modified_by: item.lastModifiedBy || 'Staff RnD',
             last_modified_at: item.lastModifiedAt || new Date().toISOString(),
           };
@@ -537,6 +570,10 @@ export const packagingService = {
           console.error(`[Supabase Audit] Batch packaging upsert error at chunk [${i}]:`, err?.message || err);
         }
       }
+    }
+    packagingService.invalidateCache();
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('master_materials_updated', { detail: { type: 'packaging' } }));
     }
   },
 
@@ -556,6 +593,10 @@ export const packagingService = {
       } catch (err) {
         console.error('[Supabase Audit] Supabase delete packaging material error:', err);
       }
+    }
+    packagingService.invalidateCache();
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('master_materials_updated', { detail: { type: 'packaging', code } }));
     }
   },
 };

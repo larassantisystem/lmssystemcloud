@@ -57,7 +57,7 @@ export const DeviationDetailModal: React.FC<DeviationDetailModalProps> = ({
   const [newImpactDesc, setNewImpactDesc] = useState<string>('');
 
   // RCA Form State
-  const [rcaMethod, setRcaMethod] = useState<'5_WHYS' | 'FISHBONE' | 'GENERAL'>(deviation?.rootCause?.method || '5_WHYS');
+  const [rcaMethod, setRcaMethod] = useState<'5_WHYS' | 'FISHBONE' | 'GENERAL' | 'TIERED_FISHBONE_WHY'>(deviation?.rootCause?.method || '5_WHYS');
   const [rcaCategory, setRcaCategory] = useState<'MAN' | 'MACHINE' | 'MATERIAL' | 'METHOD' | 'ENVIRONMENT'>(deviation?.rootCause?.category || 'PROCESS' as any);
   const [problemStatement, setProblemStatement] = useState(deviation?.rootCause?.problemStatement || deviation?.description || '');
   const [why1, setWhy1] = useState(deviation?.rootCause?.why1 || '');

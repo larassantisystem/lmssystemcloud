@@ -86,7 +86,7 @@ const DeviationLegacyDetailWorkspace: React.FC<DeviationDetailWorkspaceProps> = 
   const [reviewDesc, setReviewDesc] = useState<string>('');
 
   // Stage 3: RCA form state
-  const [rcaMethod, setRcaMethod] = useState<'5_WHYS' | 'FISHBONE' | 'GENERAL'>(
+  const [rcaMethod, setRcaMethod] = useState<'5_WHYS' | 'FISHBONE' | 'GENERAL' | 'TIERED_FISHBONE_WHY'>(
     deviation.rootCause?.method || '5_WHYS'
   );
   const [rcaCategory, setRcaCategory] = useState<'MAN' | 'MACHINE' | 'MATERIAL' | 'METHOD' | 'ENVIRONMENT'>(
@@ -622,7 +622,7 @@ const DeviationLegacyDetailWorkspace: React.FC<DeviationDetailWorkspaceProps> = 
                     : 'text-slate-800'
                 }`}
               >
-                {deviation.severity} (SLA {slaDays}h)
+                {deviation.severity} (SLA {slaDays} HK)
               </span>
             </div>
 
@@ -639,8 +639,8 @@ const DeviationLegacyDetailWorkspace: React.FC<DeviationDetailWorkspaceProps> = 
                   slaOverdueDays > 0 ? 'text-red-700' : 'text-slate-900'
                 }`}
               >
-                {ageDays} hari
-                {slaOverdueDays > 0 ? ` · Lewat SLA ${slaOverdueDays}h` : ''}
+                {ageDays} HK
+                {slaOverdueDays > 0 ? ` · Lewat SLA ${slaOverdueDays} HK` : ''}
               </span>
             </div>
 
@@ -852,13 +852,13 @@ const DeviationLegacyDetailWorkspace: React.FC<DeviationDetailWorkspaceProps> = 
                       onChange={(e) => handleUpdateSeverity(e.target.value as DeviationSeverity)}
                       className="w-full border border-slate-300 rounded-lg px-3 py-2 text-xs font-semibold bg-white focus:outline-none focus:ring-2 focus:ring-slate-900"
                     >
-                      <option value="MINOR">MINOR (SLA 14 Hari)</option>
-                      <option value="MAJOR">MAJOR (SLA 7 Hari)</option>
-                      <option value="CRITICAL">CRITICAL (SLA 3 Hari)</option>
+                      <option value="MINOR">MINOR (SLA 5 HK)</option>
+                      <option value="MAJOR">MAJOR (SLA 3 HK)</option>
+                      <option value="CRITICAL">CRITICAL (SLA 1 HK)</option>
                     </select>
                   ) : (
                     <p className="font-bold text-slate-900">
-                      {deviation.severity} (SLA {slaDays} Hari)
+                      {deviation.severity} (SLA {slaDays} HK)
                     </p>
                   )}
                 </div>

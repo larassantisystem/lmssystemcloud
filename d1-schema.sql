@@ -113,6 +113,7 @@ CREATE INDEX IF NOT EXISTS idx_qc_grn_number ON qc_inspection_reports(grn_number
 CREATE INDEX IF NOT EXISTS idx_qc_status ON qc_inspection_reports(status);
 CREATE INDEX IF NOT EXISTS idx_qc_material_code ON qc_inspection_reports(material_code);
 CREATE INDEX IF NOT EXISTS idx_qc_reports_created_at ON qc_inspection_reports(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_qc_reports_status_created ON qc_inspection_reports(status, created_at DESC);
 
 -- 3. MASTER DATA BAHAN BAKU (RAW MATERIALS)
 CREATE TABLE IF NOT EXISTS raw_materials (
@@ -146,6 +147,8 @@ CREATE TABLE IF NOT EXISTS raw_materials (
 
 CREATE INDEX IF NOT EXISTS idx_raw_code ON raw_materials(code);
 CREATE INDEX IF NOT EXISTS idx_raw_name ON raw_materials(name);
+CREATE INDEX IF NOT EXISTS idx_raw_code_nocase ON raw_materials(code COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_raw_name_nocase ON raw_materials(name COLLATE NOCASE);
 
 -- 4. MASTER DATA BAHAN KEMAS (PACKAGING MATERIALS)
 CREATE TABLE IF NOT EXISTS packaging_materials (
@@ -175,6 +178,8 @@ CREATE TABLE IF NOT EXISTS packaging_materials (
 
 CREATE INDEX IF NOT EXISTS idx_packaging_code ON packaging_materials(code);
 CREATE INDEX IF NOT EXISTS idx_packaging_name ON packaging_materials(name);
+CREATE INDEX IF NOT EXISTS idx_packaging_code_nocase ON packaging_materials(code COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_packaging_name_nocase ON packaging_materials(name COLLATE NOCASE);
 
 -- 5. MASTER DATA PRODUK (PRODUCTS)
 CREATE TABLE IF NOT EXISTS products (

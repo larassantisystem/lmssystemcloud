@@ -89,6 +89,13 @@ function mapDbRowToDeviation(d: any): DeviationReport {
         ...base.batchQuarantine,
         ...(rawWorkflow?.batchQuarantine || {}),
       },
+      productRecovery: {
+        ...base.productRecovery!,
+        ...(rawWorkflow?.productRecovery || {}),
+        evidenceFiles: Array.isArray(rawWorkflow?.productRecovery?.evidenceFiles)
+          ? rawWorkflow.productRecovery.evidenceFiles
+          : [],
+      },
       deptReviews:
         Array.isArray(rawWorkflow?.deptReviews) && rawWorkflow.deptReviews.length > 0
           ? rawWorkflow.deptReviews.map((rev) => ({

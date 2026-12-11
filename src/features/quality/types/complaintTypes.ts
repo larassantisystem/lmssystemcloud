@@ -492,7 +492,7 @@ export const TEN_STEP_DEFINITIONS: ReadonlyArray<{
     key: 'ROOT_CAUSE_CAPA',
     title: 'Root Cause & CAPA',
     actor: 'QA & Dept Terkait',
-    description: 'Penetapan akar penyebab dan rencana tindakan perbaikan/pencegahan.',
+    description: 'RCA bertingkat (Fishbone 5M, investigasi penyebab, Why dinamis) & rencana CAPA.',
   },
   {
     step: 8,

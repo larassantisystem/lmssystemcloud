@@ -262,14 +262,23 @@ export const QualityModule: React.FC<QualityModuleProps> = ({
       });
     };
 
+    const handleMasterUpdate = () => {
+      qualityService.invalidateCache();
+      qualityService.getReports(true).then((data) => {
+        setReports(data);
+      });
+    };
+
     window.addEventListener('qc_reports_updated', handleUpdate);
     window.addEventListener('qc_sampling_updated', handleUpdate);
     window.addEventListener('warehouse_grn_updated', handleUpdate);
+    window.addEventListener('master_materials_updated', handleMasterUpdate);
 
     return () => {
       window.removeEventListener('qc_reports_updated', handleUpdate);
       window.removeEventListener('qc_sampling_updated', handleUpdate);
       window.removeEventListener('warehouse_grn_updated', handleUpdate);
+      window.removeEventListener('master_materials_updated', handleMasterUpdate);
     };
   }, []);
 

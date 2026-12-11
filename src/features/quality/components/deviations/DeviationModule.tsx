@@ -667,9 +667,9 @@ export const DeviationModule: React.FC<DeviationModuleProps> = ({ currentUser })
                   className="w-full text-xs bg-slate-50 border border-slate-200 rounded-lg pl-8 pr-2.5 py-2 focus:outline-none focus:ring-2 focus:ring-orange-500 text-slate-700 font-medium cursor-pointer"
                 >
                   <option value="ALL">Semua Keparahan</option>
-                  <option value="CRITICAL">Kritis (SLA 3 hari)</option>
-                  <option value="MAJOR">Mayor (SLA 7 hari)</option>
-                  <option value="MINOR">Minor (SLA 14 hari)</option>
+                  <option value="CRITICAL">Kritis (SLA 1 HK)</option>
+                  <option value="MAJOR">Mayor (SLA 3 HK)</option>
+                  <option value="MINOR">Minor (SLA 5 HK)</option>
                 </select>
               </div>
             </div>
@@ -891,20 +891,20 @@ export const DeviationModule: React.FC<DeviationModuleProps> = ({ currentUser })
                         </div>
                         <div className="text-[11px] text-slate-700 font-semibold mt-1 flex items-center gap-1 tabular-nums">
                           <Clock className="w-3 h-3 text-slate-400 shrink-0" />
-                          <span>Umur: {ageDays} hari</span>
+                          <span>Umur: {ageDays} HK</span>
                         </div>
                         {deviation.status === 'CLOSED' ? (
                           <span className="text-[10px] text-emerald-700 font-medium mt-0.5 block tabular-nums">
-                            Ditutup ({slaDays}h SLA)
+                            Ditutup ({slaDays} HK SLA)
                           </span>
                         ) : overdueDays > 0 ? (
                           <span className="text-[10px] text-rose-700 font-bold mt-0.5 flex items-center gap-1 tabular-nums">
                             <AlertTriangle className="w-3 h-3 shrink-0" />
-                            <span>Lewat SLA +{overdueDays} hari</span>
+                            <span>Lewat SLA +{overdueDays} HK</span>
                           </span>
                         ) : (
                           <span className="text-[10px] text-slate-500 mt-0.5 block tabular-nums">
-                            SLA {slaDays}h (sisa {remainingSla}h)
+                            SLA {slaDays} HK (sisa {remainingSla} HK)
                           </span>
                         )}
                       </td>
@@ -1061,7 +1061,7 @@ export const DeviationModule: React.FC<DeviationModuleProps> = ({ currentUser })
               <strong className="text-slate-800">{enrichedList.length}</strong> laporan deviasi
             </span>
             <span>
-              Standar SLA CPKB: Kritis ≤ 3 hari · Mayor ≤ 7 hari · Minor ≤ 14 hari
+              Standar SLA CPKB: Kritis ≤ 1 HK · Mayor ≤ 3 HK · Minor ≤ 5 HK (Hari Kerja)
             </span>
           </div>
         )}

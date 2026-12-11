@@ -215,9 +215,9 @@ export const materialService = {
     };
   },
 
-  getMaterialById: async (id: string): Promise<RawMaterial | null> => {
+  getMaterialById: async (id: string, forceRefresh = false): Promise<RawMaterial | null> => {
     if (!id) return null;
-    const cached = materialDetailCache.get(id);
+    const cached = !forceRefresh ? materialDetailCache.get(id) : undefined;
     if (cached && (Date.now() - cached.timestamp < CACHE_TTL_MS)) {
       return cached.data;
     }
@@ -243,6 +243,8 @@ export const materialService = {
           };
           const rawCats = parseJsonArray<string>(data.categories, []);
           const resolvedCategories = rawCats.length > 0 ? rawCats : (data.category ? [data.category] : ['active']);
+          const primaryParams = parseJsonArray(data.qc_parameters, []);
+          const resolvedParams = primaryParams.length > 0 ? primaryParams : parseJsonArray(data.qc_parameters_json, []);
 
           const fullItem: RawMaterial = {
             id: data.id,
@@ -259,7 +261,7 @@ export const materialService = {
             sdsFileName: data.sds_file_name,
             approvedSubstitutes: parseJsonArray(data.approved_substitutes, []),
             manufacturer: data.manufacturer || '',
-            qcParameters: parseJsonArray(data.qc_parameters, []),
+            qcParameters: resolvedParams,
             supplierLeadTimeDays: data.supplier_lead_time_days ?? 14,
             reorderPoint: data.reorder_point ?? 50,
             lastModifiedBy: data.last_modified_by,
@@ -324,7 +326,7 @@ export const materialService = {
         try {
           const { data, error } = await supabase
             .from('raw_materials')
-            .select('id, code, spec_number, name, chemical_name, category, categories, other_category_specification, manufacturer, storage_conditions, qc_parameters')
+            .select('id, code, spec_number, name, chemical_name, category, categories, other_category_specification, manufacturer, storage_conditions, qc_parameters, qc_parameters_json')
             .order('code', { ascending: true })
             .limit(5000);
 
@@ -334,6 +336,8 @@ export const materialService = {
               const resolvedCategories = rawCats.length > 0 
                 ? rawCats 
                 : (m.category ? [m.category] : ['active']);
+              const primaryParams = parseJsonArray(m.qc_parameters, []);
+              const resolvedParams = primaryParams.length > 0 ? primaryParams : parseJsonArray(m.qc_parameters_json, []);
 
               return {
                 id: m.id,
@@ -350,7 +354,7 @@ export const materialService = {
                 sdsFileName: undefined,
                 approvedSubstitutes: [],
                 manufacturer: m.manufacturer || '',
-                qcParameters: parseJsonArray(m.qc_parameters, []),
+                qcParameters: resolvedParams,
                 supplierLeadTimeDays: 14,
                 reorderPoint: 50,
                 lastModifiedBy: m.last_modified_by,
@@ -419,6 +423,7 @@ export const materialService = {
 
         const resolvedId = existingId || validId;
 
+        const normalizedQcParams = normalizedItem.qcParameters || [];
         const payload = {
           id: resolvedId,
           code: itemCode,
@@ -431,11 +436,23 @@ export const materialService = {
           sds_doc_number: normalizedItem.sdsDocNumber || '',
           approved_substitutes: normalizedItem.approvedSubstitutes || [],
           manufacturer: normalizedItem.manufacturer || '',
-          qc_parameters: normalizedItem.qcParameters || [],
+          qc_parameters: normalizedQcParams,
+          qc_parameters_json: JSON.stringify(normalizedQcParams),
           supplier_lead_time_days: normalizedItem.supplierLeadTimeDays || 14,
           reorder_point: normalizedItem.reorderPoint ?? 50,
           last_modified_by: normalizedItem.lastModifiedBy || 'Staff RnD',
           last_modified_at: normalizedItem.lastModifiedAt || new Date().toISOString(),
+        };
+
+        const notifyMasterUpdated = () => {
+          materialService.invalidateCache();
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(
+              new CustomEvent('master_materials_updated', {
+                detail: { type: 'raw', code: itemCode, name: normalizedItem.name },
+              })
+            );
+          }
         };
 
         if (existingId) {
@@ -457,6 +474,7 @@ export const materialService = {
               return { success: false, error: `${fallbackError.message} (${fallbackError.code})` };
             }
           }
+          notifyMasterUpdated();
           return { success: true, updatedId: resolvedId };
         } else {
           // INSERT new record
@@ -475,17 +493,27 @@ export const materialService = {
               if (retryUpdateError) {
                 return { success: false, error: `${retryUpdateError.message} (${retryUpdateError.code})` };
               }
+              notifyMasterUpdated();
               return { success: true, updatedId: resolvedId };
             }
             console.error('[Supabase Audit] Error inserting raw_material:', insertError);
             return { success: false, error: `${insertError.message} (${insertError.code})` };
           }
+          notifyMasterUpdated();
           return { success: true, updatedId: resolvedId };
         }
       } catch (err: any) {
         console.error('[Supabase Audit] Exception during raw_material save:', err);
         return { success: false, error: err.message || String(err) };
       }
+    }
+    materialService.invalidateCache();
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('master_materials_updated', {
+          detail: { type: 'raw', code: normalizedItem.code, name: normalizedItem.name },
+        })
+      );
     }
     return { success: true };
   },
@@ -508,6 +536,7 @@ export const materialService = {
         const chunk = normalizedList.slice(i, i + CHUNK_SIZE);
         const payloads = chunk.map((item) => {
           const itemCode = item.code.trim().toUpperCase();
+          const normalizedQcParams = item.qcParameters || [];
           return {
             id: ensureUUID(item.id),
             code: itemCode,
@@ -520,7 +549,8 @@ export const materialService = {
             sds_doc_number: item.sdsDocNumber || '',
             approved_substitutes: item.approvedSubstitutes || [],
             manufacturer: item.manufacturer || '',
-            qc_parameters: item.qcParameters || [],
+            qc_parameters: normalizedQcParams,
+            qc_parameters_json: JSON.stringify(normalizedQcParams),
             supplier_lead_time_days: item.supplierLeadTimeDays || 14,
             last_modified_by: item.lastModifiedBy || 'Staff RnD',
             last_modified_at: item.lastModifiedAt || new Date().toISOString(),
@@ -540,6 +570,10 @@ export const materialService = {
         }
       }
     }
+    materialService.invalidateCache();
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('master_materials_updated', { detail: { type: 'raw' } }));
+    }
   },
 
   deleteMaterial: async (id: string, code?: string): Promise<void> => {
@@ -558,6 +592,10 @@ export const materialService = {
       } catch (err) {
         console.error('[Supabase Audit] Supabase delete raw material error:', err);
       }
+    }
+    materialService.invalidateCache();
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('master_materials_updated', { detail: { type: 'raw', code } }));
     }
   },
 

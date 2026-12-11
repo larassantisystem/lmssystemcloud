@@ -1,3 +1,7 @@
+import {
+  FishboneFactorCategory,
+  FishboneHypothesisStatus,
+} from '../types/deviationTypes';
 import { Fishbone5MData } from '../types/complaintTypes';
 
 export interface RcaCapaAiDeptFindingInput {
@@ -14,8 +18,42 @@ export interface RcaCapaAiExistingCapaInput {
   status: string;
 }
 
+export type RcaAiAnalysisStage = 'FISHBONE' | 'WHY_CAPA' | 'FULL';
+export type RcaCapaScope = 'PREVENTIVE_PRIMARY' | 'ALL';
+
+export interface RcaCapaAiSelectedCauseInput {
+  hypothesisId?: string;
+  category: FishboneFactorCategory;
+  factorTitle: string;
+  investigationNotes: string;
+}
+
+export interface RcaCapaAiEliminatedCauseInput {
+  category: FishboneFactorCategory;
+  factorTitle: string;
+  investigationNotes?: string;
+}
+
+export interface RcaCapaAiHypothesisItem {
+  id?: string;
+  category: FishboneFactorCategory;
+  factorTitle: string;
+  investigationNotes: string;
+  status: FishboneHypothesisStatus;
+}
+
+export interface RcaCapaAiWhyChainItem {
+  hypothesisId?: string;
+  category: FishboneFactorCategory;
+  causeTitle: string;
+  steps: string[];
+  branchRootCause: string;
+}
+
 export interface RcaCapaAiAnalyzeRequest {
   moduleType: 'COMPLAINT' | 'DEVIATION';
+  analysisStage?: RcaAiAnalysisStage;
+  capaScope?: RcaCapaScope;
   caseNumber: string;
   title: string;
   productOrMaterial: string;
@@ -26,6 +64,8 @@ export interface RcaCapaAiAnalyzeRequest {
   qaAssessmentNotes?: string;
   containmentSummary?: string;
   departmentInvestigations?: RcaCapaAiDeptFindingInput[];
+  selectedCauses?: RcaCapaAiSelectedCauseInput[];
+  eliminatedCauses?: RcaCapaAiEliminatedCauseInput[];
   existingRootCause?: {
     problemStatement?: string;
     why1?: string;
@@ -33,6 +73,8 @@ export interface RcaCapaAiAnalyzeRequest {
     why3?: string;
     why4?: string;
     why5?: string;
+    fishboneHypotheses?: RcaCapaAiHypothesisItem[];
+    whyChains?: RcaCapaAiWhyChainItem[];
     summary?: string;
   };
   existingCapas?: RcaCapaAiExistingCapaInput[];
@@ -58,6 +100,8 @@ export interface RcaCapaAiAnalysisResult {
     why5: string;
   };
   fishbone5M: Fishbone5MData;
+  fishboneHypotheses: RcaCapaAiHypothesisItem[];
+  whyChains: RcaCapaAiWhyChainItem[];
   rootCauseSummary: string;
   analyticalNotes: string;
   suggestedEffectivenessCriteria: string;

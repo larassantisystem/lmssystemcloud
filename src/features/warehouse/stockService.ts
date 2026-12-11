@@ -74,27 +74,14 @@ export const stockService = {
       return inMemoryStockLots;
     }
 
-    // Fast resolution: Gunakan local in-memory master materials terlebih dahulu untuk mencegah download berulang kali
-    let rawMaterials = materialService.getLocalMaterials();
-    let packMaterials = packagingService.getLocalPackagingMaterials();
-
-    const masterPromises: Promise<any>[] = [];
-    if (rawMaterials.length === 0) {
-      masterPromises.push(materialService.getMaterials().then(res => { rawMaterials = res; }).catch(() => []));
-    }
-    if (packMaterials.length === 0) {
-      masterPromises.push(packagingService.getPackagingMaterials().then(res => { packMaterials = res; }).catch(() => []));
-    }
-
-    // Fetch GRNs and QC Reports
+    // Fetch GRNs and QC Reports directly; avoid downloading 5,000+ master material rows unless missing name fallback is needed
     const [grns, qcReports] = await Promise.all([
       warehouseService.getGrnRecords(),
       qualityService.getReports(),
-      ...masterPromises,
     ]);
 
     const rawMap = new Map<string, string>();
-    rawMaterials.forEach((r) => {
+    materialService.getLocalMaterials().forEach((r) => {
       if (r.code && r.name) {
         rawMap.set(r.code.trim().toUpperCase(), r.name);
         if (r.id) rawMap.set(r.id.trim().toUpperCase(), r.name);
@@ -102,12 +89,55 @@ export const stockService = {
     });
 
     const packMap = new Map<string, string>();
-    packMaterials.forEach((p) => {
+    packagingService.getLocalPackagingMaterials().forEach((p) => {
       if (p.code && p.name) {
         packMap.set(p.code.trim().toUpperCase(), p.name);
         if (p.id) packMap.set(p.id.trim().toUpperCase(), p.name);
       }
     });
+
+    // Resolve ONLY the small subset of GRNs missing a real materialName (rare) via targeted endpoint
+    const missingRawCodes = new Set<string>();
+    const missingPackCodes = new Set<string>();
+    for (const grn of grns) {
+      const cleanCode = grn.materialCode?.trim().toUpperCase();
+      if (!cleanCode) continue;
+      if (!grn.materialName || grn.materialName.trim().toUpperCase() === cleanCode) {
+        if (grn.materialType === 'raw' && !rawMap.has(cleanCode)) {
+          missingRawCodes.add(cleanCode);
+        } else if (grn.materialType === 'packaging' && !packMap.has(cleanCode)) {
+          missingPackCodes.add(cleanCode);
+        }
+      }
+    }
+
+    if (missingRawCodes.size > 0 || missingPackCodes.size > 0) {
+      try {
+        const specRes = await fetch('/api/materials/qc-specs', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            rawCodes: Array.from(missingRawCodes),
+            packagingCodes: Array.from(missingPackCodes),
+          }),
+        }).then((r) => (r.ok ? r.json() : null));
+
+        if (Array.isArray(specRes?.raw)) {
+          for (const r of specRes.raw) {
+            if (r.code && r.name) rawMap.set(String(r.code).trim().toUpperCase(), r.name);
+            if (r.id && r.name) rawMap.set(String(r.id).trim().toUpperCase(), r.name);
+          }
+        }
+        if (Array.isArray(specRes?.packaging)) {
+          for (const p of specRes.packaging) {
+            if (p.code && p.name) packMap.set(String(p.code).trim().toUpperCase(), p.name);
+            if (p.id && p.name) packMap.set(String(p.id).trim().toUpperCase(), p.name);
+          }
+        }
+      } catch (err) {
+        console.warn('[stockService] Targeted name resolution notice:', err);
+      }
+    }
 
     const storedLots: StockLotItem[] = grns.map((grn) => {
       const qcReport = qcReports.find((r) => r.grnId === grn.id || r.grnNumber === grn.grnNumber);
@@ -683,26 +713,38 @@ export const stockService = {
     const cleanCode = payload.materialCode.trim().toUpperCase();
     const materialType: 'raw' | 'packaging' = cleanCode.startsWith('B') ? 'raw' : 'packaging';
 
-    // Lookup real material name from payload, master list, or existing GRNs
+    // Lookup real material name from payload, RAM cache, single targeted query, or existing GRNs
     let materialName = payload.materialName?.trim();
     if (!materialName || materialName.trim().toUpperCase() === cleanCode) {
       try {
         if (materialType === 'raw') {
-          let rms = materialService.getLocalMaterials();
-          if (rms.length === 0) rms = await materialService.getMaterials();
-          const found = rms.find((r) => 
+          const rms = materialService.getLocalMaterials();
+          const found = rms.find((r) =>
             r.code?.trim().toUpperCase() === cleanCode ||
             r.id?.trim().toUpperCase() === cleanCode
           );
           if (found) materialName = found.name;
         } else {
-          let pms = packagingService.getLocalPackagingMaterials();
-          if (pms.length === 0) pms = await packagingService.getPackagingMaterials();
-          const found = pms.find((p) => 
+          const pms = packagingService.getLocalPackagingMaterials();
+          const found = pms.find((p) =>
             p.code?.trim().toUpperCase() === cleanCode ||
             p.id?.trim().toUpperCase() === cleanCode
           );
           if (found) materialName = found.name;
+        }
+
+        if (!materialName || materialName.trim().toUpperCase() === cleanCode) {
+          const specRes = await fetch('/api/materials/qc-specs', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(
+              materialType === 'raw' ? { rawCodes: [cleanCode] } : { packagingCodes: [cleanCode] }
+            ),
+          }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+          const list = materialType === 'raw' ? specRes?.raw : specRes?.packaging;
+          if (Array.isArray(list) && list[0]?.name) {
+            materialName = list[0].name;
+          }
         }
       } catch (e) {
         // Fallback

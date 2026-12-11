@@ -64,6 +64,55 @@ import {
 } from '../../types/capaTypes';
 import { CapaCreateModal } from '../capa/CapaCreateModal';
 import { RcaCapaAiAssistantPanel } from '../shared/RcaCapaAiAssistantPanel';
+import { TieredRcaWorkspace } from '../shared/TieredRcaWorkspace';
+import {
+  FishboneFactorCategory,
+  FishboneHypothesisItem,
+  WhyChainBranch,
+} from '../../types/deviationTypes';
+import {
+  buildSyncedRootCausePayload,
+  ensureWhyBranchesForSelected,
+  generateRcaId,
+  getActiveWhyBranches,
+  mergeAiWhyChainsWithSelectedHypotheses,
+  normalizeTieredRcaState,
+} from '../../utils/tieredRcaUtils';
+import {
+  RcaAiAnalysisStage,
+  RcaCapaAiAnalyzeRequest,
+} from '../../services/qualityAiService';
+
+function normalizeComplaintInvestigation(
+  rawInv: ComplaintInvestigationData,
+  fallbackDesc: string
+): ComplaintInvestigationData {
+  const cloned: ComplaintInvestigationData = JSON.parse(JSON.stringify(rawInv));
+  const normalizedRca = normalizeTieredRcaState({
+    rootCause: cloned.rootCauseFiveWhys,
+    fishbone5M: cloned.fishbone5M,
+    fallbackProblemStatement: cloned.rootCauseFiveWhys?.problemStatement || fallbackDesc,
+    fallbackSummary: cloned.technicalSummary || cloned.rootCauseFiveWhys?.summary || '',
+  });
+  const synced = buildSyncedRootCausePayload({
+    problemStatement: normalizedRca.problemStatement,
+    primaryFactor: normalizedRca.primaryFactor,
+    hypotheses: normalizedRca.hypotheses,
+    whyChains: normalizedRca.whyChains,
+    summary: normalizedRca.summary,
+  });
+  cloned.rootCauseFiveWhys = {
+    ...cloned.rootCauseFiveWhys,
+    ...synced.rootCause,
+    fishboneHypotheses: normalizedRca.hypotheses,
+    whyChains: normalizedRca.whyChains,
+  };
+  cloned.fishbone5M = synced.fishbone5M;
+  if (!cloned.technicalSummary && normalizedRca.summary) {
+    cloned.technicalSummary = normalizedRca.summary;
+  }
+  return cloned;
+}
 
 interface ComplaintDetailWorkspaceProps {
   complaint: QualityComplaintRecord;
@@ -109,11 +158,13 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
 
   // Local editable copy of investigation synced when complaint changes
   const [inv, setInv] = useState<ComplaintInvestigationData>(() =>
-    JSON.parse(JSON.stringify(complaint.investigation))
+    normalizeComplaintInvestigation(complaint.investigation, complaint.complaintDescription)
   );
 
   useEffect(() => {
-    setInv(JSON.parse(JSON.stringify(complaint.investigation)));
+    setInv(
+      normalizeComplaintInvestigation(complaint.investigation, complaint.complaintDescription)
+    );
     setValidityDecision(complaint.validityDecision);
     setCustomerResolution(complaint.customerResolution);
     setResolutionNotes(complaint.resolutionNotes || '');
@@ -600,34 +651,120 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
   };
 
   // Step 7: Save Root Cause
+  const updateTieredRcaInInv = (patch: {
+    problemStatement?: string;
+    primaryFactor?: FishboneFactorCategory;
+    hypotheses?: FishboneHypothesisItem[];
+    whyChains?: WhyChainBranch[];
+    summary?: string;
+  }) => {
+    setInv((prev) => {
+      const nextProblem =
+        patch.problemStatement !== undefined
+          ? patch.problemStatement
+          : prev.rootCauseFiveWhys.problemStatement || '';
+      const nextPrimary =
+        patch.primaryFactor !== undefined
+          ? patch.primaryFactor
+          : prev.fishbone5M.primaryFactor || prev.rootCauseFiveWhys.category || 'METHOD';
+      const nextHyps =
+        patch.hypotheses !== undefined
+          ? patch.hypotheses
+          : prev.rootCauseFiveWhys.fishboneHypotheses || [];
+      const nextChains =
+        patch.whyChains !== undefined
+          ? patch.whyChains
+          : prev.rootCauseFiveWhys.whyChains || [];
+      const nextSummary =
+        patch.summary !== undefined
+          ? patch.summary
+          : prev.technicalSummary || prev.rootCauseFiveWhys.summary || '';
+
+      const synced = buildSyncedRootCausePayload({
+        problemStatement: nextProblem,
+        primaryFactor: nextPrimary,
+        hypotheses: nextHyps,
+        whyChains: nextChains,
+        summary: nextSummary,
+      });
+
+      return {
+        ...prev,
+        technicalSummary: nextSummary,
+        fishbone5M: synced.fishbone5M,
+        rootCauseFiveWhys: {
+          ...prev.rootCauseFiveWhys,
+          ...synced.rootCause,
+          problemStatement: nextProblem,
+          fishboneHypotheses: nextHyps,
+          whyChains: nextChains,
+          summary: nextSummary,
+        },
+      };
+    });
+  };
+
   const handleSaveRootCause = async () => {
+    const hyps = inv.rootCauseFiveWhys.fishboneHypotheses || [];
+    const hasAnyFactor = hyps.some((h) => h.factorTitle.trim().length > 0);
+    const currentSummary = (inv.technicalSummary || inv.rootCauseFiveWhys.summary || '').trim();
+
+    if (!currentSummary && !hasAnyFactor) {
+      showToast(
+        'error',
+        'Isi minimal satu kemungkinan penyebab pada Fishbone 5M atau Kesimpulan Akar Penyebab.'
+      );
+      return;
+    }
+
     setSavingKey('root-cause');
     try {
+      const { rootCause: syncedRootCause, fishbone5M: syncedFishbone5M } =
+        buildSyncedRootCausePayload({
+          problemStatement:
+            inv.rootCauseFiveWhys.problemStatement || complaint.complaintDescription,
+          primaryFactor:
+            inv.fishbone5M.primaryFactor || inv.rootCauseFiveWhys.category || 'METHOD',
+          hypotheses: hyps,
+          whyChains: inv.rootCauseFiveWhys.whyChains || [],
+          summary: currentSummary,
+        });
+
+      const preparedInv: ComplaintInvestigationData = {
+        ...inv,
+        technicalSummary: currentSummary,
+        fishbone5M: syncedFishbone5M,
+        rootCauseFiveWhys: syncedRootCause,
+      };
+
       const nextStatus: ComplaintStatus =
-        complaint.status === 'NEW_COMPLAINT' ||
-        complaint.status === 'QA_ASSESSMENT' ||
-        complaint.status === 'CONTAINMENT' ||
-        complaint.status === 'INVESTIGATION'
+        currentSummary &&
+        (complaint.status === 'NEW_COMPLAINT' ||
+          complaint.status === 'QA_ASSESSMENT' ||
+          complaint.status === 'CONTAINMENT' ||
+          complaint.status === 'INVESTIGATION')
           ? 'ROOT_CAUSE_CAPA'
           : complaint.status;
 
       const updated = await complaintService.updateComplaint(
         complaint.id,
         {
-          investigation: inv,
+          investigation: preparedInv,
           status: nextStatus,
         },
         {
           actorName: currentUser.name,
           actorNik: currentUser.nik,
           actorDepartment: currentUser.department,
-          actionTitle: 'Step 7 — Analisis Akar Penyebab (5-Why / 5M) Disimpan',
-          detail: inv.technicalSummary || inv.rootCauseFiveWhys.summary || 'Root cause analysis diperbarui.',
+          actionTitle: 'Step 7 — Analisa RCA Bertingkat Disimpan',
+          detail:
+            currentSummary ||
+            `Tahap Fishbone & Investigasi (${hyps.length} faktor, ${hyps.filter((h) => h.status === 'SELECTED').length} terpilih)`,
           stage: 'ROOT_CAUSE_CAPA',
         }
       );
       onUpdated(updated);
-      showToast('success', 'Analisis akar penyebab (Step 7) tersimpan.', 7);
+      showToast('success', 'Analisa RCA Bertingkat (Step 7) tersimpan.', 7);
     } catch (err: any) {
       showToast('error', err?.message || 'Gagal menyimpan akar penyebab.');
     } finally {
@@ -918,10 +1055,17 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
         if (submittedTasksCount > 0) return { text: `${submittedTasksCount} Menunggu Review QA`, tone: 'amber' };
         if (returnedTasksCount > 0) return { text: `${returnedTasksCount} Dikembalikan`, tone: 'red' };
         return { text: `${approvedTasksCount}/${tasks.length} Disetujui`, tone: 'slate' };
-      case 7:
-        return inv.rootCauseFiveWhys.why1 || inv.technicalSummary
-          ? { text: `RCA Tercatat · ${linkedCapas.length} CAPA`, tone: 'emerald' }
-          : { text: `${linkedCapas.length} CAPA`, tone: 'slate' };
+      case 7: {
+        const hyps = inv.rootCauseFiveWhys.fishboneHypotheses || [];
+        if (inv.technicalSummary || inv.rootCauseFiveWhys.summary) {
+          return { text: `RCA Selesai · ${linkedCapas.length} CAPA`, tone: 'emerald' };
+        }
+        if (hyps.length > 0) {
+          const selectedCount = hyps.filter((h) => h.status === 'SELECTED').length;
+          return { text: `${hyps.length} Faktor · ${selectedCount} Terpilih`, tone: 'amber' };
+        }
+        return { text: `${linkedCapas.length} CAPA`, tone: 'slate' };
+      }
       case 8:
         if (linkedCapas.length === 0) return { text: 'Belum Ada CAPA', tone: 'slate' };
         return pendingCapas.length === 0
@@ -2036,198 +2180,273 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
                   )}
 
                   {/* STEP 7: ROOT CAUSE & CAPA */}
-                  {def.step === 7 && (
-                    <div className="space-y-4 text-xs">
-                      <RcaCapaAiAssistantPanel
-                        actorNik={currentUser.nik}
-                        disabled={!userIsAdminOrQa || isClosed}
-                        buildRequestPayload={(userFocusHint) => ({
-                          moduleType: 'COMPLAINT',
-                          caseNumber: complaint.complaintNumber,
-                          title: `${complaint.complaintCategory} — ${complaint.productName}`,
-                          productOrMaterial: `${complaint.productName}${complaint.productCode ? ` (${complaint.productCode})` : ''}`,
-                          batchInfo: complaint.affectedBatches
-                            .map((b) => `${b.batchNumber} (${b.quantityComplained} ${b.unit})`)
-                            .join(', ') || complaint.batchNumber,
-                          category: inv.qaAssessment.verifiedCategory || complaint.complaintCategory,
-                          severity: inv.qaAssessment.riskLevel || complaint.severity,
-                          description: complaint.complaintDescription,
-                          qaAssessmentNotes: inv.qaAssessment.assessmentNotes,
-                          containmentSummary: [
-                            inv.containment.containmentActionPlan,
-                            inv.containment.coordinationNotes,
-                            complaint.batchActions.quarantineTriggered ? 'Karantina stok gudang aktif.' : '',
-                            recallActivated ? `Protokol recall aktif (${recallScope || 'Umum'}).` : '',
-                          ]
-                            .filter(Boolean)
-                            .join(' | '),
-                          departmentInvestigations: tasks.map((t) => ({
-                            department: t.departmentLabel,
-                            title: t.title,
-                            status: t.status,
-                            findings: t.findings || '(Belum ada temuan)',
-                          })),
-                          existingRootCause: {
-                            why1: inv.rootCauseFiveWhys.why1,
-                            why2: inv.rootCauseFiveWhys.why2,
-                            why3: inv.rootCauseFiveWhys.why3,
-                            why4: inv.rootCauseFiveWhys.why4,
-                            why5: inv.rootCauseFiveWhys.why5,
-                            summary: inv.technicalSummary || inv.rootCauseFiveWhys.summary,
-                          },
-                          existingCapas: linkedCapas.map((c) => ({
-                            actionType: c.actionType,
-                            title: c.title,
-                            department: c.department,
-                            status: c.status,
-                          })),
-                          userFocusHint,
-                        })}
-                        onApplyRootCause={(analysis) => {
-                          setInv((prev) => ({
-                            ...prev,
-                            rootCauseFiveWhys: {
-                              ...prev.rootCauseFiveWhys,
-                              why1: analysis.fiveWhys.why1,
-                              why2: analysis.fiveWhys.why2,
-                              why3: analysis.fiveWhys.why3,
-                              why4: analysis.fiveWhys.why4,
-                              why5: analysis.fiveWhys.why5,
-                              summary: analysis.rootCauseSummary,
-                            },
-                            fishbone5M: {
-                              primaryFactor: analysis.fishbone5M.primaryFactor,
-                              man: analysis.fishbone5M.man,
-                              machine: analysis.fishbone5M.machine,
-                              material: analysis.fishbone5M.material,
-                              method: analysis.fishbone5M.method,
-                              environment: analysis.fishbone5M.environment,
-                            },
-                            technicalSummary: analysis.rootCauseSummary,
-                            effectivenessVerification: {
-                              ...prev.effectivenessVerification,
-                              criteria:
-                                prev.effectivenessVerification.criteria?.trim()
-                                  ? prev.effectivenessVerification.criteria
-                                  : analysis.suggestedEffectivenessCriteria,
-                            },
-                          }));
-                          showToast('success', 'Analisa AI diterapkan ke form 5-Why, Fishbone 5M & Kesimpulan. Periksa lalu klik Simpan Root Cause.', 7);
-                        }}
-                        onSelectCapaRecommendation={(rec, analysis) => {
-                          const targetDate = new Date(
-                            Date.now() + Math.max(1, rec.suggestedDueDays) * 86400000
-                          )
-                            .toISOString()
-                            .slice(0, 10);
-                          if (!inv.technicalSummary?.trim()) {
-                            setInv((prev) => ({
-                              ...prev,
-                              technicalSummary: analysis.rootCauseSummary,
-                              rootCauseFiveWhys: {
-                                ...prev.rootCauseFiveWhys,
-                                summary: analysis.rootCauseSummary,
-                              },
-                            }));
-                          }
-                          setCapaDraftPreset({
-                            actionType: rec.actionType,
-                            title: rec.title,
-                            description: rec.description,
-                            department: rec.recommendedDepartment,
-                            dueDate: targetDate,
-                          });
-                          setShowCreateCapaModal(true);
-                        }}
-                      />
+                  {def.step === 7 && (() => {
+                    const currentHypotheses = inv.rootCauseFiveWhys.fishboneHypotheses || [];
+                    const selectedHypothesesCount = currentHypotheses.filter(
+                      (h) => h.status === 'SELECTED' && h.factorTitle.trim().length > 0
+                    ).length;
 
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                        <div className="space-y-2">
-                          <label className="font-bold text-slate-900 block">Analisis 5-Why</label>
-                          {(['why1', 'why2', 'why3', 'why4', 'why5'] as const).map((wKey, idx) => (
-                            <input
-                              key={wKey}
-                              type="text"
+                    const buildComplaintAiPayload = (
+                      userFocusHint: string,
+                      analysisStage: RcaAiAnalysisStage
+                    ): RcaCapaAiAnalyzeRequest => ({
+                      moduleType: 'COMPLAINT',
+                      analysisStage,
+                      caseNumber: complaint.complaintNumber,
+                      title: `${complaint.complaintCategory} — ${complaint.productName}`,
+                      productOrMaterial: `${complaint.productName}${complaint.productCode ? ` (${complaint.productCode})` : ''}`,
+                      batchInfo:
+                        complaint.affectedBatches
+                          .map((b) => `${b.batchNumber} (${b.quantityComplained} ${b.unit})`)
+                          .join(', ') || complaint.batchNumber,
+                      category:
+                        inv.qaAssessment.verifiedCategory || complaint.complaintCategory,
+                      severity: inv.qaAssessment.riskLevel || complaint.severity,
+                      description: complaint.complaintDescription,
+                      qaAssessmentNotes: inv.qaAssessment.assessmentNotes,
+                      containmentSummary: [
+                        inv.containment.containmentActionPlan,
+                        inv.containment.coordinationNotes,
+                        complaint.batchActions.quarantineTriggered
+                          ? 'Karantina stok gudang aktif.'
+                          : '',
+                        recallActivated
+                          ? `Protokol recall aktif (${recallScope || 'Umum'}).`
+                          : '',
+                      ]
+                        .filter(Boolean)
+                        .join(' | '),
+                      departmentInvestigations: tasks.map((t) => ({
+                        department: t.departmentLabel,
+                        title: t.title,
+                        status: t.status,
+                        findings: t.findings || '(Belum ada temuan)',
+                      })),
+                      selectedCauses: currentHypotheses
+                        .filter((h) => h.status === 'SELECTED')
+                        .map((h) => ({
+                          hypothesisId: h.id,
+                          category: h.category,
+                          factorTitle: h.factorTitle,
+                          investigationNotes: h.investigationNotes,
+                        })),
+                      eliminatedCauses: currentHypotheses
+                        .filter((h) => h.status === 'ELIMINATED')
+                        .map((h) => ({
+                          category: h.category,
+                          factorTitle: h.factorTitle,
+                          investigationNotes: h.investigationNotes,
+                        })),
+                      existingRootCause: {
+                        problemStatement: inv.rootCauseFiveWhys.problemStatement,
+                        fishboneHypotheses: currentHypotheses.map((h) => ({
+                          id: h.id,
+                          category: h.category,
+                          factorTitle: h.factorTitle,
+                          investigationNotes: h.investigationNotes,
+                          status: h.status,
+                        })),
+                        whyChains: getActiveWhyBranches(
+                          currentHypotheses,
+                          inv.rootCauseFiveWhys.whyChains || []
+                        ).map((b) => ({
+                          hypothesisId: b.hypothesisId,
+                          category: b.category,
+                          causeTitle: b.causeTitle,
+                          steps: b.steps,
+                          branchRootCause: b.branchRootCause || '',
+                        })),
+                        summary: inv.technicalSummary || inv.rootCauseFiveWhys.summary,
+                      },
+                      existingCapas: linkedCapas.map((c) => ({
+                        actionType: c.actionType,
+                        title: c.title,
+                        department: c.department,
+                        status: c.status,
+                      })),
+                      userFocusHint,
+                    });
+
+                    return (
+                      <div className="space-y-4 text-xs">
+                        <TieredRcaWorkspace
+                          disabled={!userIsAdminOrQa || isClosed}
+                          problemStatement={inv.rootCauseFiveWhys.problemStatement || ''}
+                          onChangeProblemStatement={(val) =>
+                            updateTieredRcaInInv({ problemStatement: val })
+                          }
+                          primaryFactor={
+                            inv.fishbone5M.primaryFactor ||
+                            inv.rootCauseFiveWhys.category ||
+                            'METHOD'
+                          }
+                          onChangePrimaryFactor={(val) =>
+                            updateTieredRcaInInv({ primaryFactor: val })
+                          }
+                          hypotheses={currentHypotheses}
+                          onChangeHypotheses={(nextHyps, nextBranches) =>
+                            updateTieredRcaInInv({
+                              hypotheses: nextHyps,
+                              whyChains: nextBranches,
+                            })
+                          }
+                          whyChains={inv.rootCauseFiveWhys.whyChains || []}
+                          onChangeWhyChains={(nextBranches) =>
+                            updateTieredRcaInInv({ whyChains: nextBranches })
+                          }
+                          summary={
+                            inv.technicalSummary || inv.rootCauseFiveWhys.summary || ''
+                          }
+                          onChangeSummary={(val) => updateTieredRcaInInv({ summary: val })}
+                          summaryLabel="Kesimpulan Akhir Akar Penyebab (Root Cause Statement)"
+                          summaryPlaceholder="Rumusan akar masalah utama berdasarkan hasil investigasi Fishbone & Why berantai..."
+                          summaryRequired={false}
+                          fishboneAiSlot={
+                            <RcaCapaAiAssistantPanel
+                              actorNik={currentUser.nik}
+                              mode="FISHBONE"
                               disabled={!userIsAdminOrQa || isClosed}
-                              value={inv.rootCauseFiveWhys[wKey] || ''}
-                              onChange={(e) =>
+                              buildRequestPayload={(userFocusHint) =>
+                                buildComplaintAiPayload(userFocusHint, 'FISHBONE')
+                              }
+                              onApplyRootCause={(analysis) => {
+                                const nextPrimary =
+                                  analysis.fishbone5M?.primaryFactor ||
+                                  inv.fishbone5M.primaryFactor ||
+                                  'METHOD';
+                                const nextHyps: FishboneHypothesisItem[] =
+                                  Array.isArray(analysis.fishboneHypotheses) &&
+                                  analysis.fishboneHypotheses.length > 0
+                                    ? analysis.fishboneHypotheses.map((h) => ({
+                                        id: generateRcaId(`fb-${h.category.toLowerCase()}`),
+                                        category: h.category,
+                                        factorTitle: h.factorTitle,
+                                        investigationNotes: h.investigationNotes,
+                                        status:
+                                          h.status === 'SELECTED' ||
+                                          h.status === 'ELIMINATED'
+                                            ? h.status
+                                            : 'INVESTIGATING',
+                                        updatedAt: new Date().toISOString(),
+                                      }))
+                                    : currentHypotheses;
+                                const nextChains = ensureWhyBranchesForSelected(
+                                  nextHyps,
+                                  inv.rootCauseFiveWhys.whyChains || []
+                                );
+                                updateTieredRcaInInv({
+                                  problemStatement:
+                                    analysis.problemStatement ||
+                                    inv.rootCauseFiveWhys.problemStatement ||
+                                    '',
+                                  primaryFactor: nextPrimary,
+                                  hypotheses: nextHyps,
+                                  whyChains: nextChains,
+                                });
+                                showToast(
+                                  'success',
+                                  'Draf Fishbone 5M diterapkan. Lengkapi catatan investigasi dan tandai penyebab Terpilih sebelum menjalankan AI Tahap 3.',
+                                  6
+                                );
+                              }}
+                            />
+                          }
+                          whyAiSlot={
+                            <RcaCapaAiAssistantPanel
+                              actorNik={currentUser.nik}
+                              mode="WHY_CAPA"
+                              selectedCausesCount={selectedHypothesesCount}
+                              disabled={!userIsAdminOrQa || isClosed}
+                              buildRequestPayload={(userFocusHint) =>
+                                buildComplaintAiPayload(userFocusHint, 'WHY_CAPA')
+                              }
+                              onApplyRootCause={(analysis) => {
+                                const mergedChains =
+                                  Array.isArray(analysis.whyChains) &&
+                                  analysis.whyChains.length > 0
+                                    ? mergeAiWhyChainsWithSelectedHypotheses(
+                                        currentHypotheses,
+                                        inv.rootCauseFiveWhys.whyChains || [],
+                                        analysis.whyChains
+                                      )
+                                    : inv.rootCauseFiveWhys.whyChains || [];
+
+                                const nextPrimary =
+                                  inv.fishbone5M.primaryFactor ||
+                                  inv.rootCauseFiveWhys.category ||
+                                  'METHOD';
+                                const nextSummary =
+                                  analysis.rootCauseSummary ||
+                                  inv.technicalSummary ||
+                                  inv.rootCauseFiveWhys.summary ||
+                                  '';
+
+                                const synced = buildSyncedRootCausePayload({
+                                  problemStatement:
+                                    inv.rootCauseFiveWhys.problemStatement ||
+                                    complaint.complaintDescription,
+                                  primaryFactor: nextPrimary,
+                                  hypotheses: currentHypotheses,
+                                  whyChains: mergedChains,
+                                  summary: nextSummary,
+                                });
+
                                 setInv((prev) => ({
                                   ...prev,
                                   rootCauseFiveWhys: {
                                     ...prev.rootCauseFiveWhys,
-                                    [wKey]: e.target.value,
+                                    ...synced.rootCause,
+                                    fishboneHypotheses: currentHypotheses,
+                                    whyChains: mergedChains,
                                   },
-                                }))
-                              }
-                              placeholder={`Why ${idx + 1}...`}
-                              className="w-full px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg"
-                            />
-                          ))}
-                        </div>
-
-                        <div className="space-y-2">
-                          <label className="font-bold text-slate-900 block">Fishbone 5M & Faktor Dominan</label>
-                          <select
-                            disabled={!userIsAdminOrQa || isClosed}
-                            value={inv.fishbone5M.primaryFactor}
-                            onChange={(e) =>
-                              setInv((prev) => ({
-                                ...prev,
-                                fishbone5M: {
-                                  ...prev.fishbone5M,
-                                  primaryFactor: e.target.value as any,
-                                },
-                              }))
-                            }
-                            className="w-full px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg"
-                          >
-                            <option value="MAN">Faktor Dominan: Man (Personel)</option>
-                            <option value="MACHINE">Faktor Dominan: Machine (Peralatan)</option>
-                            <option value="MATERIAL">Faktor Dominan: Material (Bahan/Kemas)</option>
-                            <option value="METHOD">Faktor Dominan: Method (Prosedur/SOP)</option>
-                            <option value="ENVIRONMENT">Faktor Dominan: Environment (Lingkungan)</option>
-                          </select>
-                          {(['man', 'machine', 'material', 'method', 'environment'] as const).map((mKey) => (
-                            <input
-                              key={mKey}
-                              type="text"
-                              disabled={!userIsAdminOrQa || isClosed}
-                              value={inv.fishbone5M[mKey] || ''}
-                              onChange={(e) =>
-                                setInv((prev) => ({
-                                  ...prev,
-                                  fishbone5M: {
-                                    ...prev.fishbone5M,
-                                    [mKey]: e.target.value,
+                                  fishbone5M: synced.fishbone5M,
+                                  technicalSummary: nextSummary,
+                                  effectivenessVerification: {
+                                    ...prev.effectivenessVerification,
+                                    criteria: prev.effectivenessVerification.criteria?.trim()
+                                      ? prev.effectivenessVerification.criteria
+                                      : analysis.suggestedEffectivenessCriteria,
                                   },
-                                }))
-                              }
-                              placeholder={`${mKey.toUpperCase()}...`}
-                              className="w-full px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg"
+                                }));
+                                showToast(
+                                  'success',
+                                  'Cabang Why dinamis & kesimpulan akar masalah diterapkan sesuai faktor Terpilih. Periksa lalu klik Simpan Root Cause.',
+                                  6
+                                );
+                              }}
+                              onSelectCapaRecommendation={(rec, analysis) => {
+                                const targetDate = new Date(
+                                  Date.now() + Math.max(1, rec.suggestedDueDays) * 86400000
+                                )
+                                  .toISOString()
+                                  .slice(0, 10);
+                                if (!inv.technicalSummary?.trim() && analysis.rootCauseSummary) {
+                                  const mergedChains =
+                                    Array.isArray(analysis.whyChains) &&
+                                    analysis.whyChains.length > 0
+                                      ? mergeAiWhyChainsWithSelectedHypotheses(
+                                          currentHypotheses,
+                                          inv.rootCauseFiveWhys.whyChains || [],
+                                          analysis.whyChains
+                                        )
+                                      : inv.rootCauseFiveWhys.whyChains || [];
+                                  updateTieredRcaInInv({
+                                    whyChains: mergedChains,
+                                    summary: analysis.rootCauseSummary,
+                                  });
+                                }
+                                setCapaDraftPreset({
+                                  actionType: rec.actionType,
+                                  title: rec.title,
+                                  description: rec.description,
+                                  department: rec.recommendedDepartment,
+                                  dueDate: targetDate,
+                                });
+                                setShowCreateCapaModal(true);
+                              }}
                             />
-                          ))}
-                        </div>
-                      </div>
-
-                      <div className="space-y-1">
-                        <label className="font-medium text-slate-700 block">
-                          Kesimpulan Akar Penyebab (Root Cause Statement)
-                        </label>
-                        <textarea
-                          rows={2}
-                          disabled={!userIsAdminOrQa || isClosed}
-                          value={inv.technicalSummary}
-                          onChange={(e) =>
-                            setInv((prev) => ({
-                              ...prev,
-                              technicalSummary: e.target.value,
-                              rootCauseFiveWhys: { ...prev.rootCauseFiveWhys, summary: e.target.value },
-                            }))
                           }
-                          placeholder="Rumusan akar masalah utama berdasarkan hasil investigasi departemen..."
-                          className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
                         />
-                      </div>
 
                       <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200">
                         <div className="flex flex-wrap items-center gap-2">
@@ -2281,7 +2500,8 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
                         )}
                       </div>
                     </div>
-                  )}
+                      );
+                    })()}
 
                   {/* STEP 8: CAPA IMPLEMENTATION */}
                   {def.step === 8 && (

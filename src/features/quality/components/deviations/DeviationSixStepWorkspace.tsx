@@ -14,7 +14,6 @@ import {
   Lock,
   Plus,
   RotateCcw,
-  ShieldAlert,
   Upload,
 } from 'lucide-react';
 import {
@@ -27,11 +26,16 @@ import {
   DeviationDeptReviewItem,
   DeviationEvidenceFile,
   DeviationEvidenceRole,
+  DeviationProductRecoveryStatus,
   DeviationReport,
   DeviationSeverity,
   DeviationStatus,
   DeviationWorkflowData,
+  FishboneFactorCategory,
+  FishboneHypothesisItem,
+  PRODUCT_RECOVERY_STATUS_LABELS,
   SIX_STEP_DEVIATION_DEFINITIONS,
+  WhyChainBranch,
   createDefaultDeviationWorkflow,
   getDeviationAgeDays,
   getDeviationDepartmentLabel,
@@ -56,8 +60,22 @@ import {
 } from '../../../../core/google/officialReportPdfService';
 import { formatDateDDMMMYYYY } from '../../../../utils/dateUtils';
 import { RcaCapaAiAssistantPanel } from '../shared/RcaCapaAiAssistantPanel';
+import { TieredRcaWorkspace } from '../shared/TieredRcaWorkspace';
 import { CapaCreateModal } from '../capa/CapaCreateModal';
-import { RcaCapaAiAnalysisResult, RcaCapaAiRecommendation } from '../../services/qualityAiService';
+import {
+  RcaAiAnalysisStage,
+  RcaCapaAiAnalysisResult,
+  RcaCapaAiAnalyzeRequest,
+  RcaCapaAiRecommendation,
+} from '../../services/qualityAiService';
+import {
+  buildSyncedRootCausePayload,
+  ensureWhyBranchesForSelected,
+  generateRcaId,
+  getActiveWhyBranches,
+  mergeAiWhyChainsWithSelectedHypotheses,
+  normalizeTieredRcaState,
+} from '../../utils/tieredRcaUtils';
 
 interface DeviationSixStepWorkspaceProps {
   deviation: DeviationReport;
@@ -79,12 +97,16 @@ function getNormalizedWorkflow(dev: DeviationReport): DeviationWorkflowData {
 }
 
 function getDefaultOpenStep(dev: DeviationReport, wf: DeviationWorkflowData, capaCount: number): number {
-  if (dev.status === 'CLOSED') return 6;
-  if (dev.status === 'CAPA') return capaCount > 0 ? 5 : 4;
+  if (dev.status === 'CLOSED') return 7;
+  if (dev.status === 'CAPA') return capaCount > 0 ? 6 : 5;
   if (!wf.qaTriage.validated) return 2;
+  const recoveryDone =
+    wf.productRecovery &&
+    ['RELEASED', 'NOT_REQUIRED', 'REJECTED'].includes(wf.productRecovery.status);
+  if (!recoveryDone) return 3;
   const allApproved = wf.deptReviews.length > 0 && wf.deptReviews.every((r) => r.status === 'APPROVED');
-  if (!allApproved) return 3;
-  return 4;
+  if (!allApproved) return 4;
+  return 5;
 }
 
 export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps> = ({
@@ -122,48 +144,70 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
   const [triageNotes, setTriageNotes] = useState(
     () => getNormalizedWorkflow(deviation).qaTriage.triageNotes || ''
   );
-  const [holdNote, setHoldNote] = useState(
-    () => getNormalizedWorkflow(deviation).batchQuarantine.holdNote || ''
-  );
 
-  // Step 3: Department Review Drafts
+  // Step 3: Product Recovery (Penyelamatan Bulk untuk Rilis)
+  const [recoveryStatus, setRecoveryStatus] = useState<DeviationProductRecoveryStatus>(
+    () => getNormalizedWorkflow(deviation).productRecovery?.status || 'PENDING'
+  );
+  const [recoveryMethod, setRecoveryMethod] = useState(
+    () => getNormalizedWorkflow(deviation).productRecovery?.recoveryMethod || ''
+  );
+  const [recoveryBulkLotRef, setRecoveryBulkLotRef] = useState(
+    () => getNormalizedWorkflow(deviation).productRecovery?.bulkLotRef || deviation.batchNumber || ''
+  );
+  const [recoveryActionPlan, setRecoveryActionPlan] = useState(
+    () => getNormalizedWorkflow(deviation).productRecovery?.actionPlan || ''
+  );
+  const [recoveryRetestResult, setRecoveryRetestResult] = useState(
+    () => getNormalizedWorkflow(deviation).productRecovery?.retestResult || ''
+  );
+  const [recoveryReleaseNote, setRecoveryReleaseNote] = useState(
+    () => getNormalizedWorkflow(deviation).productRecovery?.releaseDecisionNote || ''
+  );
+  const [recoveryPicName, setRecoveryPicName] = useState(
+    () => getNormalizedWorkflow(deviation).productRecovery?.picName || ''
+  );
+  const [recoveryTargetDate, setRecoveryTargetDate] = useState(
+    () => getNormalizedWorkflow(deviation).productRecovery?.targetDate || ''
+  );
+  const [uploadingRecovery, setUploadingRecovery] = useState(false);
+
+  // Step 4: Department Review Drafts
   const [deptDrafts, setDeptDrafts] = useState<
     Record<string, { hasImpact: boolean; impactDescription: string }>
   >({});
   const [qaReviewNotes, setQaReviewNotes] = useState<Record<string, string>>({});
   const [uploadingDept, setUploadingDept] = useState<string | null>(null);
 
-  // Step 4: RCA & CAPA Creation
-  const [rcaMethod, setRcaMethod] = useState<'5_WHYS' | 'FISHBONE' | 'GENERAL'>(
-    deviation.rootCause?.method || '5_WHYS'
+  // Step 4: Tiered RCA & CAPA Creation
+  const [primaryFactor, setPrimaryFactor] = useState<FishboneFactorCategory>(
+    () =>
+      normalizeTieredRcaState({
+        rootCause: deviation.rootCause,
+        fallbackProblemStatement: deviation.description,
+      }).primaryFactor
   );
-  const [rcaCategory, setRcaCategory] = useState<
-    'MAN' | 'MACHINE' | 'MATERIAL' | 'METHOD' | 'ENVIRONMENT'
-  >(deviation.rootCause?.fishbone5M?.primaryFactor || deviation.rootCause?.category || 'METHOD');
   const [problemStatement, setProblemStatement] = useState(
-    deviation.rootCause?.problemStatement || deviation.description || ''
+    () =>
+      normalizeTieredRcaState({
+        rootCause: deviation.rootCause,
+        fallbackProblemStatement: deviation.description,
+      }).problemStatement
   );
-  const [why1, setWhy1] = useState(deviation.rootCause?.why1 || '');
-  const [why2, setWhy2] = useState(deviation.rootCause?.why2 || '');
-  const [why3, setWhy3] = useState(deviation.rootCause?.why3 || '');
-  const [why4, setWhy4] = useState(deviation.rootCause?.why4 || '');
-  const [why5, setWhy5] = useState(deviation.rootCause?.why5 || '');
-  const [fishbone5M, setFishbone5M] = useState<{
-    primaryFactor: 'MAN' | 'MACHINE' | 'MATERIAL' | 'METHOD' | 'ENVIRONMENT';
-    man: string;
-    machine: string;
-    material: string;
-    method: string;
-    environment: string;
-  }>({
-    primaryFactor:
-      deviation.rootCause?.fishbone5M?.primaryFactor || deviation.rootCause?.category || 'METHOD',
-    man: deviation.rootCause?.fishbone5M?.man || '',
-    machine: deviation.rootCause?.fishbone5M?.machine || '',
-    material: deviation.rootCause?.fishbone5M?.material || '',
-    method: deviation.rootCause?.fishbone5M?.method || '',
-    environment: deviation.rootCause?.fishbone5M?.environment || '',
-  });
+  const [fishboneHypotheses, setFishboneHypotheses] = useState<FishboneHypothesisItem[]>(
+    () =>
+      normalizeTieredRcaState({
+        rootCause: deviation.rootCause,
+        fallbackProblemStatement: deviation.description,
+      }).hypotheses
+  );
+  const [whyChains, setWhyChains] = useState<WhyChainBranch[]>(
+    () =>
+      normalizeTieredRcaState({
+        rootCause: deviation.rootCause,
+        fallbackProblemStatement: deviation.description,
+      }).whyChains
+  );
   const [rcaSummary, setRcaSummary] = useState(deviation.rootCause?.summary || '');
 
   const [showCreateCapaModal, setShowCreateCapaModal] = useState(false);
@@ -205,28 +249,24 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
       deviation.targetDepartments.length > 0 ? deviation.targetDepartments : ['production', 'quality']
     );
     setTriageNotes(nextWf.qaTriage.triageNotes || '');
-    setHoldNote(nextWf.batchQuarantine.holdNote || '');
+    setRecoveryStatus(nextWf.productRecovery?.status || 'PENDING');
+    setRecoveryMethod(nextWf.productRecovery?.recoveryMethod || '');
+    setRecoveryBulkLotRef(nextWf.productRecovery?.bulkLotRef || deviation.batchNumber || '');
+    setRecoveryActionPlan(nextWf.productRecovery?.actionPlan || '');
+    setRecoveryRetestResult(nextWf.productRecovery?.retestResult || '');
+    setRecoveryReleaseNote(nextWf.productRecovery?.releaseDecisionNote || '');
+    setRecoveryPicName(nextWf.productRecovery?.picName || '');
+    setRecoveryTargetDate(nextWf.productRecovery?.targetDate || '');
 
-    setRcaMethod(deviation.rootCause?.method || '5_WHYS');
-    setRcaCategory(
-      deviation.rootCause?.fishbone5M?.primaryFactor || deviation.rootCause?.category || 'METHOD'
-    );
-    setProblemStatement(deviation.rootCause?.problemStatement || deviation.description || '');
-    setWhy1(deviation.rootCause?.why1 || '');
-    setWhy2(deviation.rootCause?.why2 || '');
-    setWhy3(deviation.rootCause?.why3 || '');
-    setWhy4(deviation.rootCause?.why4 || '');
-    setWhy5(deviation.rootCause?.why5 || '');
-    setFishbone5M({
-      primaryFactor:
-        deviation.rootCause?.fishbone5M?.primaryFactor || deviation.rootCause?.category || 'METHOD',
-      man: deviation.rootCause?.fishbone5M?.man || '',
-      machine: deviation.rootCause?.fishbone5M?.machine || '',
-      material: deviation.rootCause?.fishbone5M?.material || '',
-      method: deviation.rootCause?.fishbone5M?.method || '',
-      environment: deviation.rootCause?.fishbone5M?.environment || '',
+    const normalizedRca = normalizeTieredRcaState({
+      rootCause: deviation.rootCause,
+      fallbackProblemStatement: deviation.description,
     });
-    setRcaSummary(deviation.rootCause?.summary || '');
+    setPrimaryFactor(normalizedRca.primaryFactor);
+    setProblemStatement(normalizedRca.problemStatement);
+    setFishboneHypotheses(normalizedRca.hypotheses);
+    setWhyChains(normalizedRca.whyChains);
+    setRcaSummary(normalizedRca.summary);
 
     setEffCriteria(nextWf.effectiveness.criteria || '');
     setEffResult(nextWf.effectiveness.resultSummary || '');
@@ -276,8 +316,24 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
   const submittedReviewsCount = deptReviews.filter((r) => r.status === 'SUBMITTED').length;
   const returnedReviewsCount = deptReviews.filter((r) => r.status === 'RETURNED').length;
 
+  const correctiveCapas = linkedCapas.filter((c) => c.actionType === 'CORRECTIVE');
+  const preventiveCapas = linkedCapas.filter((c) => c.actionType === 'PREVENTIVE');
+  const verifiedCorrectiveCount = correctiveCapas.filter((c) => c.status === 'VERIFIED').length;
+  const verifiedPreventiveCount = preventiveCapas.filter((c) => c.status === 'VERIFIED').length;
   const verifiedCapasCount = linkedCapas.filter((c) => c.status === 'VERIFIED').length;
   const pendingCapasCount = linkedCapas.length - verifiedCapasCount;
+
+  const canEditProductRecovery =
+    !isClosed &&
+    (userIsAdminOrQa ||
+      userIsInitiator ||
+      ['production', 'rnd', 'quality', 'warehouse'].includes(userDept) ||
+      deptReviews.some((r) => r.department === userDept));
+
+  const openCreateCapaWithType = (actionType: CapaActionType) => {
+    setCapaDraftPreset({ actionType });
+    setShowCreateCapaModal(true);
+  };
 
   const showToast = (type: 'success' | 'error', text: string, step?: number) => {
     setFeedback({ type, text });
@@ -327,7 +383,23 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
           return { text: 'Terverifikasi QA', tone: 'emerald' };
         }
         return { text: 'Menunggu Verifikasi QA', tone: 'amber' };
-      case 3:
+      case 3: {
+        const recStatus = wf.productRecovery?.status || 'PENDING';
+        if (recStatus === 'RELEASED') {
+          return { text: 'Bulk Terselamatkan & Layak Rilis', tone: 'emerald' };
+        }
+        if (recStatus === 'NOT_REQUIRED') {
+          return { text: 'Tidak Perlu Recovery', tone: 'emerald' };
+        }
+        if (recStatus === 'IN_PROGRESS') {
+          return { text: 'Recovery Berjalan', tone: 'amber' };
+        }
+        if (recStatus === 'REJECTED') {
+          return { text: 'Recovery Gagal / Ditolak', tone: 'red' };
+        }
+        return { text: 'Menunggu Product Recovery', tone: 'amber' };
+      }
+      case 4:
         if (deptReviews.length === 0) return { text: 'Belum ada dept', tone: 'slate' };
         if (returnedReviewsCount > 0) {
           return { text: `${returnedReviewsCount} Perlu Revisi`, tone: 'red' };
@@ -339,18 +411,27 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
           return { text: `${submittedReviewsCount} Menunggu Review QA`, tone: 'amber' };
         }
         return { text: `${approvedReviewsCount}/${deptReviews.length} Selesai`, tone: 'amber' };
-      case 4:
+      case 5: {
         if (deviation.rootCause?.summary) {
-          return { text: `${linkedCapas.length} CAPA Ditetapkan`, tone: 'emerald' };
+          return {
+            text: `${correctiveCapas.length} CA · ${preventiveCapas.length} PA · RCA Selesai`,
+            tone: 'emerald',
+          };
+        }
+        const hyps = deviation.rootCause?.fishboneHypotheses || [];
+        if (hyps.length > 0) {
+          const selectedCount = hyps.filter((h) => h.status === 'SELECTED').length;
+          return { text: `${hyps.length} Faktor · ${selectedCount} Terpilih`, tone: 'amber' };
         }
         return { text: 'Belum Dianalisa', tone: 'slate' };
-      case 5:
+      }
+      case 6:
         if (linkedCapas.length === 0) return { text: 'Belum Ada CAPA', tone: 'slate' };
         if (verifiedCapasCount === linkedCapas.length) {
           return { text: `${verifiedCapasCount}/${linkedCapas.length} Terverifikasi`, tone: 'emerald' };
         }
         return { text: `${verifiedCapasCount}/${linkedCapas.length} Terverifikasi`, tone: 'amber' };
-      case 6:
+      case 7:
         if (isClosed) return { text: 'Selesai (Closed)', tone: 'emerald' };
         if (wf.effectiveness.isEffective === true) return { text: 'Efektif · Siap Tutup', tone: 'emerald' };
         if (wf.effectiveness.isEffective === false) return { text: 'Belum Efektif', tone: 'red' };
@@ -541,24 +622,133 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
     }
   };
 
-  const handleTriggerBatchQuarantine = async () => {
-    setSavingKey('quarantine');
+  // Step 3: Product Recovery (Penyelamatan Bulk agar Tetap Bisa Dirilis)
+  const handleSaveProductRecovery = async () => {
+    if (
+      recoveryStatus !== 'NOT_REQUIRED' &&
+      !recoveryActionPlan.trim() &&
+      !recoveryMethod.trim()
+    ) {
+      showToast(
+        'error',
+        'Isi metode atau uraian tindakan penyelamatan bulk terlebih dahulu, atau pilih "Tidak Perlu Recovery".'
+      );
+      return;
+    }
+
+    setSavingKey('product-recovery');
     try {
-      const updated = await deviationService.triggerBatchQuarantine(
+      const now = new Date().toISOString();
+      const existingFiles = wf.productRecovery?.evidenceFiles || [];
+      const updated = await deviationService.updateWorkflowStep(
         deviation,
-        holdNote.trim(),
-        currentUser
+        {
+          status: deviation.status === 'DRAFT' ? 'REVIEW' : deviation.status,
+          workflowPatch: {
+            productRecovery: {
+              status: recoveryStatus,
+              recoveryMethod: recoveryMethod.trim(),
+              bulkLotRef: recoveryBulkLotRef.trim() || deviation.batchNumber || '',
+              actionPlan: recoveryActionPlan.trim(),
+              retestResult: recoveryRetestResult.trim(),
+              releaseDecisionNote: recoveryReleaseNote.trim(),
+              picName: recoveryPicName.trim(),
+              targetDate: recoveryTargetDate.trim(),
+              evidenceFiles: existingFiles,
+              updatedByName: currentUser.name,
+              updatedByNik: currentUser.nik,
+              updatedAt: now,
+            },
+          },
+        },
+        {
+          actorName: currentUser.name,
+          actorNik: currentUser.nik,
+          actorDepartment: currentUser.department || 'production',
+          actionTitle: `Tahap 3 — Product Recovery (${PRODUCT_RECOVERY_STATUS_LABELS[recoveryStatus]})`,
+          detail: [
+            recoveryMethod.trim() ? `Metode: ${recoveryMethod.trim()}` : '',
+            recoveryBulkLotRef.trim() ? `Bulk/Lot: ${recoveryBulkLotRef.trim()}` : '',
+            recoveryActionPlan.trim() || recoveryReleaseNote.trim() || '-',
+          ]
+            .filter(Boolean)
+            .join(' · '),
+          stage: 'PRODUCT_RECOVERY',
+        }
       );
       onUpdated(updated);
-      showToast('success', 'Karantina / Hold batch berhasil dicatat ke modul Gudang.', 2);
+      showToast('success', 'Data Product Recovery & status penyelamatan bulk tersimpan ke Cloudflare D1.', 3);
     } catch (err: any) {
-      showToast('error', err?.message || 'Gagal mencatat karantina batch gudang.');
+      showToast('error', err?.message || 'Gagal menyimpan data Product Recovery.');
     } finally {
       setSavingKey(null);
     }
   };
 
-  // Step 3: Department Review Submit & QA Approve / Return
+  const handleUploadRecoveryEvidence = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setUploadingRecovery(true);
+    try {
+      const uploaded = await googleDriveService.uploadDeviationEvidenceFile(
+        file,
+        deviation.deviationNumber,
+        'PRODUCT_RECOVERY',
+        currentUser.name
+      );
+      const nextFile: DeviationEvidenceFile = {
+        id: `ev-rec-${Date.now()}`,
+        role: 'SUPPORTING_DOC',
+        fileId: uploaded.fileId,
+        fileName: uploaded.fileName,
+        mimeType: uploaded.mimeType,
+        previewUrl: uploaded.previewUrl,
+        webViewLink: uploaded.webViewLink,
+        uploadedAt: uploaded.uploadedAt,
+        uploadedBy: uploaded.uploadedBy,
+      };
+      const baseRec = wf.productRecovery || {
+        status: recoveryStatus,
+        recoveryMethod: recoveryMethod.trim(),
+        bulkLotRef: recoveryBulkLotRef.trim(),
+        actionPlan: recoveryActionPlan.trim(),
+        retestResult: recoveryRetestResult.trim(),
+        releaseDecisionNote: recoveryReleaseNote.trim(),
+        picName: recoveryPicName.trim(),
+        targetDate: recoveryTargetDate.trim(),
+        evidenceFiles: [],
+      };
+      const updated = await deviationService.updateWorkflowStep(
+        deviation,
+        {
+          workflowPatch: {
+            productRecovery: {
+              ...baseRec,
+              evidenceFiles: [...(baseRec.evidenceFiles || []), nextFile],
+            },
+          },
+        },
+        {
+          actorName: currentUser.name,
+          actorNik: currentUser.nik,
+          actorDepartment: currentUser.department,
+          actionTitle: 'Tahap 3 — Bukti Product Recovery / Hasil Uji Ulang',
+          detail: uploaded.fileName,
+          stage: 'PRODUCT_RECOVERY',
+        }
+      );
+      onUpdated(updated);
+      showToast('success', `Bukti Product Recovery "${uploaded.fileName}" tersimpan ke Google Drive.`, 3);
+    } catch (err: any) {
+      showToast('error', err?.message || 'Gagal mengunggah bukti Product Recovery.');
+    } finally {
+      setUploadingRecovery(false);
+    }
+  };
+
+  // Step 4: Department Review Submit & QA Approve / Return
   const getDraftForDept = (rev: DeviationDeptReviewItem) => {
     return (
       deptDrafts[rev.department] || {
@@ -626,13 +816,13 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
           actorName: currentUser.name,
           actorNik: currentUser.nik,
           actorDepartment: currentUser.department,
-          actionTitle: `Tahap 3 — Bukti Kajian ${getDeviationDepartmentLabel(dept)}`,
+          actionTitle: `Tahap 4 — Bukti Kajian ${getDeviationDepartmentLabel(dept)}`,
           detail: uploaded.fileName,
           stage: 'DEPT_REVIEW',
         }
       );
       onUpdated(updated);
-      showToast('success', `Bukti kajian ${getDeviationDepartmentLabel(dept)} tersimpan ke Drive.`, 3);
+      showToast('success', `Bukti kajian ${getDeviationDepartmentLabel(dept)} tersimpan ke Drive.`, 4);
     } catch (err: any) {
       showToast('error', err?.message || 'Gagal mengunggah bukti kajian departemen.');
     } finally {
@@ -673,13 +863,13 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
           actorName: currentUser.name,
           actorNik: currentUser.nik,
           actorDepartment: currentUser.department,
-          actionTitle: `Tahap 3 — Kajian ${rev.departmentLabel} Dikirim`,
+          actionTitle: `Tahap 4 — Kajian ${rev.departmentLabel} Dikirim`,
           detail: `${draft.hasImpact ? 'Ada Dampak' : 'Tidak Ada Dampak'}: ${draft.impactDescription.trim()}`,
           stage: 'DEPT_REVIEW',
         }
       );
       onUpdated(updated);
-      showToast('success', `Kajian ${rev.departmentLabel} terkirim untuk direview QA.`, 3);
+      showToast('success', `Kajian ${rev.departmentLabel} terkirim untuk direview QA.`, 4);
     } catch (err: any) {
       showToast('error', err?.message || 'Gagal mengirim kajian departemen.');
     } finally {
@@ -723,8 +913,8 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
           actorDepartment: currentUser.department || 'quality',
           actionTitle:
             decision === 'APPROVED'
-              ? `Tahap 3 — Kajian ${rev.departmentLabel} Disetujui QA`
-              : `Tahap 3 — Kajian ${rev.departmentLabel} Dikembalikan untuk Revisi`,
+              ? `Tahap 4 — Kajian ${rev.departmentLabel} Disetujui QA`
+              : `Tahap 4 — Kajian ${rev.departmentLabel} Dikembalikan untuk Revisi`,
           detail: note || '-',
           stage: 'DEPT_REVIEW',
         }
@@ -735,7 +925,7 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
         decision === 'APPROVED'
           ? `Kajian ${rev.departmentLabel} disetujui QA.`
           : `Kajian ${rev.departmentLabel} dikembalikan untuk revisi.`,
-        3
+        4
       );
     } catch (err: any) {
       showToast('error', err?.message || 'Gagal menyimpan hasil review QA.');
@@ -744,29 +934,134 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
     }
   };
 
-  // Step 4: AI Assistant + Save Root Cause + Create CAPA
-  const handleApplyAiRootCause = (analysis: RcaCapaAiAnalysisResult) => {
-    setRcaMethod('5_WHYS');
-    setRcaCategory(analysis.fishbone5M.primaryFactor || 'METHOD');
-    setProblemStatement(analysis.problemStatement || problemStatement);
-    setWhy1(analysis.fiveWhys.why1 || '');
-    setWhy2(analysis.fiveWhys.why2 || '');
-    setWhy3(analysis.fiveWhys.why3 || '');
-    setWhy4(analysis.fiveWhys.why4 || '');
-    setWhy5(analysis.fiveWhys.why5 || '');
-    setFishbone5M({
-      primaryFactor: analysis.fishbone5M.primaryFactor || 'METHOD',
-      man: analysis.fishbone5M.man || '',
-      machine: analysis.fishbone5M.machine || '',
-      material: analysis.fishbone5M.material || '',
-      method: analysis.fishbone5M.method || '',
-      environment: analysis.fishbone5M.environment || '',
-    });
-    setRcaSummary(analysis.rootCauseSummary || '');
+  // Step 5: Separated Stage AI Assistants + Save Root Cause + Create CAPA (CA & PA)
+  const buildDeviationAiPayload = (
+    userFocusHint: string,
+    analysisStage: RcaAiAnalysisStage
+  ): RcaCapaAiAnalyzeRequest => ({
+    moduleType: 'DEVIATION',
+    analysisStage,
+    capaScope: 'ALL',
+    caseNumber: deviation.deviationNumber,
+    title: deviation.title,
+    productOrMaterial:
+      [deviation.materialCode, deviation.materialName].filter(Boolean).join(' - ') ||
+      deviation.title,
+    batchInfo: deviation.batchNumber || '-',
+    category: DEVIATION_CATEGORY_LABELS[deviation.category] || deviation.category,
+    severity: deviation.severity,
+    description: deviation.description,
+    qaAssessmentNotes: wf.qaTriage.triageNotes,
+    containmentSummary: [
+      wf.immediateAction,
+      wf.batchQuarantine.executed
+        ? `Batch Hold Aktif (${wf.batchQuarantine.lotRef}): ${wf.batchQuarantine.holdNote}`
+        : '',
+      wf.productRecovery && wf.productRecovery.status !== 'PENDING'
+        ? `Product Recovery (${PRODUCT_RECOVERY_STATUS_LABELS[wf.productRecovery.status]}): ${wf.productRecovery.recoveryMethod || '-'} — ${wf.productRecovery.actionPlan || '-'}${wf.productRecovery.retestResult ? ` | Re-test: ${wf.productRecovery.retestResult}` : ''}`
+        : '',
+    ]
+      .filter(Boolean)
+      .join(' | '),
+    departmentInvestigations: deptReviews.map((rev) => ({
+      department: rev.departmentLabel,
+      title: rev.hasImpact ? 'Terdampak' : 'Tidak Terdampak',
+      status: rev.status,
+      findings: rev.impactDescription,
+    })),
+    selectedCauses: fishboneHypotheses
+      .filter((h) => h.status === 'SELECTED')
+      .map((h) => ({
+        hypothesisId: h.id,
+        category: h.category,
+        factorTitle: h.factorTitle,
+        investigationNotes: h.investigationNotes,
+      })),
+    eliminatedCauses: fishboneHypotheses
+      .filter((h) => h.status === 'ELIMINATED')
+      .map((h) => ({
+        category: h.category,
+        factorTitle: h.factorTitle,
+        investigationNotes: h.investigationNotes,
+      })),
+    existingRootCause: {
+      problemStatement,
+      fishboneHypotheses: fishboneHypotheses.map((h) => ({
+        id: h.id,
+        category: h.category,
+        factorTitle: h.factorTitle,
+        investigationNotes: h.investigationNotes,
+        status: h.status,
+      })),
+      whyChains: getActiveWhyBranches(fishboneHypotheses, whyChains).map((b) => ({
+        hypothesisId: b.hypothesisId,
+        category: b.category,
+        causeTitle: b.causeTitle,
+        steps: b.steps,
+        branchRootCause: b.branchRootCause || '',
+      })),
+      summary: rcaSummary,
+    },
+    existingCapas: linkedCapas.map((c) => ({
+      actionType: c.actionType,
+      title: c.title,
+      department: c.department,
+      status: c.status,
+    })),
+    userFocusHint,
+  });
+
+  const handleApplyAiFishbone = (analysis: RcaCapaAiAnalysisResult) => {
+    const nextPrimary = analysis.fishbone5M?.primaryFactor || primaryFactor || 'METHOD';
+    setPrimaryFactor(nextPrimary);
+    if (analysis.problemStatement) {
+      setProblemStatement(analysis.problemStatement);
+    }
+
+    if (Array.isArray(analysis.fishboneHypotheses) && analysis.fishboneHypotheses.length > 0) {
+      const nextHyps: FishboneHypothesisItem[] = analysis.fishboneHypotheses.map((h) => ({
+        id: generateRcaId(`fb-${h.category.toLowerCase()}`),
+        category: h.category,
+        factorTitle: h.factorTitle,
+        investigationNotes: h.investigationNotes,
+        status:
+          h.status === 'SELECTED' || h.status === 'ELIMINATED'
+            ? h.status
+            : 'INVESTIGATING',
+        updatedAt: new Date().toISOString(),
+      }));
+      setFishboneHypotheses(nextHyps);
+      setWhyChains(ensureWhyBranchesForSelected(nextHyps, whyChains));
+    }
+
+    showToast(
+      'success',
+      'Draf Fishbone 5M diterapkan. Lengkapi catatan investigasi dan tandai penyebab Terpilih sebelum menjalankan AI Tahap 3.',
+      5
+    );
+  };
+
+  const handleApplyAiWhyAndCapa = (analysis: RcaCapaAiAnalysisResult) => {
+    if (Array.isArray(analysis.whyChains) && analysis.whyChains.length > 0) {
+      const mergedChains = mergeAiWhyChainsWithSelectedHypotheses(
+        fishboneHypotheses,
+        whyChains,
+        analysis.whyChains
+      );
+      setWhyChains(mergedChains);
+    }
+
+    if (analysis.rootCauseSummary) {
+      setRcaSummary(analysis.rootCauseSummary);
+    }
     if (analysis.suggestedEffectivenessCriteria && !effCriteria.trim()) {
       setEffCriteria(analysis.suggestedEffectivenessCriteria);
     }
-    showToast('success', 'Draf Analisa Root Cause AI diterapkan ke form. Klik Simpan Root Cause untuk menyimpan.', 4);
+    showToast(
+      'success',
+      'Cabang Why dinamis & kesimpulan akar masalah diterapkan sesuai faktor Terpilih. Klik Simpan Root Cause untuk menyimpan.',
+      5
+    );
   };
 
   const handleSelectAiCapaRec = (
@@ -774,7 +1069,7 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
     analysis: RcaCapaAiAnalysisResult
   ) => {
     if (!rcaSummary.trim() && analysis.rootCauseSummary) {
-      handleApplyAiRootCause(analysis);
+      handleApplyAiWhyAndCapa(analysis);
     }
     const dueDays = Math.max(1, Number(rec.suggestedDueDays || 7));
     const dueDateStr = new Date(Date.now() + dueDays * 86400000).toISOString().slice(0, 10);
@@ -789,31 +1084,34 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
   };
 
   const handleSaveRootCause = async () => {
-    if (!rcaSummary.trim()) {
-      showToast('error', 'Kesimpulan Akar Masalah (Root Cause Summary) wajib diisi.');
+    const hasAnyFactor = fishboneHypotheses.some((h) => h.factorTitle.trim().length > 0);
+    if (!rcaSummary.trim() && !hasAnyFactor) {
+      showToast(
+        'error',
+        'Isi minimal satu kemungkinan penyebab pada Fishbone 5M atau Kesimpulan Akar Masalah.'
+      );
       return;
     }
 
     setSavingKey('root-cause');
     try {
+      const { rootCause: syncedRootCause } = buildSyncedRootCausePayload({
+        problemStatement: problemStatement.trim() || deviation.description,
+        primaryFactor,
+        hypotheses: fishboneHypotheses,
+        whyChains,
+        summary: rcaSummary,
+      });
+
       const nextStatus: DeviationStatus =
-        deviation.status === 'DRAFT' || deviation.status === 'REVIEW' ? 'CAPA' : deviation.status;
+        rcaSummary.trim() && (deviation.status === 'DRAFT' || deviation.status === 'REVIEW')
+          ? 'CAPA'
+          : deviation.status;
       const updated = await deviationService.updateWorkflowStep(
         deviation,
         {
           status: nextStatus,
-          rootCause: {
-            method: rcaMethod,
-            category: fishbone5M.primaryFactor || rcaCategory,
-            problemStatement: problemStatement.trim() || deviation.description,
-            why1: why1.trim() || undefined,
-            why2: why2.trim() || undefined,
-            why3: why3.trim() || undefined,
-            why4: why4.trim() || undefined,
-            why5: why5.trim() || undefined,
-            fishbone5M,
-            summary: rcaSummary.trim(),
-          },
+          rootCause: syncedRootCause,
           workflowPatch: {
             effectiveness: {
               ...wf.effectiveness,
@@ -825,13 +1123,15 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
           actorName: currentUser.name,
           actorNik: currentUser.nik,
           actorDepartment: currentUser.department || 'quality',
-          actionTitle: 'Tahap 4 — Analisa Root Cause Disimpan',
-          detail: rcaSummary.trim(),
+          actionTitle: 'Tahap 5 — Analisa RCA Bertingkat Disimpan',
+          detail:
+            rcaSummary.trim() ||
+            `Tahap Fishbone & Investigasi (${fishboneHypotheses.length} faktor, ${fishboneHypotheses.filter((h) => h.status === 'SELECTED').length} terpilih)`,
           stage: 'ROOT_CAUSE_CAPA',
         }
       );
       onUpdated(updated);
-      showToast('success', 'Analisa Root Cause tersimpan ke Cloudflare D1.', 4);
+      showToast('success', 'Analisa RCA Bertingkat tersimpan ke Cloudflare D1.', 5);
     } catch (err: any) {
       showToast('error', err?.message || 'Gagal menyimpan analisa Root Cause.');
     } finally {
@@ -839,7 +1139,7 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
     }
   };
 
-  // Step 6: Save Effectiveness & Close Deviation + CPKB PDF Export
+  // Step 7: Save Effectiveness & Close Deviation + CPKB PDF Export
   const handleSaveEffectiveness = async (closeNow = false) => {
     if (closeNow && !effCriteria.trim()) {
       showToast('error', 'Lengkapi Kriteria Efektivitas terlebih dahulu sebelum menutup deviasi.');
@@ -878,8 +1178,8 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
           actorNik: currentUser.nik,
           actorDepartment: currentUser.department || 'quality',
           actionTitle: closeNow
-            ? 'Tahap 6 — Laporan Deviasi Ditutup Resmi (CLOSED)'
-            : 'Tahap 6 — Verifikasi Efektivitas Disimpan',
+            ? 'Tahap 7 — Laporan Deviasi Ditutup Resmi (CLOSED)'
+            : 'Tahap 7 — Verifikasi Efektivitas Disimpan',
           detail: effResult.trim() || effCriteria.trim() || 'Evaluasi efektivitas diperbarui.',
           stage: 'EFFECTIVENESS_CLOSURE',
         }
@@ -890,7 +1190,7 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
         closeNow
           ? 'Laporan deviasi resmi ditutup (CLOSED).'
           : 'Evaluasi efektivitas tersimpan ke Cloudflare D1.',
-        6
+        7
       );
     } catch (err: any) {
       showToast('error', err?.message || 'Gagal menyimpan evaluasi / penutupan deviasi.');
@@ -908,12 +1208,12 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
       if (archiveToDrive) {
         const res = await autoArchiveDeviationReportPdf(deviation, linkedCapas);
         if (res.ok) {
-          showToast('success', 'Laporan PDF CPKB berhasil diunduh dan diarsipkan ke Google Drive.', 6);
+          showToast('success', 'Laporan PDF CPKB berhasil diunduh dan diarsipkan ke Google Drive.', 7);
         } else if (res.queued) {
           showToast(
             'success',
             'PDF berhasil diunduh. Koneksi Google Drive sedang terputus sehingga pengarsipan otomatis dimasukkan ke antrean.',
-            6
+            7
           );
         } else {
           showToast('error', res.errorMessage || 'PDF terunduh, tetapi gagal mengarsipkan ke Google Drive.');
@@ -1034,10 +1334,10 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
               <span>·</span>
               <span className={overdueDays > 0 ? 'text-red-700 font-semibold' : ''}>
                 {isClosed
-                  ? `Ditutup (${ageDays} hari)`
+                  ? `Ditutup (${ageDays} HK)`
                   : overdueDays > 0
-                  ? `Lewat SLA +${overdueDays} hari`
-                  : `Umur ${ageDays}/${slaDays} hari SLA`}
+                  ? `Lewat SLA +${overdueDays} HK`
+                  : `Umur ${ageDays}/${slaDays} HK SLA`}
               </span>
             </div>
           </div>
@@ -1061,13 +1361,19 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
           )}
         </div>
 
-        {/* 4-Metric Strip */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-3 border-t border-slate-200 text-xs">
+        {/* 5-Column Summary Metric Strip */}
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 pt-3 border-t border-slate-200 text-xs">
           <div>
-            <div className="text-[11px] text-slate-500">Verifikasi QA & Batch</div>
+            <div className="text-[11px] text-slate-500">Verifikasi QA &amp; Batch</div>
             <div className="font-semibold text-slate-900 mt-0.5">
               {wf.qaTriage.validated ? 'Terverifikasi QA' : 'Menunggu QA'}
               {wf.batchQuarantine.executed ? ' · Hold Aktif' : ''}
+            </div>
+          </div>
+          <div>
+            <div className="text-[11px] text-slate-500">Product Recovery (Bulk)</div>
+            <div className="font-semibold text-slate-900 mt-0.5">
+              {PRODUCT_RECOVERY_STATUS_LABELS[wf.productRecovery?.status || 'PENDING']}
             </div>
           </div>
           <div>
@@ -1079,9 +1385,9 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
             </div>
           </div>
           <div>
-            <div className="text-[11px] text-slate-500">Tindakan CAPA Terkait</div>
+            <div className="text-[11px] text-slate-500">CAPA Terkait (CA &amp; PA)</div>
             <div className="font-mono font-semibold tabular-nums text-slate-900 mt-0.5">
-              {verifiedCapasCount}/{linkedCapas.length} Terverifikasi
+              {verifiedCapasCount}/{linkedCapas.length} Terverifikasi ({correctiveCapas.length} CA · {preventiveCapas.length} PA)
             </div>
           </div>
           <div className="flex items-center justify-end">
@@ -1440,9 +1746,9 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
                               onChange={(e) => setRiskLevel(e.target.value as DeviationSeverity)}
                               className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
                             >
-                              <option value="MINOR">Minor (SLA 14 Hari)</option>
-                              <option value="MAJOR">Mayor (SLA 7 Hari)</option>
-                              <option value="CRITICAL">Kritis (SLA 3 Hari)</option>
+                              <option value="MINOR">Minor (SLA 5 HK)</option>
+                              <option value="MAJOR">Mayor (SLA 3 HK)</option>
+                              <option value="CRITICAL">Kritis (SLA 1 HK)</option>
                             </select>
                           </div>
                         </div>
@@ -1519,78 +1825,294 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
                           </div>
                         )}
                       </div>
+                    </div>
+                  )}
 
-                      {/* Warehouse Batch Quarantine / Hold Card */}
-                      <div className="p-4 rounded-xl border border-slate-200 bg-white space-y-3">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="font-bold text-slate-900 flex items-center gap-1.5">
-                            <ShieldAlert className="w-4 h-4 text-rose-600 shrink-0" />
-                            <span>Pengamanan / Karantina Batch Gudang</span>
+                  {/* STEP 3: PRODUCT RECOVERY (PENYELAMATAN BULK AGAR TETAP BISA DIRILIS) */}
+                  {def.step === 3 && (
+                    <div className="space-y-4">
+                      <div className="p-4 rounded-xl border border-slate-200 bg-slate-50/70 space-y-4">
+                        <div className="flex flex-wrap items-start justify-between gap-3">
+                          <div className="space-y-0.5">
+                            <div className="font-bold text-slate-900 text-xs">
+                              Product Recovery — Tindakan Penyelamatan Bulk untuk Rilis
+                            </div>
+                            <p className="text-[11px] text-slate-500">
+                              Catat protokol rework/reprocess/penyesuaian bulk beserta hasil uji ulang QC agar bulk yang menyimpang tetap memenuhi spesifikasi dan dapat dirilis.
+                            </p>
                           </div>
-                          {wf.batchQuarantine.executed && (
-                            <span className="text-[11px] font-semibold text-rose-700 font-mono">
-                              HOLD AKTIF · {wf.batchQuarantine.lotRef}
+                          {wf.productRecovery?.updatedAt && (
+                            <span className="text-[11px] text-slate-500 font-mono tabular-nums">
+                              Diperbarui {wf.productRecovery.updatedByName || '-'} ·{' '}
+                              {formatDateDDMMMYYYY(wf.productRecovery.updatedAt)}
                             </span>
                           )}
                         </div>
 
-                        {wf.batchQuarantine.executed ? (
-                          <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-900 space-y-1">
-                            <div className="font-semibold">
-                              Karantina / Hold Stok Telah Diaktifkan ke Gudang ({wf.batchQuarantine.lotRef})
-                            </div>
-                            <div className="text-[11px]">
-                              Catatan: {wf.batchQuarantine.holdNote || '-'}
-                            </div>
-                            <div className="text-[11px] font-mono text-rose-700">
-                              Oleh {wf.batchQuarantine.executedBy} ·{' '}
-                              {wf.batchQuarantine.executedAt
-                                ? formatDateDDMMMYYYY(wf.batchQuarantine.executedAt)
-                                : '-'}
-                            </div>
-                          </div>
-                        ) : (
-                          <>
-                            <p className="text-slate-600">
-                              Aktifkan pencatatan Hold / Karantina stok di mutasi Gudang & catatan batch IPC untuk mencegah distribusi selama investigasi berlangsung.
-                            </p>
-                            <div className="flex flex-col sm:flex-row gap-2">
-                              <input
-                                type="text"
-                                disabled={!userIsAdminOrQa || isClosed}
-                                value={holdNote}
-                                onChange={(e) => setHoldNote(e.target.value)}
-                                placeholder={`Alasan / instruksi hold untuk ${
-                                  deviation.batchNumber || deviation.materialCode || deviation.deviationNumber
-                                }...`}
-                                className="flex-1 px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg"
-                              />
-                              {userIsAdminOrQa && !isClosed && (
+                        {/* Status Penyelamatan Bulk */}
+                        <div className="space-y-1.5">
+                          <label className="font-medium text-slate-700 block">
+                            Status Product Recovery &amp; Kelayakan Rilis Bulk
+                          </label>
+                          <div className="flex flex-wrap gap-2">
+                            {(
+                              [
+                                'PENDING',
+                                'IN_PROGRESS',
+                                'RELEASED',
+                                'NOT_REQUIRED',
+                                'REJECTED',
+                              ] as DeviationProductRecoveryStatus[]
+                            ).map((st) => {
+                              const active = recoveryStatus === st;
+                              const activeTone =
+                                st === 'RELEASED' || st === 'NOT_REQUIRED'
+                                  ? 'bg-emerald-700 text-white border-emerald-700'
+                                  : st === 'REJECTED'
+                                  ? 'bg-red-700 text-white border-red-700'
+                                  : st === 'IN_PROGRESS'
+                                  ? 'bg-amber-600 text-white border-amber-600'
+                                  : 'bg-slate-900 text-white border-slate-900';
+                              return (
                                 <button
+                                  key={st}
                                   type="button"
-                                  disabled={saving}
-                                  onClick={handleTriggerBatchQuarantine}
-                                  className="px-4 py-2 rounded-lg bg-rose-700 hover:bg-rose-800 text-white font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-60"
+                                  disabled={!canEditProductRecovery}
+                                  onClick={() => setRecoveryStatus(st)}
+                                  className={`px-3 py-1.5 rounded-lg border text-xs font-semibold transition-colors ${
+                                    active
+                                      ? activeTone
+                                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                                  } ${!canEditProductRecovery ? 'opacity-65 cursor-not-allowed' : 'cursor-pointer'}`}
                                 >
-                                  {savingKey === 'quarantine' && (
-                                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                                  )}
-                                  <span>
-                                    {savingKey === 'quarantine'
-                                      ? 'Memproses Hold...'
-                                      : 'Aktifkan Hold Batch Gudang'}
-                                  </span>
+                                  {PRODUCT_RECOVERY_STATUS_LABELS[st]}
                                 </button>
-                              )}
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        {/* Quick Method Presets + Reference Details */}
+                        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                          <div className="md:col-span-2 space-y-1.5">
+                            <label className="font-medium text-slate-700 block">
+                              Metode / Jenis Tindakan Penyelamatan Bulk
+                            </label>
+                            <div className="flex flex-wrap gap-1.5 pb-1">
+                              {[
+                                'Penyesuaian Formula / Re-adjustment (pH / Viskositas)',
+                                'Homogenisasi / Re-mixing Ulang',
+                                'Filtrasi / Penyaringan Ulang',
+                                'Sortir & Pemisahan Bulk / Kemas',
+                                'Re-test Parameter Mutu QC (Tanpa Rework)',
+                              ].map((preset) => (
+                                <button
+                                  key={preset}
+                                  type="button"
+                                  disabled={!canEditProductRecovery}
+                                  onClick={() => setRecoveryMethod(preset)}
+                                  className={`px-2.5 py-1 rounded-md border text-[11px] font-medium ${
+                                    recoveryMethod === preset
+                                      ? 'bg-slate-900 text-white border-slate-900'
+                                      : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                                  } ${!canEditProductRecovery ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'}`}
+                                >
+                                  {preset}
+                                </button>
+                              ))}
                             </div>
-                          </>
-                        )}
+                            <input
+                              type="text"
+                              disabled={!canEditProductRecovery}
+                              value={recoveryMethod}
+                              onChange={(e) => setRecoveryMethod(e.target.value)}
+                              placeholder="Tuliskan metode recovery bulk (mis. Re-adjustment pH, filtrasi 100 mesh, re-mixing 30 menit)..."
+                              className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg text-slate-800"
+                            />
+                          </div>
+
+                          <div className="space-y-1.5">
+                            <label className="font-medium text-slate-700 block">
+                              Batch / Tanki / Qty Bulk Terdampak
+                            </label>
+                            <input
+                              type="text"
+                              disabled={!canEditProductRecovery}
+                              value={recoveryBulkLotRef}
+                              onChange={(e) => setRecoveryBulkLotRef(e.target.value)}
+                              placeholder="Mis. Batch B-012 / Tanki M2 (250 kg)"
+                              className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg font-mono text-slate-800"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                          <div className="space-y-1">
+                            <label className="font-medium text-slate-700 block">
+                              PIC Pelaksana Recovery
+                            </label>
+                            <input
+                              type="text"
+                              disabled={!canEditProductRecovery}
+                              value={recoveryPicName}
+                              onChange={(e) => setRecoveryPicName(e.target.value)}
+                              placeholder="Nama PIC Produksi / RnD / QC..."
+                              className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg text-slate-800"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <label className="font-medium text-slate-700 block">
+                              Tanggal / Target Penyelesaian Recovery
+                            </label>
+                            <input
+                              type="date"
+                              disabled={!canEditProductRecovery}
+                              value={recoveryTargetDate}
+                              onChange={(e) => setRecoveryTargetDate(e.target.value)}
+                              className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg text-slate-800"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="space-y-1">
+                          <label className="font-medium text-slate-700 block">
+                            Uraian Tindakan Penyelamatan Bulk (Protokol &amp; Langkah Teknis)
+                          </label>
+                          <textarea
+                            rows={3}
+                            disabled={!canEditProductRecovery}
+                            value={recoveryActionPlan}
+                            onChange={(e) => setRecoveryActionPlan(e.target.value)}
+                            placeholder="Jelaskan langkah penyelamatan bulk (mis. penambahan bahan adjust terukur sesuai perhitungan RnD, re-homogenisasi kecepatan tinggi 20 menit, atau penyaringan ulang) agar memenuhi standar..."
+                            className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg text-slate-800"
+                          />
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                          <div className="space-y-1">
+                            <label className="font-medium text-slate-700 block">
+                              Hasil Uji Ulang QC / Verifikasi Parameter Pasca-Recovery
+                            </label>
+                            <textarea
+                              rows={2}
+                              disabled={!canEditProductRecovery}
+                              value={recoveryRetestResult}
+                              onChange={(e) => setRecoveryRetestResult(e.target.value)}
+                              placeholder="Mis. pH 5.6 (spec 5.5–6.0), Viskositas 12.400 cPs (MS), Organoleptis homogen..."
+                              className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg text-slate-800"
+                            />
+                          </div>
+
+                          <div className="space-y-1">
+                            <label className="font-medium text-slate-700 block">
+                              Catatan Keputusan Rilis Bulk (QA / QC)
+                            </label>
+                            <textarea
+                              rows={2}
+                              disabled={!canEditProductRecovery}
+                              value={recoveryReleaseNote}
+                              onChange={(e) => setRecoveryReleaseNote(e.target.value)}
+                              placeholder="Mis. Bulk dinyatakan memenuhi spesifikasi pasca-recovery dan disetujui rilis ke tahap filling..."
+                              className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg text-slate-800"
+                            />
+                          </div>
+                        </div>
+
+                        {/* Lampiran Dokumen / Hasil Uji Ulang Product Recovery */}
+                        <div className="p-3.5 rounded-xl border border-slate-200 bg-white space-y-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div>
+                              <div className="font-bold text-slate-900">
+                                Lampiran Hasil Uji Ulang / Berita Acara Recovery ({(wf.productRecovery?.evidenceFiles || []).length})
+                              </div>
+                              <div className="text-[11px] text-slate-500">
+                                Opsional: unggah hasil analisa QC pasca-recovery atau catatan rework bulk ke Google Drive.
+                              </div>
+                            </div>
+                            {canEditProductRecovery && (
+                              <label
+                                className={`px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 font-semibold inline-flex items-center gap-1.5 whitespace-nowrap ${
+                                  uploadingRecovery ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'
+                                }`}
+                              >
+                                {uploadingRecovery ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                                ) : (
+                                  <Upload className="w-3.5 h-3.5 shrink-0" />
+                                )}
+                                <span>{uploadingRecovery ? 'Mengunggah...' : 'Unggah Bukti Drive'}</span>
+                                <input
+                                  type="file"
+                                  disabled={uploadingRecovery}
+                                  accept="image/*,application/pdf,.doc,.docx,.xls,.xlsx"
+                                  onChange={handleUploadRecoveryEvidence}
+                                  className="hidden"
+                                />
+                              </label>
+                            )}
+                          </div>
+
+                          {(wf.productRecovery?.evidenceFiles || []).length > 0 && (
+                            <div className="flex flex-wrap gap-2">
+                              {(wf.productRecovery?.evidenceFiles || []).map((f) => (
+                                <a
+                                  key={f.id}
+                                  href={f.webViewLink}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="px-2.5 py-1 rounded-lg bg-slate-50 border border-slate-200 hover:bg-slate-100 text-slate-700 inline-flex items-center gap-1 text-[11px]"
+                                >
+                                  <FileText className="w-3 h-3 shrink-0" />
+                                  <span className="truncate max-w-[220px]">{f.fileName}</span>
+                                  <ExternalLink className="w-3 h-3 shrink-0" />
+                                </a>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                          <div className="flex items-center gap-3">
+                            {canEditProductRecovery && (
+                              <button
+                                type="button"
+                                disabled={saving}
+                                onClick={handleSaveProductRecovery}
+                                className="px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap disabled:opacity-60"
+                              >
+                                {savingKey === 'product-recovery' && (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                                )}
+                                <span>
+                                  {savingKey === 'product-recovery'
+                                    ? 'Menyimpan...'
+                                    : 'Simpan Product Recovery'}
+                                </span>
+                              </button>
+                            )}
+                            {lastSavedNotice?.step === 3 && savingKey !== 'product-recovery' && (
+                              <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
+                                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                                <span>Tersimpan</span>
+                              </span>
+                            )}
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => setExpandedStep(4)}
+                            className="px-3.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                          >
+                            <span>Lanjut ke Tahap 4 (Kajian Dampak Lintas Dept)</span>
+                            <ChevronRight className="w-3.5 h-3.5 shrink-0" />
+                          </button>
+                        </div>
                       </div>
                     </div>
                   )}
 
-                  {/* STEP 3: KAJIAN DAMPAK LINTAS DEPARTEMEN */}
-                  {def.step === 3 && (
+                  {/* STEP 4: KAJIAN DAMPAK LINTAS DEPARTEMEN */}
+                  {def.step === 4 && (
                     <div className="space-y-3">
                       <div className="flex flex-wrap items-center justify-between gap-2 text-slate-600">
                         <span>
@@ -1826,172 +2348,154 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
                           })}
                         </div>
                       )}
+
+                  <div className="flex justify-end">
+                        <button
+                          type="button"
+                          onClick={() => setExpandedStep(5)}
+                          className="px-3.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                        >
+                          <span>Lanjut ke Tahap 5 (Analisa Root Cause &amp; CAPA)</span>
+                          <ChevronRight className="w-3.5 h-3.5 shrink-0" />
+                        </button>
+                      </div>
                     </div>
                   )}
 
-                  {/* STEP 4: ANALISA ROOT CAUSE & PENETAPAN CAPA */}
-                  {def.step === 4 && (
-                    <div className="space-y-4">
-                      <RcaCapaAiAssistantPanel
-                        actorNik={currentUser.nik}
+                  {/* STEP 5: ANALISA ROOT CAUSE & CAPA (CA & PA) */}
+                  {def.step === 5 && (
+                    <div className="space-y-5">
+                      <TieredRcaWorkspace
                         disabled={!userIsAdminOrQa || isClosed}
-                        buildRequestPayload={(userFocusHint) => ({
-                          moduleType: 'DEVIATION',
-                          caseNumber: deviation.deviationNumber,
-                          title: deviation.title,
-                          productOrMaterial:
-                            [deviation.materialCode, deviation.materialName]
-                              .filter(Boolean)
-                              .join(' - ') || deviation.title,
-                          batchInfo: deviation.batchNumber || '-',
-                          category: DEVIATION_CATEGORY_LABELS[deviation.category] || deviation.category,
-                          severity: deviation.severity,
-                          description: deviation.description,
-                          qaAssessmentNotes: wf.qaTriage.triageNotes,
-                          containmentSummary: [
-                            wf.immediateAction,
-                            wf.batchQuarantine.executed
-                              ? `Batch Hold Aktif (${wf.batchQuarantine.lotRef}): ${wf.batchQuarantine.holdNote}`
-                              : '',
-                          ]
-                            .filter(Boolean)
-                            .join(' | '),
-                          departmentInvestigations: deptReviews.map((rev) => ({
-                            department: rev.departmentLabel,
-                            title: rev.hasImpact ? 'Terdampak' : 'Tidak Terdampak',
-                            status: rev.status,
-                            findings: rev.impactDescription,
-                          })),
-                          existingRootCause: {
-                            problemStatement,
-                            why1,
-                            why2,
-                            why3,
-                            why4,
-                            why5,
-                            summary: rcaSummary,
-                          },
-                          existingCapas: linkedCapas.map((c) => ({
-                            actionType: c.actionType,
-                            title: c.title,
-                            department: c.department,
-                            status: c.status,
-                          })),
-                          userFocusHint,
-                        })}
-                        onApplyRootCause={handleApplyAiRootCause}
-                        onSelectCapaRecommendation={handleSelectAiCapaRec}
+                        problemStatement={problemStatement}
+                        onChangeProblemStatement={setProblemStatement}
+                        primaryFactor={primaryFactor}
+                        onChangePrimaryFactor={setPrimaryFactor}
+                        hypotheses={fishboneHypotheses}
+                        onChangeHypotheses={(nextHyps, nextBranches) => {
+                          setFishboneHypotheses(nextHyps);
+                          setWhyChains(nextBranches);
+                        }}
+                        whyChains={whyChains}
+                        onChangeWhyChains={setWhyChains}
+                        summary={rcaSummary}
+                        onChangeSummary={setRcaSummary}
+                        summaryLabel="Kesimpulan Akhir Akar Penyebab (Root Cause Statement)"
+                        summaryPlaceholder="Kesimpulan utama akar penyebab penyimpangan berdasarkan hasil investigasi Fishbone & Why berantai..."
+                        summaryRequired={false}
+                        fishboneAiSlot={
+                          <RcaCapaAiAssistantPanel
+                            actorNik={currentUser.nik}
+                            mode="FISHBONE"
+                            disabled={!userIsAdminOrQa || isClosed}
+                            buildRequestPayload={(userFocusHint) =>
+                              buildDeviationAiPayload(userFocusHint, 'FISHBONE')
+                            }
+                            onApplyRootCause={handleApplyAiFishbone}
+                          />
+                        }
+                        whyAiSlot={
+                          <RcaCapaAiAssistantPanel
+                            actorNik={currentUser.nik}
+                            mode="WHY_CAPA"
+                            capaScope="ALL"
+                            selectedCausesCount={
+                              fishboneHypotheses.filter(
+                                (h) => h.status === 'SELECTED' && h.factorTitle.trim().length > 0
+                              ).length
+                            }
+                            disabled={!userIsAdminOrQa || isClosed}
+                            buildRequestPayload={(userFocusHint) =>
+                              buildDeviationAiPayload(userFocusHint, 'WHY_CAPA')
+                            }
+                            onApplyRootCause={handleApplyAiWhyAndCapa}
+                            onSelectCapaRecommendation={handleSelectAiCapaRec}
+                          />
+                        }
                       />
 
-                      <div className="space-y-1">
-                        <label className="font-medium text-slate-700 block">
-                          Pernyataan Masalah (Problem Statement)
-                        </label>
-                        <input
-                          type="text"
-                          disabled={!userIsAdminOrQa || isClosed}
-                          value={problemStatement}
-                          onChange={(e) => setProblemStatement(e.target.value)}
-                          placeholder="Rumusan spesifik penyimpangan yang dianalisa..."
-                          className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
-                        />
-                      </div>
-
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                        <div className="space-y-2">
-                          <label className="font-bold text-slate-900 block">Analisis 5-Why</label>
-                          {[
-                            { val: why1, set: setWhy1, label: 'Why 1' },
-                            { val: why2, set: setWhy2, label: 'Why 2' },
-                            { val: why3, set: setWhy3, label: 'Why 3' },
-                            { val: why4, set: setWhy4, label: 'Why 4' },
-                            { val: why5, set: setWhy5, label: 'Why 5 (Root Cause)' },
-                          ].map((row) => (
-                            <input
-                              key={row.label}
-                              type="text"
-                              disabled={!userIsAdminOrQa || isClosed}
-                              value={row.val}
-                              onChange={(e) => row.set(e.target.value)}
-                              placeholder={`${row.label}...`}
-                              className="w-full px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg"
-                            />
-                          ))}
+                      {/* CAPA (CA & PA) Summary Strip inside Step 5 */}
+                      <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <div className="font-bold text-slate-900 text-xs">
+                              Corrective &amp; Preventive Action (CAPA) dari Analisa Akar Masalah
+                            </div>
+                            <p className="text-[11px] text-slate-500">
+                              Tetapkan tindakan perbaikan korektif (CA) dan pencegahan sistemik (PA) berdasarkan hasil RCA agar penyimpangan tertangani tuntas dan tidak terulang.
+                            </p>
+                          </div>
+                          <span className="font-mono text-[11px] font-semibold text-slate-700 tabular-nums">
+                            {verifiedCorrectiveCount}/{correctiveCapas.length} CA · {verifiedPreventiveCount}/{preventiveCapas.length} PA Terverifikasi
+                          </span>
                         </div>
 
-                        <div className="space-y-2">
-                          <label className="font-bold text-slate-900 block">
-                            Fishbone 5M & Faktor Dominan
-                          </label>
-                          <select
-                            disabled={!userIsAdminOrQa || isClosed}
-                            value={fishbone5M.primaryFactor}
-                            onChange={(e) => {
-                              const val = e.target.value as
-                                | 'MAN'
-                                | 'MACHINE'
-                                | 'MATERIAL'
-                                | 'METHOD'
-                                | 'ENVIRONMENT';
-                              setRcaCategory(val);
-                              setFishbone5M((prev) => ({ ...prev, primaryFactor: val }));
-                            }}
-                            className="w-full px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg"
-                          >
-                            <option value="MAN">Faktor Dominan: Man (Personel)</option>
-                            <option value="MACHINE">Faktor Dominan: Machine (Peralatan)</option>
-                            <option value="MATERIAL">Faktor Dominan: Material (Bahan/Kemas)</option>
-                            <option value="METHOD">Faktor Dominan: Method (Prosedur/SOP)</option>
-                            <option value="ENVIRONMENT">
-                              Faktor Dominan: Environment (Lingkungan)
-                            </option>
-                          </select>
-                          {(['man', 'machine', 'material', 'method', 'environment'] as const).map(
-                            (mKey) => (
-                              <input
-                                key={mKey}
-                                type="text"
-                                disabled={!userIsAdminOrQa || isClosed}
-                                value={fishbone5M[mKey]}
-                                onChange={(e) =>
-                                  setFishbone5M((prev) => ({ ...prev, [mKey]: e.target.value }))
-                                }
-                                placeholder={`${mKey.toUpperCase()}...`}
-                                className="w-full px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg"
-                              />
-                            )
-                          )}
-                        </div>
-                      </div>
-
-                      <div className="space-y-1">
-                        <label className="font-medium text-slate-700 block">
-                          Kesimpulan Akar Penyebab (Root Cause Statement) *
-                        </label>
-                        <textarea
-                          rows={2}
-                          disabled={!userIsAdminOrQa || isClosed}
-                          value={rcaSummary}
-                          onChange={(e) => setRcaSummary(e.target.value)}
-                          placeholder="Kesimpulan utama akar penyebab penyimpangan berdasarkan hasil kajian departemen..."
-                          className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
-                        />
+                        {linkedCapas.length > 0 ? (
+                          <div className="space-y-1.5">
+                            {linkedCapas.map((capa) => (
+                              <div
+                                key={capa.id}
+                                className="px-3 py-2 rounded-lg border border-slate-200 bg-white flex flex-wrap items-center justify-between gap-2"
+                              >
+                                <div className="min-w-0 flex flex-wrap items-center gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => openCapaByNumber(capa)}
+                                    className="font-mono font-bold text-indigo-700 hover:text-indigo-900 hover:underline inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                                  >
+                                    <span>{capa.capaNumber}</span>
+                                    <ArrowUpRight className="w-3 h-3 shrink-0" />
+                                  </button>
+                                  <span className="text-[11px] font-semibold text-slate-600">
+                                    [{CAPA_ACTION_TYPE_LABELS[capa.actionType] || capa.actionType}]
+                                  </span>
+                                  <span className="font-semibold text-slate-900">{capa.title}</span>
+                                  <span className="text-[11px] font-mono text-slate-500 tabular-nums">
+                                    ({CAPA_DEPARTMENT_LABELS[capa.department] || capa.department} · Target {capa.dueDate})
+                                  </span>
+                                </div>
+                                <span
+                                  className={`text-[11px] font-semibold whitespace-nowrap ${
+                                    capa.status === 'VERIFIED'
+                                      ? 'text-emerald-700'
+                                      : capa.status === 'COMPLETED'
+                                      ? 'text-amber-700'
+                                      : 'text-slate-700'
+                                  }`}
+                                >
+                                  {CAPA_STATUS_LABELS[capa.status]}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          <div className="text-[11px] text-slate-500">
+                            Belum ada Corrective Action (CA) atau Preventive Action (PA) terdaftar. Gunakan rekomendasi AI di atas atau tombol pembuatan CAPA di bawah.
+                          </div>
+                        )}
                       </div>
 
                       <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200">
                         <div className="flex flex-wrap items-center gap-2">
                           {userIsAdminOrQa && !isClosed && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setCapaDraftPreset(null);
-                                setShowCreateCapaModal(true);
-                              }}
-                              className="px-3.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-                            >
-                              <Plus className="w-3.5 h-3.5" />
-                              <span>Buat Tindakan CAPA (CA / PA)</span>
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => openCreateCapaWithType('CORRECTIVE')}
+                                className="px-3.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-900 font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                              >
+                                <Plus className="w-3.5 h-3.5" />
+                                <span>Buat Corrective Action (CA)</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openCreateCapaWithType('PREVENTIVE')}
+                                className="px-3.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-900 font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                              >
+                                <Plus className="w-3.5 h-3.5" />
+                                <span>Buat Preventive Action (PA)</span>
+                              </button>
+                            </>
                           )}
                           <button
                             type="button"
@@ -2005,7 +2509,7 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
 
                         {userIsAdminOrQa && !isClosed && (
                           <div className="flex items-center gap-3">
-                            {lastSavedNotice?.step === 4 && savingKey !== 'root-cause' && (
+                            {lastSavedNotice?.step === 5 && savingKey !== 'root-cause' && (
                               <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
                                 <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                                 <span>Tersimpan</span>
@@ -2032,26 +2536,33 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
                     </div>
                   )}
 
-                  {/* STEP 5: PELAKSANAAN CAPA (LINK LANGSUNG PER NOMOR CA/PA) */}
-                  {def.step === 5 && (
+                  {/* STEP 6: PELAKSANAAN CAPA (DIKELOMPOKKAN CA & PA) */}
+                  {def.step === 6 && (
                     <div className="space-y-4">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="text-slate-600">
-                          Klik nomor atau tombol di setiap poin Corrective (CA) / Preventive (PA) untuk langsung membuka item di menu Kontrol CAPA.
+                          Pantau pelaksanaan Corrective Action (CA) dan Preventive Action (PA) dari Tahap 5. Klik nomor untuk membuka langsung di Kontrol CAPA.
                         </div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           {userIsAdminOrQa && !isClosed && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setCapaDraftPreset(null);
-                                setShowCreateCapaModal(true);
-                              }}
-                              className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                            >
-                              <Plus className="w-3.5 h-3.5" />
-                              <span>Tambah CA / PA</span>
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => openCreateCapaWithType('CORRECTIVE')}
+                                className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                              >
+                                <Plus className="w-3.5 h-3.5" />
+                                <span>Tambah CA</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openCreateCapaWithType('PREVENTIVE')}
+                                className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                              >
+                                <Plus className="w-3.5 h-3.5" />
+                                <span>Tambah PA</span>
+                              </button>
+                            </>
                           )}
                           <button
                             type="button"
@@ -2068,75 +2579,104 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
                         <div className="p-4 text-center text-slate-500">Memuat tindakan CAPA...</div>
                       ) : linkedCapas.length === 0 ? (
                         <div className="p-4 rounded-xl border border-dashed border-slate-200 text-center text-slate-500">
-                          Belum ada tindakan Corrective / Preventive terdaftar untuk deviasi ini. Buat dari Tahap 4 atau klik Tambah CA / PA.
+                          Belum ada tindakan Corrective / Preventive terdaftar untuk deviasi ini. Buat CA atau PA di Tahap 5.
                         </div>
                       ) : (
-                        <div className="space-y-2.5">
-                          {linkedCapas.map((capa) => {
-                            const overdue = getCapaOverdueDays(capa);
-                            return (
-                              <div
-                                key={capa.id}
-                                className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 hover:bg-slate-50 hover:border-slate-300 transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                              >
-                                <div className="min-w-0 space-y-1">
-                                  <div className="flex flex-wrap items-center gap-2">
-                                    <button
-                                      type="button"
-                                      onClick={() => openCapaByNumber(capa)}
-                                      className="font-mono font-bold text-blue-700 hover:text-blue-900 hover:underline inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                                    >
-                                      <span>{capa.capaNumber}</span>
-                                      <ArrowUpRight className="w-3 h-3 shrink-0" />
-                                    </button>
-                                    <span className="text-slate-300">·</span>
-                                    <span className="font-semibold text-slate-900">{capa.title}</span>
-                                  </div>
-                                  <div className="text-[11px] text-slate-600 font-mono tabular-nums">
-                                    {CAPA_ACTION_TYPE_LABELS[capa.actionType]} · PIC: {capa.assigneeName} (
-                                    {CAPA_DEPARTMENT_LABELS[capa.department] || capa.department}) · Target{' '}
-                                    {capa.dueDate}
-                                    {overdue > 0 && (
-                                      <span className="text-red-600 font-semibold">
-                                        {` · Terlambat ${overdue} hari`}
-                                      </span>
-                                    )}
-                                  </div>
-                                </div>
-
-                                <div className="flex items-center gap-3 shrink-0">
-                                  <span
-                                    className={`text-xs font-semibold whitespace-nowrap ${
-                                      capa.status === 'VERIFIED'
-                                        ? 'text-emerald-700'
-                                        : capa.status === 'COMPLETED'
-                                        ? 'text-amber-700'
-                                        : overdue > 0
-                                        ? 'text-red-700'
-                                        : 'text-slate-700'
-                                    }`}
-                                  >
-                                    {CAPA_STATUS_LABELS[capa.status]}
-                                  </span>
-                                  <button
-                                    type="button"
-                                    onClick={() => openCapaByNumber(capa)}
-                                    className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-900 hover:text-white hover:border-slate-900 text-slate-800 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-                                  >
-                                    <span>Buka {capa.capaNumber}</span>
-                                    <ArrowUpRight className="w-3.5 h-3.5 shrink-0" />
-                                  </button>
-                                </div>
+                        <div className="space-y-4">
+                          {[
+                            {
+                              groupTitle: 'Corrective Action (CA) — Tindakan Perbaikan Langsung',
+                              items: correctiveCapas,
+                              emptyLabel: 'Belum ada tiket Corrective Action (CA).',
+                            },
+                            {
+                              groupTitle: 'Preventive Action (PA) — Tindakan Pencegahan Sistemik',
+                              items: preventiveCapas,
+                              emptyLabel: 'Belum ada tiket Preventive Action (PA).',
+                            },
+                          ].map((group) => (
+                            <div key={group.groupTitle} className="space-y-2">
+                              <div className="flex items-center justify-between text-[11px] font-bold text-slate-700">
+                                <span>{group.groupTitle}</span>
+                                <span className="font-mono tabular-nums text-slate-500">
+                                  {group.items.filter((i) => i.status === 'VERIFIED').length}/{group.items.length} Terverifikasi
+                                </span>
                               </div>
-                            );
-                          })}
+                              {group.items.length === 0 ? (
+                                <div className="p-3 rounded-lg border border-dashed border-slate-200 text-[11px] text-slate-500">
+                                  {group.emptyLabel}
+                                </div>
+                              ) : (
+                                <div className="space-y-2">
+                                  {group.items.map((capa) => {
+                                    const overdue = getCapaOverdueDays(capa);
+                                    return (
+                                      <div
+                                        key={capa.id}
+                                        className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 hover:bg-slate-50 hover:border-slate-300 transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                                      >
+                                        <div className="min-w-0 space-y-1">
+                                          <div className="flex flex-wrap items-center gap-2">
+                                            <button
+                                              type="button"
+                                              onClick={() => openCapaByNumber(capa)}
+                                              className="font-mono font-bold text-blue-700 hover:text-blue-900 hover:underline inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                                            >
+                                              <span>{capa.capaNumber}</span>
+                                              <ArrowUpRight className="w-3 h-3 shrink-0" />
+                                            </button>
+                                            <span className="text-slate-300">·</span>
+                                            <span className="font-semibold text-slate-900">{capa.title}</span>
+                                          </div>
+                                          <div className="text-[11px] text-slate-600 font-mono tabular-nums">
+                                            {CAPA_ACTION_TYPE_LABELS[capa.actionType]} · PIC: {capa.assigneeName} (
+                                            {CAPA_DEPARTMENT_LABELS[capa.department] || capa.department}) · Target{' '}
+                                            {capa.dueDate}
+                                            {overdue > 0 && (
+                                              <span className="text-red-600 font-semibold">
+                                                {` · Terlambat ${overdue} hari`}
+                                              </span>
+                                            )}
+                                          </div>
+                                        </div>
+
+                                        <div className="flex items-center gap-3 shrink-0">
+                                          <span
+                                            className={`text-xs font-semibold whitespace-nowrap ${
+                                              capa.status === 'VERIFIED'
+                                                ? 'text-emerald-700'
+                                                : capa.status === 'COMPLETED'
+                                                ? 'text-amber-700'
+                                                : overdue > 0
+                                                ? 'text-red-700'
+                                                : 'text-slate-700'
+                                            }`}
+                                          >
+                                            {CAPA_STATUS_LABELS[capa.status]}
+                                          </span>
+                                          <button
+                                            type="button"
+                                            onClick={() => openCapaByNumber(capa)}
+                                            className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-900 hover:text-white hover:border-slate-900 text-slate-800 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                                          >
+                                            <span>Buka {capa.capaNumber}</span>
+                                            <ArrowUpRight className="w-3.5 h-3.5 shrink-0" />
+                                          </button>
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          ))}
                         </div>
                       )}
                     </div>
                   )}
 
-                  {/* STEP 6: VERIFIKASI EFEKTIVITAS & PENUTUPAN */}
-                  {def.step === 6 && (
+                  {/* STEP 7: VERIFIKASI EFEKTIVITAS & PENUTUPAN */}
+                  {def.step === 7 && (
                     <div className="space-y-4">
                       <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex flex-wrap items-center justify-between gap-2">
                         <span className="text-slate-700">
@@ -2253,7 +2793,7 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
 
                         {!isClosed && (userIsQm || userIsAdminOrQa) && (
                           <div className="flex flex-wrap items-center gap-2">
-                            {lastSavedNotice?.step === 6 && !saving && (
+                            {lastSavedNotice?.step === 7 && !saving && (
                               <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
                                 <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                                 <span>Tersimpan</span>
