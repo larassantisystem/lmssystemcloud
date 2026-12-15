@@ -1767,7 +1767,7 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
 
                         <div className="space-y-1.5">
                           <label className="font-medium text-slate-700 block">
-                            Departemen yang Wajib Mengkaji Dampak
+                            Departemen yang Wajib Mengkaji Penyimpangan
                           </label>
                           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                             {Object.entries(DEVIATION_DEPARTMENT_LABELS).map(([deptKey, label]) => {

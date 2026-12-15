@@ -42,7 +42,7 @@ export function printHtmlElement(
     ? `
       @page {
         size: A4 portrait;
-        margin: 8mm 10mm 8mm 10mm;
+        margin: 10mm 12mm 10mm 12mm;
       }
       *, *::before, *::after {
         -webkit-print-color-adjust: exact !important;
@@ -50,20 +50,27 @@ export function printHtmlElement(
       }
       html, body {
         background: #ffffff !important;
-        color: #000000 !important;
+        color: #0f172a !important;
         margin: 0 !important;
         padding: 0 !important;
         width: 100% !important;
+        height: auto !important;
+        overflow: visible !important;
         font-family: inherit;
       }
-      .no-print {
+      body, body * {
+        visibility: visible !important;
+      }
+      .no-print, .no-print * {
         display: none !important;
+        visibility: hidden !important;
       }
       .print-page {
         box-sizing: border-box !important;
         width: 100% !important;
-        min-height: 268mm !important;
-        max-height: 278mm !important;
+        min-height: 274mm !important;
+        height: auto !important;
+        max-height: none !important;
         margin: 0 !important;
         padding: 0 !important;
         display: flex !important;
@@ -73,9 +80,7 @@ export function printHtmlElement(
         break-before: auto !important;
         page-break-after: always !important;
         break-after: page !important;
-        page-break-inside: avoid !important;
-        break-inside: avoid !important;
-        overflow: hidden !important;
+        overflow: visible !important;
         background: #ffffff !important;
         border: none !important;
         box-shadow: none !important;

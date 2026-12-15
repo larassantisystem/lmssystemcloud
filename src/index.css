@@ -92,13 +92,16 @@
   #printable-qc-report *,
   #printable-ipc-report,
   #printable-ipc-report *,
+  #printable-deviation-investigation,
+  #printable-deviation-investigation *,
   #ipc-labels-printable,
   #ipc-labels-printable * {
     visibility: visible !important;
   }
 
   #printable-qc-report,
-  #printable-ipc-report {
+  #printable-ipc-report,
+  #printable-deviation-investigation {
     display: block !important;
     position: static !important;
     width: 100% !important;
@@ -285,9 +288,14 @@
     break-before: auto !important;
     page-break-after: always !important;
     break-after: page !important;
-    page-break-inside: avoid !important;
-    break-inside: avoid !important;
     overflow: visible !important;
+  }
+
+  #printable-deviation-investigation .print-page {
+    display: flex !important;
+    flex-direction: column !important;
+    justify-content: space-between !important;
+    min-height: 274mm !important;
   }
 
   .print-page:last-child {

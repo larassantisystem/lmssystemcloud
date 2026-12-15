@@ -74,8 +74,11 @@ export const DeviationInvestigationFormModal: React.FC<DeviationInvestigationFor
   const incidentDateText = v2Wf?.incidentDate
     ? formatDateDDMMMYYYY(v2Wf.incidentDate)
     : formatDateDDMMMYYYY(deviation.createdAt);
-  const targetDeptsText =
-    (deviation.targetDepartments || []).map((d) => getDeviationDepartmentLabel(d)).join(', ') || '-';
+  const assignedInterviewDepts = Array.from(
+    new Set((deviation.targetDepartments || []).map((d) => getDeviationDepartmentLabel(d)).filter(Boolean))
+  );
+  const interviewRowCount = Math.max(4, assignedInterviewDepts.length);
+  const targetDeptsText = assignedInterviewDepts.join(', ') || '-';
   const immediateActionText =
     v2Wf?.immediateAction?.trim() ||
     (v2Wf?.qaTriage?.triageNotes?.trim() ? `Triase QA: ${v2Wf.qaTriage.triageNotes.trim()}` : '-');
@@ -248,10 +251,14 @@ export const DeviationInvestigationFormModal: React.FC<DeviationInvestigationFor
       </div>
 
       {/* Scrollable A4 Preview Area */}
-      <div className="flex-1 overflow-y-auto py-6 px-4 sm:px-8">
-        <div ref={printPagesRef} className="mx-auto w-full max-w-[210mm] space-y-6 print:space-y-0">
+      <div className="flex-1 overflow-y-auto py-6 px-4 sm:px-8 print:p-0 print:overflow-visible">
+        <div
+          id="printable-deviation-investigation"
+          ref={printPagesRef}
+          className="mx-auto w-full max-w-[210mm] space-y-6 print:space-y-0"
+        >
           {/* ===================== PAGE 1 ===================== */}
-          <div className="print-page bg-white text-slate-900 shadow-xl border border-slate-300 px-[10mm] py-[8mm] min-h-[285mm] flex flex-col justify-between box-border">
+          <div className="print-page bg-white text-slate-900 shadow-xl border border-slate-300 px-[12mm] py-[10mm] min-h-[297mm] print:min-h-[274mm] print:p-0 print:border-0 print:shadow-none flex flex-col justify-between box-border">
             <div className="space-y-3">
               {/* Official Kop Perusahaan & Doc Control */}
               <div className="border-b-2 border-slate-900 pb-2.5 flex items-start justify-between gap-3">
@@ -469,7 +476,7 @@ export const DeviationInvestigationFormModal: React.FC<DeviationInvestigationFor
           </div>
 
           {/* ===================== PAGE 2 ===================== */}
-          <div className="print-page bg-white text-slate-900 shadow-xl border border-slate-300 px-[10mm] py-[8mm] min-h-[285mm] flex flex-col justify-between box-border">
+          <div className="print-page bg-white text-slate-900 shadow-xl border border-slate-300 px-[12mm] py-[10mm] min-h-[297mm] print:min-h-[274mm] print:p-0 print:border-0 print:shadow-none flex flex-col justify-between box-border">
             <div className="space-y-4">
               {/* Compact Page 2 Continuation Header */}
               <div className="border border-slate-400 bg-slate-50 px-3 py-2 flex items-center justify-between gap-3">
@@ -483,7 +490,7 @@ export const DeviationInvestigationFormModal: React.FC<DeviationInvestigationFor
                     {DEVIATION_STATUS_LABELS[deviation.status] || deviation.status} · Halaman 2 dari 2
                   </div>
                 </div>
-                <QrCodeBadge value={verifyUrl} size={36} className="shrink-0" />
+                <QrCodeBadge value={verifyUrl} size={36} className="shrink-0 print:shadow-none" />
               </div>
 
               {/* Section III: Catatan Wawancara Personel / Saksi Lapangan */}
@@ -496,7 +503,7 @@ export const DeviationInvestigationFormModal: React.FC<DeviationInvestigationFor
                     <tr className="bg-slate-900 text-white font-bold">
                       <th className="border border-slate-700 px-1.5 py-1 w-7 text-center">No</th>
                       <th className="border border-slate-700 px-2 py-1 text-left w-[26%]">
-                        Nama Lengkap / NIK / Jabatan & Dept
+                        Departemen / Nama Lengkap / NIK
                       </th>
                       <th className="border border-slate-700 px-1.5 py-1 text-center w-[10%]">Jam</th>
                       <th className="border border-slate-700 px-2 py-1 text-left">
@@ -505,21 +512,31 @@ export const DeviationInvestigationFormModal: React.FC<DeviationInvestigationFor
                     </tr>
                   </thead>
                   <tbody>
-                    {[1, 2, 3, 4].map((num) => (
-                      <tr key={num}>
-                        <td className="border border-slate-400 px-1.5 py-2 text-center font-bold align-top">
-                          {num}
-                        </td>
-                        <td className="border border-slate-400 px-2 py-2 align-top text-[8px] text-slate-700 space-y-2.5">
-                          <div>Nama: ......................................</div>
-                          <div>NIK / Dept: ...............................</div>
-                        </td>
-                        <td className="border border-slate-400 px-1.5 py-2 text-center align-top text-[8px] text-slate-500">
-                          .... : ....
-                        </td>
-                        <td className="border border-slate-400 px-2 py-2 h-[22mm] align-top" />
-                      </tr>
-                    ))}
+                    {Array.from({ length: interviewRowCount }, (_, idx) => {
+                      const deptLabel = assignedInterviewDepts[idx];
+                      return (
+                        <tr key={idx}>
+                          <td className="border border-slate-400 px-1.5 py-2 text-center font-bold align-top">
+                            {idx + 1}
+                          </td>
+                          <td className="border border-slate-400 px-2 py-2 align-top text-[8px] text-slate-800 space-y-2">
+                            <div className="font-bold text-slate-900">
+                              Dept: {deptLabel || '..............................'}
+                            </div>
+                            <div>Nama: ......................................</div>
+                            <div>NIK: ........................................</div>
+                          </td>
+                          <td className="border border-slate-400 px-1.5 py-2 text-center align-top text-[8px] text-slate-500">
+                            .... : ....
+                          </td>
+                          <td
+                            className={`border border-slate-400 px-2 py-2 align-top ${
+                              interviewRowCount > 5 ? 'h-[16mm]' : 'h-[20mm]'
+                            }`}
+                          />
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

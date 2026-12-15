@@ -3586,6 +3586,22 @@ export async function generateDeviationInvestigationFormPdf(
   y2 += 18;
 
   // Section III: Catatan Wawancara Personel / Saksi Lapangan
+  const assignedInterviewDepts = Array.from(
+    new Set((deviation.targetDepartments || []).map((d) => getDeviationDepartmentLabel(d)).filter(Boolean))
+  );
+  const interviewRowCount = Math.max(4, assignedInterviewDepts.length);
+  const interviewRows = Array.from({ length: interviewRowCount }, (_, idx) => {
+    const deptLabel = assignedInterviewDepts[idx];
+    return [
+      String(idx + 1),
+      deptLabel
+        ? `Dept: ${deptLabel}\nNama:\nNIK:`
+        : 'Dept:\nNama:\nNIK:',
+      '',
+      '',
+    ];
+  });
+
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(8.5);
   doc.setTextColor(15, 23, 42);
@@ -3609,7 +3625,7 @@ export async function generateDeviationInvestigationFormPdf(
       textColor: [15, 23, 42],
       lineColor: [148, 163, 184],
       lineWidth: 0.2,
-      minCellHeight: 22,
+      minCellHeight: interviewRowCount > 5 ? 16 : 20,
       valign: 'top',
     },
     columnStyles: {
@@ -3618,13 +3634,8 @@ export async function generateDeviationInvestigationFormPdf(
       2: { cellWidth: 16, halign: 'center' },
       3: { cellWidth: contentWidth - 70 },
     },
-    head: [['No', 'Nama Lengkap / NIK / Jabatan & Dept', 'Jam', 'Ringkasan Keterangan / Kronologi Menurut Personel (Tulis Tangan)']],
-    body: [
-      ['1', 'Nama:\nNIK / Dept:', '', ''],
-      ['2', 'Nama:\nNIK / Dept:', '', ''],
-      ['3', 'Nama:\nNIK / Dept:', '', ''],
-      ['4', 'Nama:\nNIK / Dept:', '', ''],
-    ],
+    head: [['No', 'Departemen / Nama Lengkap / NIK', 'Jam', 'Ringkasan Keterangan / Kronologi Menurut Personel (Tulis Tangan)']],
+    body: interviewRows,
   });
 
   y2 = (doc as any).lastAutoTable.finalY + 6;
