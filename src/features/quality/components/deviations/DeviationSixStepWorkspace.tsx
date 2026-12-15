@@ -1104,6 +1104,50 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
     setShowCreateCapaModal(true);
   };
 
+  const handleSaveFishboneOnly = async () => {
+    const hasAnyFactor = fishboneHypotheses.some((h) => h.factorTitle.trim().length > 0);
+    if (!hasAnyFactor) {
+      showToast('error', 'Isi minimal satu kemungkinan penyebab pada Fishbone 5M sebelum menyimpan.');
+      return;
+    }
+
+    setSavingKey('fishbone-only');
+    try {
+      const { rootCause: syncedRootCause } = buildSyncedRootCausePayload({
+        problemStatement: problemStatement.trim() || deviation.description,
+        primaryFactor,
+        hypotheses: fishboneHypotheses,
+        whyChains,
+        summary: rcaSummary,
+      });
+
+      const nextStatus: DeviationStatus =
+        deviation.status === 'DRAFT' ? 'REVIEW' : deviation.status;
+
+      const updated = await deviationService.updateWorkflowStep(
+        deviation,
+        {
+          status: nextStatus,
+          rootCause: syncedRootCause,
+        },
+        {
+          actorName: currentUser.name,
+          actorNik: currentUser.nik,
+          actorDepartment: currentUser.department || 'quality',
+          actionTitle: 'Tahap 1 & 2 — Pemetaan Fishbone 5M Disimpan',
+          detail: `Pemetaan Fishbone 5M (${fishboneHypotheses.length} faktor, ${fishboneHypotheses.filter((h) => h.status === 'SELECTED').length} terpilih) tersimpan sebelum Why 5.`,
+          stage: 'ROOT_CAUSE_CAPA',
+        }
+      );
+      onUpdated(updated);
+      showToast('success', 'Pemetaan Fishbone 5M berhasil disimpan. Anda dapat melanjutkan analisa Why 5 kapan saja.', 5);
+    } catch (err: any) {
+      showToast('error', err?.message || 'Gagal menyimpan pemetaan Fishbone.');
+    } finally {
+      setSavingKey(null);
+    }
+  };
+
   const handleSaveRootCause = async () => {
     const hasAnyFactor = fishboneHypotheses.some((h) => h.factorTitle.trim().length > 0);
     if (!rcaSummary.trim() && !hasAnyFactor) {
@@ -2510,6 +2554,8 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
                         summaryLabel="Kesimpulan Akhir Akar Penyebab (Root Cause Statement)"
                         summaryPlaceholder="Kesimpulan utama akar penyebab penyimpangan berdasarkan hasil investigasi Fishbone & Why berantai..."
                         summaryRequired={false}
+                        onSaveFishbone={handleSaveFishboneOnly}
+                        savingFishbone={savingKey === 'fishbone-only'}
                         fishboneAiSlot={
                           <RcaCapaAiAssistantPanel
                             actorNik={currentUser.nik}

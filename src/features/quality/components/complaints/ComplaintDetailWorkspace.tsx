@@ -767,6 +767,56 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
     });
   };
 
+  const handleSaveFishboneOnly = async () => {
+    const hyps = inv.rootCauseFiveWhys.fishboneHypotheses || [];
+    const hasAnyFactor = hyps.some((h) => h.factorTitle.trim().length > 0);
+    if (!hasAnyFactor) {
+      showToast('error', 'Isi minimal satu kemungkinan penyebab pada Fishbone 5M sebelum menyimpan.');
+      return;
+    }
+
+    setSavingKey('fishbone-only');
+    try {
+      const { rootCause: syncedRootCause, fishbone5M: syncedFishbone5M } =
+        buildSyncedRootCausePayload({
+          problemStatement:
+            inv.rootCauseFiveWhys.problemStatement || complaint.complaintDescription,
+          primaryFactor:
+            inv.fishbone5M.primaryFactor || inv.rootCauseFiveWhys.category || 'METHOD',
+          hypotheses: hyps,
+          whyChains: inv.rootCauseFiveWhys.whyChains || [],
+          summary: inv.technicalSummary || inv.rootCauseFiveWhys.summary || '',
+        });
+
+      const nextStatus = complaint.status === 'NEW_COMPLAINT' ? 'QA_ASSESSMENT' : complaint.status;
+
+      const updated = await complaintService.updateComplaintInvestigation(
+        complaint,
+        {
+          status: nextStatus,
+          fishbone5M: syncedFishbone5M,
+          rootCauseFiveWhys: {
+            ...inv.rootCauseFiveWhys,
+            ...syncedRootCause,
+            problemStatement:
+              inv.rootCauseFiveWhys.problemStatement || complaint.complaintDescription,
+            fishboneHypotheses: hyps,
+          },
+          technicalSummary: inv.technicalSummary || inv.rootCauseFiveWhys.summary || '',
+        },
+        'Tahap 1 & 2 — Pemetaan Fishbone Keluhan Disimpan',
+        `Pemetaan Fishbone 5M Keluhan (${hyps.length} faktor, ${hyps.filter((h) => h.status === 'SELECTED').length} terpilih) tersimpan sebelum Why 5.`,
+        currentUser
+      );
+      onUpdated(updated);
+      showToast('success', 'Pemetaan Fishbone Keluhan berhasil disimpan. Anda dapat melanjutkan analisa Why 5 kapan saja.', 5);
+    } catch (err: any) {
+      showToast('error', err?.message || 'Gagal menyimpan pemetaan Fishbone Keluhan.');
+    } finally {
+      setSavingKey(null);
+    }
+  };
+
   const handleSaveRootCause = async () => {
     const hyps = inv.rootCauseFiveWhys.fishboneHypotheses || [];
     const hasAnyFactor = hyps.some((h) => h.factorTitle.trim().length > 0);
@@ -2525,6 +2575,8 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
                           summaryLabel="Kesimpulan Akhir Akar Penyebab (Root Cause Statement)"
                           summaryPlaceholder="Rumusan akar masalah utama berdasarkan hasil investigasi Fishbone & Why berantai..."
                           summaryRequired={false}
+                          onSaveFishbone={handleSaveFishboneOnly}
+                          savingFishbone={savingKey === 'fishbone-only'}
                           fishboneAiSlot={
                             <RcaCapaAiAssistantPanel
                               actorNik={currentUser.nik}

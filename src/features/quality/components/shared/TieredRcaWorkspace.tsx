@@ -31,6 +31,8 @@ interface TieredRcaWorkspaceProps {
   summaryRequired?: boolean;
   fishboneAiSlot?: React.ReactNode;
   whyAiSlot?: React.ReactNode;
+  onSaveFishbone?: () => void;
+  savingFishbone?: boolean;
 }
 
 export const TieredRcaWorkspace: React.FC<TieredRcaWorkspaceProps> = ({
@@ -50,6 +52,8 @@ export const TieredRcaWorkspace: React.FC<TieredRcaWorkspaceProps> = ({
   summaryRequired = false,
   fishboneAiSlot,
   whyAiSlot,
+  onSaveFishbone,
+  savingFishbone = false,
 }) => {
   const totalHypotheses = hypotheses.length;
   const investigatingCount = hypotheses.filter((h) => h.status === 'INVESTIGATING').length;
@@ -179,9 +183,22 @@ export const TieredRcaWorkspace: React.FC<TieredRcaWorkspaceProps> = ({
       <div className="space-y-3.5 pt-2 border-t border-slate-200">
         <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
           <div className="space-y-0.5">
-            <h4 className="text-xs font-bold text-slate-900">
-              Tahap 1 & 2 · Pemetaan Fishbone 5M & Hasil Investigasi Penyebab
-            </h4>
+            <div className="flex items-center gap-2">
+              <h4 className="text-xs font-bold text-slate-900">
+                Tahap 1 & 2 · Pemetaan Fishbone 5M & Hasil Investigasi Penyebab
+              </h4>
+              {onSaveFishbone && !disabled && (
+                <button
+                  type="button"
+                  disabled={savingFishbone}
+                  onClick={onSaveFishbone}
+                  className="px-2.5 py-1 bg-slate-900 hover:bg-slate-800 text-white rounded-md text-[11px] font-semibold inline-flex items-center gap-1 shadow-xs cursor-pointer disabled:opacity-50"
+                >
+                  {savingFishbone && <span className="w-3 h-3 border-2 border-white border-t-transparent rounded-full animate-spin"></span>}
+                  <span>Simpan Fishbone</span>
+                </button>
+              )}
+            </div>
             <p className="text-[11px] text-slate-500">
               Petakan semua kemungkinan penyebab per kategori 5M, catat hasil investigasinya, lalu tandai status <strong className="text-slate-700">Terpilih</strong> untuk faktor yang mengerucut agar masuk ke tahap pendalaman Why.
             </p>
