@@ -10,6 +10,7 @@ import {
   Download,
   FileText,
   Lock,
+  Pencil,
   Plus,
   Printer,
   Save,
@@ -32,6 +33,7 @@ import {
   getDeviationSlaOverdueDays,
   isDepartmentImpactCompleted,
   isDeviationV2,
+  isSupervisorOrAboveRole,
 } from '../../types/deviationTypes';
 import { deviationService } from '../../services/deviationService';
 import { capaService } from '../../services/capaService';
@@ -51,6 +53,7 @@ import {
 import { RcaCapaAiAssistantPanel } from '../shared/RcaCapaAiAssistantPanel';
 import { DeviationSixStepWorkspace } from './DeviationSixStepWorkspace';
 import { DeviationInvestigationFormModal } from './DeviationInvestigationFormModal';
+import { DeviationEditModal } from './DeviationEditModal';
 
 export type DeviationWorkspaceStep = 'detail' | 'review' | 'rca' | 'capa' | 'closure';
 
@@ -74,6 +77,7 @@ const DeviationLegacyDetailWorkspace: React.FC<DeviationDetailWorkspaceProps> = 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [pdfBusy, setPdfBusy] = useState(false);
   const [showInvestigationForm, setShowInvestigationForm] = useState(false);
+  const [showEditModal, setShowEditModal] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   // Linked CAPAs from Centralized CAPA Control Center
@@ -175,6 +179,7 @@ const DeviationLegacyDetailWorkspace: React.FC<DeviationDetailWorkspaceProps> = 
     return () => window.removeEventListener('capa_actions_updated', onCapaUpdated);
   }, [deviation.id]);
 
+  const canSupervisorEdit = isSupervisorOrAboveRole(currentUser.role);
   const isAdminOrQa =
     currentUser.role === 'admin' ||
     currentUser.role === 'manager' ||
@@ -557,6 +562,24 @@ const DeviationLegacyDetailWorkspace: React.FC<DeviationDetailWorkspaceProps> = 
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              if (canSupervisorEdit && deviation.status !== 'CLOSED') setShowEditModal(true);
+            }}
+            disabled={!canSupervisorEdit || deviation.status === 'CLOSED'}
+            title={
+              !canSupervisorEdit
+                ? 'Edit laporan hanya aktif untuk akun Supervisor ke atas'
+                : deviation.status === 'CLOSED'
+                ? 'Laporan berstatus Closed tidak dapat diedit'
+                : 'Edit data laporan deviasi'
+            }
+            className="px-3 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 transition-colors disabled:opacity-45 disabled:cursor-not-allowed disabled:hover:bg-white"
+          >
+            <Pencil className="w-3.5 h-3.5" />
+            <span>Edit Laporan</span>
+          </button>
           <button
             type="button"
             onClick={() => setShowInvestigationForm(true)}
@@ -1698,6 +1721,17 @@ const DeviationLegacyDetailWorkspace: React.FC<DeviationDetailWorkspaceProps> = 
         onClose={() => setShowInvestigationForm(false)}
         deviation={deviation}
         defaultInvestigator={{ name: currentUser.name, nik: currentUser.nik }}
+      />
+
+      <DeviationEditModal
+        isOpen={showEditModal}
+        deviation={deviation}
+        onClose={() => setShowEditModal(false)}
+        currentUser={currentUser}
+        onSaved={(updated) => {
+          onUpdated(updated);
+          setFeedback({ type: 'success', text: 'Perubahan data laporan deviasi berhasil disimpan.' });
+        }}
       />
     </div>
   );

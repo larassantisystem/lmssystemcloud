@@ -8,6 +8,7 @@ import {
   FileText,
   Filter,
   Loader2,
+  Pencil,
   Plus,
   Printer,
   RefreshCw,
@@ -28,6 +29,7 @@ import {
   getDeviationSlaDays,
   getDeviationSlaOverdueDays,
   isDeviationV2,
+  isSupervisorOrAboveRole,
 } from '../../types/deviationTypes';
 import { deviationService } from '../../services/deviationService';
 import { capaService } from '../../services/capaService';
@@ -35,6 +37,7 @@ import { CapaActionRecord, getCapaOverdueDays } from '../../types/capaTypes';
 import { DeviationCreateModal } from './DeviationCreateModal';
 import { DeviationDetailWorkspace } from './DeviationDetailWorkspace';
 import { DeviationInvestigationFormModal } from './DeviationInvestigationFormModal';
+import { DeviationEditModal } from './DeviationEditModal';
 import { formatDateDDMMMYYYY } from '../../../../utils/dateUtils';
 import {
   downloadPdfBlob,
@@ -93,6 +96,7 @@ export const DeviationModule: React.FC<DeviationModuleProps> = ({ currentUser })
 
   const [isCreateOpen, setIsCreateOpen] = useState(false);
   const [selectedDeviation, setSelectedDeviation] = useState<DeviationReport | null>(null);
+  const [editingDeviation, setEditingDeviation] = useState<DeviationReport | null>(null);
   const [investigationFormDeviation, setInvestigationFormDeviation] = useState<DeviationReport | null>(null);
   const [pdfExportingId, setPdfExportingId] = useState<string | null>(null);
   const [bannerError, setBannerError] = useState<string | null>(null);
@@ -150,6 +154,7 @@ export const DeviationModule: React.FC<DeviationModuleProps> = ({ currentUser })
     };
   }, [loadData]);
 
+  const canSupervisorEdit = isSupervisorOrAboveRole(currentUser.role);
   const userDeptKey = (currentUser.department || '').trim().toLowerCase();
   const userNameLower = (currentUser.name || '').trim().toLowerCase();
   const userNikLower = (currentUser.nik || '').trim().toLowerCase();
@@ -378,6 +383,7 @@ export const DeviationModule: React.FC<DeviationModuleProps> = ({ currentUser })
         onBack={() => setSelectedDeviation(null)}
         onUpdated={(updated) => {
           setSelectedDeviation(updated);
+          setDeviations((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
           loadData(true);
         }}
       />
@@ -983,6 +989,26 @@ export const DeviationModule: React.FC<DeviationModuleProps> = ({ currentUser })
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
+                              if (canSupervisorEdit && deviation.status !== 'CLOSED') {
+                                setEditingDeviation(deviation);
+                              }
+                            }}
+                            disabled={!canSupervisorEdit || deviation.status === 'CLOSED'}
+                            title={
+                              !canSupervisorEdit
+                                ? 'Edit laporan hanya aktif untuk akun Supervisor ke atas'
+                                : deviation.status === 'CLOSED'
+                                ? 'Laporan berstatus Closed tidak dapat diedit'
+                                : 'Edit Laporan Deviasi'
+                            }
+                            className="p-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 hover:text-slate-900 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-white"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
                               setInvestigationFormDeviation(deviation);
                             }}
                             title="Cetak Form Investigasi Lapangan (F-DQA-004-01)"
@@ -1100,6 +1126,19 @@ export const DeviationModule: React.FC<DeviationModuleProps> = ({ currentUser })
         onClose={() => setInvestigationFormDeviation(null)}
         deviation={investigationFormDeviation}
         defaultInvestigator={{ name: currentUser.name, nik: currentUser.nik }}
+      />
+
+      {/* Edit Deviation Modal (Supervisor and above) */}
+      <DeviationEditModal
+        isOpen={Boolean(editingDeviation)}
+        deviation={editingDeviation}
+        onClose={() => setEditingDeviation(null)}
+        currentUser={currentUser}
+        onSaved={(updated) => {
+          setDeviations((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
+          setEditingDeviation(null);
+          loadData(true);
+        }}
       />
     </div>
   );

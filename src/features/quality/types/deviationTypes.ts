@@ -263,6 +263,12 @@ export interface DeviationReport {
   closedBy?: string;
 }
 
+export const DEVIATION_EDIT_ALLOWED_ROLES = new Set(['supervisor', 'manager', 'admin']);
+
+export function isSupervisorOrAboveRole(role?: string): boolean {
+  return DEVIATION_EDIT_ALLOWED_ROLES.has((role || '').trim().toLowerCase());
+}
+
 export function isDeviationV2(deviation: Pick<DeviationReport, 'schemaVersion' | 'workflowData'>): boolean {
   return (deviation.schemaVersion ?? 1) >= 2 || deviation.workflowData?.schemaVersion === 2;
 }

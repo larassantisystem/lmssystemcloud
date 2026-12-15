@@ -12,6 +12,7 @@ import {
   History,
   Loader2,
   Lock,
+  Pencil,
   Plus,
   Printer,
   RotateCcw,
@@ -42,6 +43,7 @@ import {
   getDeviationDepartmentLabel,
   getDeviationSlaDays,
   getDeviationSlaOverdueDays,
+  isSupervisorOrAboveRole,
 } from '../../types/deviationTypes';
 import { deviationService } from '../../services/deviationService';
 import { capaService } from '../../services/capaService';
@@ -64,6 +66,7 @@ import { RcaCapaAiAssistantPanel } from '../shared/RcaCapaAiAssistantPanel';
 import { TieredRcaWorkspace } from '../shared/TieredRcaWorkspace';
 import { CapaCreateModal } from '../capa/CapaCreateModal';
 import { DeviationInvestigationFormModal } from './DeviationInvestigationFormModal';
+import { DeviationEditModal } from './DeviationEditModal';
 import {
   RcaAiAnalysisStage,
   RcaCapaAiAnalysisResult,
@@ -238,6 +241,7 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
   const [pdfBusyKey, setPdfBusyKey] = useState<string | null>(null);
   const pdfBusy = pdfBusyKey !== null;
   const [showInvestigationForm, setShowInvestigationForm] = useState(false);
+  const [showEditModal, setShowEditModal] = useState(false);
   const [lastSavedNotice, setLastSavedNotice] = useState<{ step: number; text: string } | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
@@ -301,6 +305,7 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
   }, [deviation.id, deviation.deviationNumber]);
 
   const isClosed = deviation.status === 'CLOSED';
+  const canSupervisorEdit = isSupervisorOrAboveRole(currentUser.role);
   const userDept = (currentUser.department || '').trim().toLowerCase();
   const userIsAdminOrQa = currentUser.role === 'admin' || userDept === 'quality';
   const userIsQm =
@@ -1251,6 +1256,25 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              if (canSupervisorEdit && !isClosed) setShowEditModal(true);
+            }}
+            disabled={!canSupervisorEdit || isClosed}
+            title={
+              !canSupervisorEdit
+                ? 'Edit laporan hanya aktif untuk akun Supervisor ke atas'
+                : isClosed
+                ? 'Laporan berstatus Closed tidak dapat diedit'
+                : 'Edit data laporan deviasi'
+            }
+            className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 transition-colors disabled:opacity-45 disabled:cursor-not-allowed disabled:hover:bg-white"
+          >
+            <Pencil className="w-3.5 h-3.5 shrink-0" />
+            <span>Edit Laporan</span>
+          </button>
+
           <button
             type="button"
             onClick={() => setShowInvestigationForm(true)}
@@ -2889,6 +2913,18 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
         onClose={() => setShowInvestigationForm(false)}
         deviation={deviation}
         defaultInvestigator={{ name: currentUser.name, nik: currentUser.nik }}
+      />
+
+      {/* Edit Deviation Modal (Supervisor and above) */}
+      <DeviationEditModal
+        isOpen={showEditModal}
+        deviation={deviation}
+        onClose={() => setShowEditModal(false)}
+        currentUser={currentUser}
+        onSaved={(updated) => {
+          onUpdated(updated);
+          showToast('success', 'Perubahan data laporan deviasi berhasil disimpan.', 1);
+        }}
       />
     </div>
   );
