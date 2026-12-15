@@ -171,10 +171,11 @@ export const RndPackagingTab: React.FC<RndPackagingTabProps> = ({
   const fetchServerPage = useCallback(async (page: number, size: number, search: string, type: string) => {
     setIsLoadingPage(true);
     try {
-      const res = await packagingService.getBasicPackagingMaterialsPaginated({
+      const res = await packagingService.getPackagingMaterialsPaginated({
         page,
         pageSize: size,
         search,
+        type,
       });
       setServerItems(res.items);
       setTotalCount(res.totalCount);
@@ -191,6 +192,17 @@ export const RndPackagingTab: React.FC<RndPackagingTabProps> = ({
       fetchServerPage(currentPage, itemsPerPage, searchPM, selectedTypeFilter);
     }, 300);
     return () => clearTimeout(timer);
+  }, [currentPage, itemsPerPage, searchPM, selectedTypeFilter, fetchServerPage]);
+
+  useEffect(() => {
+    const handleMasterUpdated = (e: Event) => {
+      const detail = (e as CustomEvent)?.detail;
+      if (!detail?.type || detail.type === 'packaging') {
+        fetchServerPage(currentPage, itemsPerPage, searchPM, selectedTypeFilter);
+      }
+    };
+    window.addEventListener('master_materials_updated', handleMasterUpdated);
+    return () => window.removeEventListener('master_materials_updated', handleMasterUpdated);
   }, [currentPage, itemsPerPage, searchPM, selectedTypeFilter, fetchServerPage]);
 
   // Reset to page 1 on search or filter change
@@ -220,7 +232,8 @@ export const RndPackagingTab: React.FC<RndPackagingTabProps> = ({
   // Open Add Modal
   const openAddPMModal = () => {
     setEditingPM(null);
-    const nextCode = `K${String(packagingMaterials.length + 1).padStart(4, '0')}`;
+    const baseCount = Math.max(totalCount, packagingMaterials.length);
+    const nextCode = `K${String(baseCount + 1).padStart(4, '0')}`;
     setPmCode(nextCode);
     setPmName('');
     setPmType('primary');

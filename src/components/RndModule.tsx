@@ -110,6 +110,7 @@ export const RndModule: React.FC<RndModuleProps> = ({
       updated = [resolvedPM, ...packagingMaterials];
     }
     setPackagingMaterials(updated);
+    packagingService.getPackagingMaterialsCount().then((count) => setCounts((prev) => ({ ...prev, pm: count }))).catch(() => {});
   };
 
   const handleBatchSavePM = async (newPMs: PackagingMaterial[]) => {
@@ -121,13 +122,15 @@ export const RndModule: React.FC<RndModuleProps> = ({
       return Array.from(map.values());
     });
     await packagingService.savePackagingMaterials(newPMs);
+    packagingService.getPackagingMaterialsCount().then((count) => setCounts((prev) => ({ ...prev, pm: count }))).catch(() => {});
   };
 
-  const handleDeletePM = (id: string) => {
+  const handleDeletePM = async (id: string) => {
     const pm = packagingMaterials.find((p) => p.id === id);
     const updated = packagingMaterials.filter((p) => p.id !== id && (!pm?.code || p.code !== pm.code));
     setPackagingMaterials(updated);
-    packagingService.deletePackagingMaterial(id, pm?.code);
+    await packagingService.deletePackagingMaterial(id, pm?.code);
+    packagingService.getPackagingMaterialsCount().then((count) => setCounts((prev) => ({ ...prev, pm: count }))).catch(() => {});
   };
 
   const handleSaveFormula = async (newFormula: BulkFormulation) => {

@@ -18,6 +18,7 @@ import { useAuth } from '../../../core/auth/AuthContext';
 import { authService } from '../../../core/auth/authService';
 import { useEscapeKey } from '../../../core/utils/useEscapeKey';
 import { warehouseService } from '../warehouseService';
+import { sanitizeRevertReason } from '../../quality/utils/revertReasonUtils';
 
 interface GrnEditModalProps {
   isOpen: boolean;
@@ -170,12 +171,16 @@ export const GrnEditModal: React.FC<GrnEditModalProps> = ({
         return;
       }
 
+      const cleanedRevertReason = sanitizeRevertReason(record.revertReason);
       const payloadToSave: Partial<GrnRecord> = {
         ...formData,
         ...(record.qcStatus === 'REVERTED_TO_WAREHOUSE'
           ? {
               qcStatus: 'QUARANTINE',
-              notes: `Diperbaiki oleh Gudang (${new Date().toLocaleDateString('id-ID')}). Sebelumnya direvert: ${record.revertReason || record.notes || '-'}`,
+              revertReason: cleanedRevertReason,
+              notes: cleanedRevertReason
+                ? `Diperbaiki oleh Gudang (${new Date().toLocaleDateString('id-ID')}). Sebelumnya direvert: ${cleanedRevertReason}`
+                : `Diperbaiki oleh Gudang (${new Date().toLocaleDateString('id-ID')}).`,
             }
           : {}),
       };
@@ -269,37 +274,73 @@ export const GrnEditModal: React.FC<GrnEditModalProps> = ({
           </div>
         )}
 
-        {(record.qcStatus === 'REVERTED_TO_WAREHOUSE' || Boolean(record.revertReason && record.revertReason.trim())) && (
-          <div className="bg-amber-50 border-b border-amber-200 p-4 text-xs text-amber-950 flex items-start gap-3 shrink-0">
-            <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
-            <div className="space-y-1.5 w-full">
-              <div className="flex items-center justify-between">
-                <span className="font-bold text-amber-900 uppercase tracking-wide">
-                  Penerimaan Dikembalikan (Revert) oleh Tim QC
-                </span>
-                {record.revertedAt && (
-                  <span className="text-[10px] text-amber-700 font-mono">
-                    {new Date(record.revertedAt).toLocaleString('id-ID')}
+        {(() => {
+          const cleanRevertReason = sanitizeRevertReason(record.revertReason);
+          const isCurrentlyReverted = record.qcStatus === 'REVERTED_TO_WAREHOUSE';
+          if (!isCurrentlyReverted && !cleanRevertReason) return null;
+
+          return (
+            <div
+              className={`border-b p-4 text-xs flex items-start gap-3 shrink-0 ${
+                isCurrentlyReverted
+                  ? 'bg-amber-50 border-amber-200 text-amber-950'
+                  : 'bg-slate-50 border-slate-200 text-slate-800'
+              }`}
+            >
+              <AlertTriangle
+                className={`w-5 h-5 shrink-0 mt-0.5 ${
+                  isCurrentlyReverted ? 'text-amber-600' : 'text-slate-500'
+                }`}
+              />
+              <div className="space-y-1.5 w-full">
+                <div className="flex items-center justify-between">
+                  <span
+                    className={`font-bold uppercase tracking-wide ${
+                      isCurrentlyReverted ? 'text-amber-900' : 'text-slate-700'
+                    }`}
+                  >
+                    {isCurrentlyReverted
+                      ? 'Penerimaan Dikembalikan (Revert) oleh Tim QC'
+                      : 'Riwayat Revert QC Sebelumnya (Sudah Diperbaiki)'}
                   </span>
-                )}
-              </div>
-              <div className="bg-white/80 border border-amber-200 rounded-lg p-2.5">
-                <span className="text-[10px] font-bold text-slate-500 block uppercase">Alasan Revert:</span>
-                <p className="text-[12px] text-amber-900 font-semibold mt-0.5">
-                  "{record.revertReason || record.notes || 'Silakan periksa dan perbaiki data dokumen penerimaan fisik.'}"
-                </p>
-                {record.revertedBy && (
-                  <p className="text-[10px] text-slate-500 mt-1">
-                    Petugas QC: <span className="font-medium text-slate-800">{record.revertedBy}</span>
+                  {record.revertedAt && (
+                    <span
+                      className={`text-[10px] font-mono ${
+                        isCurrentlyReverted ? 'text-amber-700' : 'text-slate-500'
+                      }`}
+                    >
+                      {new Date(record.revertedAt).toLocaleString('id-ID')}
+                    </span>
+                  )}
+                </div>
+                <div
+                  className={`bg-white/80 border rounded-lg p-2.5 ${
+                    isCurrentlyReverted ? 'border-amber-200' : 'border-slate-200'
+                  }`}
+                >
+                  <span className="text-[10px] font-bold text-slate-500 block uppercase">Alasan Revert:</span>
+                  <p
+                    className={`text-[12px] font-semibold mt-0.5 ${
+                      isCurrentlyReverted ? 'text-amber-900' : 'text-slate-800'
+                    }`}
+                  >
+                    "{cleanRevertReason || record.notes || 'Silakan periksa dan perbaiki data dokumen penerimaan fisik.'}"
+                  </p>
+                  {record.revertedBy && (
+                    <p className="text-[10px] text-slate-500 mt-1">
+                      Petugas QC: <span className="font-medium text-slate-800">{record.revertedBy}</span>
+                    </p>
+                  )}
+                </div>
+                {isCurrentlyReverted && (
+                  <p className="text-[10.5px] text-amber-800">
+                    Menyimpan perbaikan formulir ini akan mengembalikan status ke <strong>KARANTINA</strong> dan secara otomatis menghitung ulang rencana sampling QC.
                   </p>
                 )}
               </div>
-              <p className="text-[10.5px] text-amber-800">
-                Menyimpan perbaikan formulir ini akan mengembalikan status ke <strong>KARANTINA</strong> dan secara otomatis menghitung ulang rencana sampling QC.
-              </p>
             </div>
-          </div>
-        )}
+          );
+        })()}
 
         {/* Manager-Only Restriction Banner */}
         {!isManager && (

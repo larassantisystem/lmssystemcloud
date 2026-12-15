@@ -96,12 +96,43 @@ function getCloudflareConfig() {
   };
 }
 
-const D1_CACHE_TTL_MS = 15_000;
-const D1_CACHE_MAX_ENTRIES = 200;
-const d1QueryCache = new Map<string, { timestamp: number; data: { results: any[]; meta?: any } }>();
+const D1_CACHE_TTL_MS = 120_000;
+const D1_CACHE_MAX_ENTRIES = 400;
+const d1QueryCache = new Map<string, { timestamp: number; data: { results: any[]; meta?: any }; tables: Set<string> }>();
 
-function invalidateD1Cache(): void {
-  d1QueryCache.clear();
+function extractSqlTables(sql: string): Set<string> {
+  const tables = new Set<string>();
+  const cleaned = sql.replace(/--[^\n]*/g, ' ').replace(/\/\*[\s\S]*?\*\//g, ' ');
+  const pattern = /\b(?:FROM|JOIN|INTO|UPDATE|DELETE\s+FROM|ALTER\s+TABLE|CREATE\s+(?:TEMP\s+|TEMPORARY\s+)?TABLE(?:\s+IF\s+NOT\s+EXISTS)?|CREATE\s+(?:UNIQUE\s+)?INDEX(?:\s+IF\s+NOT\s+EXISTS)?\s+[`"'\[]?[a-zA-Z0-9_]+[`"'\]]?\s+ON|DROP\s+TABLE(?:\s+IF\s+EXISTS)?)\s+[`"'\[]?([a-zA-Z0-9_]+)[`"'\]]?/gi;
+  let m: RegExpExecArray | null;
+  while ((m = pattern.exec(cleaned)) !== null) {
+    if (m[1]) tables.add(m[1].toLowerCase());
+  }
+  return tables;
+}
+
+function invalidateD1Cache(tables?: Set<string> | string[]): void {
+  if (!tables) {
+    d1QueryCache.clear();
+    return;
+  }
+  const tableSet = tables instanceof Set ? tables : new Set(tables.map((t) => t.toLowerCase()));
+  if (tableSet.size === 0) {
+    d1QueryCache.clear();
+    return;
+  }
+  for (const [key, entry] of d1QueryCache.entries()) {
+    if (!entry.tables || entry.tables.size === 0) {
+      d1QueryCache.delete(key);
+      continue;
+    }
+    for (const t of tableSet) {
+      if (entry.tables.has(t)) {
+        d1QueryCache.delete(key);
+        break;
+      }
+    }
+  }
 }
 
 async function executeD1Query(
@@ -122,7 +153,11 @@ async function executeD1Query(
   const cacheKey = canCache ? `${trimmed}::${JSON.stringify(params)}` : '';
 
   if (!isSelect) {
-    invalidateD1Cache();
+    const mutated = extractSqlTables(trimmed);
+    if (mutated.size > 0) {
+      mutated.add('table_row_counts');
+    }
+    invalidateD1Cache(mutated);
   } else if (canCache) {
     const cached = d1QueryCache.get(cacheKey);
     if (cached && Date.now() - cached.timestamp < D1_CACHE_TTL_MS) {
@@ -187,7 +222,7 @@ async function executeD1Query(
       const oldestKey = d1QueryCache.keys().next().value;
       if (oldestKey) d1QueryCache.delete(oldestKey);
     }
-    d1QueryCache.set(cacheKey, { timestamp: Date.now(), data: finalResult });
+    d1QueryCache.set(cacheKey, { timestamp: Date.now(), data: finalResult, tables: extractSqlTables(trimmed) });
   }
 
   return finalResult;
@@ -888,6 +923,30 @@ export default async function handler(req: any, res: any) {
   // 4a. OPTIMIZED DASHBOARD COUNTS & LIGHTWEIGHT NOTIFICATION SUMMARY
   if (pathname === '/api/dashboard/counts' && method === 'GET') {
     try {
+      try {
+        const fastRes = await executeD1Query('SELECT table_name, total_rows FROM table_row_counts');
+        if (fastRes.results && fastRes.results.length >= 6) {
+          const map = new Map<string, number>();
+          for (const r of fastRes.results) {
+            map.set(String(r.table_name), Number(r.total_rows ?? 0));
+          }
+          return res.status(200).json({
+            success: true,
+            counts: {
+              rawMaterialsCount: map.get('raw_materials') ?? 0,
+              packagingCount: map.get('packaging_materials') ?? 0,
+              productsCount: map.get('products') ?? 0,
+              formulasCount: map.get('bulk_formulations') ?? 0,
+              grnCount: map.get('warehouse_grn') ?? 0,
+              qcCount: map.get('qc_inspection_reports') ?? 0,
+              stockMovementsCount: map.get('stock_movements') ?? 0,
+            },
+          });
+        }
+      } catch {
+        // Fallback if table_row_counts does not exist yet
+      }
+
       const statsSql = `
         SELECT
           (SELECT COUNT(*) FROM raw_materials) as rawMaterialsCount,
@@ -985,6 +1044,69 @@ export default async function handler(req: any, res: any) {
       });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Failed to load notification summary' });
+    }
+  }
+
+  if (pathname === '/api/grn/stats' && method === 'GET') {
+    try {
+      const { results } = await executeD1Query(
+        `SELECT material_type, qc_status, COUNT(*) as cnt
+         FROM warehouse_grn
+         WHERE grn_number != 'SYSTEM-STOCK-LEDGER'
+         GROUP BY material_type, qc_status`
+      );
+      const RELEASED_STATUSES = new Set(['PASSED', 'RELEASED', 'PASSED_WITH_DEVIATION', 'RELEASE_DEVIATION']);
+      let totalIncoming = 0;
+      let inQuarantine = 0;
+      let underTesting = 0;
+      let awaitingAuth = 0;
+      let passedQC = 0;
+      let rejected = 0;
+      let rawCount = 0;
+      let packagingCount = 0;
+      let rawUnreleased = 0;
+      let rawReleased = 0;
+      let packagingUnreleased = 0;
+      let packagingReleased = 0;
+
+      for (const row of results || []) {
+        const cnt = Number(row.cnt || 0);
+        const normType = String(row.material_type || '').toLowerCase().trim();
+        const isPkg = normType === 'packaging' || normType === 'pm' || normType === 'bk' || normType.includes('kemas');
+        const status = String(row.qc_status || '').trim();
+
+        totalIncoming += cnt;
+        if (isPkg) packagingCount += cnt;
+        else rawCount += cnt;
+
+        if (status === 'QUARANTINE') inQuarantine += cnt;
+        else if (status === 'QUALITY_CONTROL_PROCESS') underTesting += cnt;
+        else if (status === 'AWAITING_QM_AUTHORIZATION') awaitingAuth += cnt;
+        else if (status === 'REJECTED') rejected += cnt;
+
+        const isReleased = RELEASED_STATUSES.has(status);
+        if (isReleased) {
+          passedQC += cnt;
+          if (isPkg) packagingReleased += cnt;
+          else rawReleased += cnt;
+        } else {
+          if (isPkg) packagingUnreleased += cnt;
+          else rawUnreleased += cnt;
+        }
+      }
+
+      return res.status(200).json({
+        success: true,
+        stats: { totalIncoming, inQuarantine, underTesting, awaitingAuth, passedQC, rejected },
+        counts: {
+          rawCount,
+          packagingCount,
+          raw: { unreleasedCount: rawUnreleased, releasedCount: rawReleased },
+          packaging: { unreleasedCount: packagingUnreleased, releasedCount: packagingReleased },
+        },
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to load GRN stats' });
     }
   }
 
@@ -1177,6 +1299,14 @@ export default async function handler(req: any, res: any) {
             ? JSON.stringify(b.aiAssessment)
             : null;
 
+      const rawRevertReason = typeof (b.revertReason ?? b.revert_reason) === 'string'
+        ? String(b.revertReason ?? b.revert_reason).trim()
+        : '';
+      const sanitizedRevertReason =
+        rawRevertReason && !/^[\s\-–—_.*]+$/.test(rawRevertReason) && !['n/a', 'na', 'null', 'none', 'kosong'].includes(rawRevertReason.toLowerCase())
+          ? rawRevertReason
+          : null;
+
       await executeD1Query(sql, [
         newId,
         b.grnId || b.grn_id || null,
@@ -1214,7 +1344,7 @@ export default async function handler(req: any, res: any) {
         b.qmDeviationNumber || b.qm_deviation_number || null,
         qmSigJson,
         aiJson,
-        b.revertReason || b.revert_reason || null,
+        sanitizedRevertReason,
         b.revertedBy || b.reverted_by || null,
         b.revertedAt || b.reverted_at || null,
       ]);

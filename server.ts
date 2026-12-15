@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import express, { Request, Response } from 'express';
+import express, { type Request, type Response } from 'express';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
@@ -865,21 +865,49 @@ function isRemoteCloudflareConfigured(): boolean {
 interface D1CacheEntry {
   timestamp: number;
   data: { results: any[]; changes?: number; lastInsertRowid?: number };
+  tables: Set<string>;
 }
 const d1QueryCache = new Map<string, D1CacheEntry>();
 const D1_CACHE_TTL_MS = 5 * 60 * 1000; // 5 menit TTL untuk cache pembacaan (SELECT)
+const D1_CACHE_MAX_ENTRIES = 500;
 
-function isCacheableSelect(sql: string): boolean {
-  const trimmed = sql.trim().toUpperCase();
-  return (trimmed.startsWith('SELECT') || trimmed.startsWith('PRAGMA')) && !trimmed.includes('RANDOM()');
+function extractSqlTables(sql: string): Set<string> {
+  const tables = new Set<string>();
+  const cleaned = sql.replace(/--[^\n]*/g, ' ').replace(/\/\*[\s\S]*?\*\//g, ' ');
+  const pattern = /\b(?:FROM|JOIN|INTO|UPDATE|DELETE\s+FROM|ALTER\s+TABLE|CREATE\s+(?:TEMP\s+|TEMPORARY\s+)?TABLE(?:\s+IF\s+NOT\s+EXISTS)?|CREATE\s+(?:UNIQUE\s+)?INDEX(?:\s+IF\s+NOT\s+EXISTS)?\s+[`"'\[]?[a-zA-Z0-9_]+[`"'\]]?\s+ON|DROP\s+TABLE(?:\s+IF\s+EXISTS)?)\s+[`"'\[]?([a-zA-Z0-9_]+)[`"'\]]?/gi;
+  let m: RegExpExecArray | null;
+  while ((m = pattern.exec(cleaned)) !== null) {
+    if (m[1]) tables.add(m[1].toLowerCase());
+  }
+  return tables;
 }
 
 function getCacheKey(sql: string, params: any[] = []): string {
   return `${sql.trim()}::${JSON.stringify(params)}`;
 }
 
-function invalidateD1Cache() {
-  d1QueryCache.clear();
+function invalidateD1Cache(tables?: Set<string> | string[]) {
+  if (!tables) {
+    d1QueryCache.clear();
+    return;
+  }
+  const tableSet = tables instanceof Set ? tables : new Set(tables.map((t) => t.toLowerCase()));
+  if (tableSet.size === 0) {
+    d1QueryCache.clear();
+    return;
+  }
+  for (const [key, entry] of d1QueryCache.entries()) {
+    if (!entry.tables || entry.tables.size === 0) {
+      d1QueryCache.delete(key);
+      continue;
+    }
+    for (const t of tableSet) {
+      if (entry.tables.has(t)) {
+        d1QueryCache.delete(key);
+        break;
+      }
+    }
+  }
 }
 
 async function executeD1Query(
@@ -889,11 +917,16 @@ async function executeD1Query(
 ): Promise<{ results: any[]; changes?: number; lastInsertRowid?: number }> {
   const trimmed = sql.trim();
   const isSelect = /^SELECT/i.test(trimmed) || /^PRAGMA/i.test(trimmed);
+  const canCache = isSelect && !bypassCache && !/RANDOM\s*\(/i.test(trimmed);
 
-  // Invalidate read cache immediately when any mutation occurs
+  // Invalidate only affected table(s) when a mutation occurs (plus table_row_counts if a tracked table changes)
   if (!isSelect) {
-    invalidateD1Cache();
-  } else if (!bypassCache) {
+    const mutated = extractSqlTables(trimmed);
+    if (mutated.size > 0) {
+      mutated.add('table_row_counts');
+    }
+    invalidateD1Cache(mutated);
+  } else if (canCache) {
     const key = getCacheKey(sql, params);
     const cached = d1QueryCache.get(key);
     if (cached && (Date.now() - cached.timestamp < D1_CACHE_TTL_MS)) {
@@ -972,16 +1005,35 @@ async function executeD1Query(
     }
   }
 
-  // Save SELECT results into cache
-  if (isSelect) {
+  // Save SELECT results into cache with referenced table tags
+  if (canCache) {
+    if (d1QueryCache.size >= D1_CACHE_MAX_ENTRIES) {
+      const oldestKey = d1QueryCache.keys().next().value;
+      if (oldestKey) d1QueryCache.delete(oldestKey);
+    }
     const key = getCacheKey(sql, params);
-    d1QueryCache.set(key, { timestamp: Date.now(), data: queryResult });
+    d1QueryCache.set(key, { timestamp: Date.now(), data: queryResult, tables: extractSqlTables(trimmed) });
   }
 
   return queryResult;
 }
 
+const SCHEMA_SYNC_VERSION = '2026_12_15_opt3';
+
 async function autoMigrateDatabase() {
+  try {
+    const verRes = await executeD1Query(
+      `SELECT config_value FROM app_system_config WHERE config_key = 'd1_schema_sync_version' LIMIT 1`,
+      [],
+      true
+    );
+    if (verRes.results?.[0]?.config_value === SCHEMA_SYNC_VERSION) {
+      console.log(`[D1 Migration] Schema parity & indexes verified (${SCHEMA_SYNC_VERSION}). Skipping startup full-table scan.`);
+      return;
+    }
+  } catch {
+    // app_system_config may not exist yet on first run
+  }
   console.log('[D1 Migration] Verifying schema parity across database...');
   // Ensure table existence
   const createStatements = [
@@ -1144,6 +1196,14 @@ async function autoMigrateDatabase() {
     `CREATE INDEX IF NOT EXISTS idx_raw_name_nocase ON raw_materials(name COLLATE NOCASE);`,
     `CREATE INDEX IF NOT EXISTS idx_packaging_code_nocase ON packaging_materials(code COLLATE NOCASE);`,
     `CREATE INDEX IF NOT EXISTS idx_packaging_name_nocase ON packaging_materials(name COLLATE NOCASE);`,
+    `CREATE INDEX IF NOT EXISTS idx_packaging_type_code ON packaging_materials(type, code);`,
+    `CREATE INDEX IF NOT EXISTS idx_grn_created_at ON warehouse_grn(created_at DESC);`,
+    `CREATE INDEX IF NOT EXISTS idx_grn_type_status_created ON warehouse_grn(material_type, qc_status, created_at DESC);`,
+    `CREATE TABLE IF NOT EXISTS table_row_counts (
+      table_name TEXT PRIMARY KEY,
+      total_rows INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );`,
   ];
 
   for (const sql of createStatements) {
@@ -1331,6 +1391,88 @@ async function autoMigrateDatabase() {
     console.warn('[D1 Migration] Global Master Parameter Sync notice:', err);
   }
 
+  // Seed O(1) table_row_counts & auto-sync triggers so COUNT(*) reads 1 row instead of full-table scans
+  const countedTables = [
+    'raw_materials',
+    'packaging_materials',
+    'products',
+    'product_variants',
+    'bulk_formulations',
+    'qc_inspection_reports',
+    'stock_movements',
+    'profiles',
+  ];
+  for (const tbl of countedTables) {
+    try {
+      await executeD1Query(
+        `INSERT INTO table_row_counts (table_name, total_rows, updated_at)
+         SELECT ?, COUNT(*), datetime('now') FROM ${tbl} WHERE 1=1
+         ON CONFLICT(table_name) DO UPDATE SET total_rows = excluded.total_rows, updated_at = excluded.updated_at`,
+        [tbl],
+        true
+      );
+      await executeD1Query(
+        `CREATE TRIGGER IF NOT EXISTS trg_count_ins_${tbl} AFTER INSERT ON ${tbl}
+         BEGIN
+           UPDATE table_row_counts SET total_rows = total_rows + 1, updated_at = datetime('now') WHERE table_name = '${tbl}';
+         END`,
+        [],
+        true
+      );
+      await executeD1Query(
+        `CREATE TRIGGER IF NOT EXISTS trg_count_del_${tbl} AFTER DELETE ON ${tbl}
+         BEGIN
+           UPDATE table_row_counts SET total_rows = MAX(0, total_rows - 1), updated_at = datetime('now') WHERE table_name = '${tbl}';
+         END`,
+        [],
+        true
+      );
+    } catch (cntErr) {
+      console.warn(`[D1 Migration] Counter trigger setup notice for ${tbl}:`, cntErr);
+    }
+  }
+  try {
+    await executeD1Query(
+      `INSERT INTO table_row_counts (table_name, total_rows, updated_at)
+       SELECT 'warehouse_grn', COUNT(*), datetime('now') FROM warehouse_grn WHERE grn_number != 'SYSTEM-STOCK-LEDGER'
+       ON CONFLICT(table_name) DO UPDATE SET total_rows = excluded.total_rows, updated_at = excluded.updated_at`,
+      [],
+      true
+    );
+    await executeD1Query(
+      `CREATE TRIGGER IF NOT EXISTS trg_count_ins_warehouse_grn AFTER INSERT ON warehouse_grn
+       WHEN NEW.grn_number != 'SYSTEM-STOCK-LEDGER'
+       BEGIN
+         UPDATE table_row_counts SET total_rows = total_rows + 1, updated_at = datetime('now') WHERE table_name = 'warehouse_grn';
+       END`,
+      [],
+      true
+    );
+    await executeD1Query(
+      `CREATE TRIGGER IF NOT EXISTS trg_count_del_warehouse_grn AFTER DELETE ON warehouse_grn
+       WHEN OLD.grn_number != 'SYSTEM-STOCK-LEDGER'
+       BEGIN
+         UPDATE table_row_counts SET total_rows = MAX(0, total_rows - 1), updated_at = datetime('now') WHERE table_name = 'warehouse_grn';
+       END`,
+      [],
+      true
+    );
+  } catch (grnCntErr) {
+    console.warn('[D1 Migration] Counter trigger setup notice for warehouse_grn:', grnCntErr);
+  }
+
+  try {
+    await executeD1Query(
+      `INSERT INTO app_system_config (config_key, config_value, updated_at)
+       VALUES ('d1_schema_sync_version', ?, datetime('now'))
+       ON CONFLICT(config_key) DO UPDATE SET config_value = excluded.config_value, updated_at = excluded.updated_at`,
+      [SCHEMA_SYNC_VERSION],
+      true
+    );
+  } catch (flagErr) {
+    console.warn('[D1 Migration] Failed to persist schema sync version flag:', flagErr);
+  }
+
   console.log('[D1 Migration] Schema verification completed successfully.');
 }
 
@@ -1343,6 +1485,7 @@ async function autoMigrateDatabase() {
 // Cloudflare Connection Management Endpoints
 app.get('/api/cloudflare/status', async (req: Request, res: Response) => {
   const isRemote = isRemoteCloudflareConfigured();
+  const includeCounts = req.query.includeCounts === '1' || req.query.includeCounts === 'true';
   let tableCounts: Record<string, number> = {};
   let pingLatencyMs: number | null = null;
   let connectionValid = false;
@@ -1353,13 +1496,27 @@ app.get('/api/cloudflare/status', async (req: Request, res: Response) => {
     pingLatencyMs = Date.now() - startTime;
     connectionValid = Boolean(pingRes.results?.[0]?.ping === 1);
 
-    const tablesToAudit = ['profiles', 'warehouse_grn', 'raw_materials', 'packaging_materials', 'products', 'bulk_formulations'];
-    for (const tbl of tablesToAudit) {
+    if (includeCounts) {
+      const tablesToAudit = ['profiles', 'warehouse_grn', 'raw_materials', 'packaging_materials', 'products', 'bulk_formulations'];
       try {
-        const countRes = await executeD1Query(`SELECT COUNT(*) as count FROM ${tbl}`);
-        tableCounts[tbl] = Number(countRes.results?.[0]?.count ?? 0);
-      } catch (e) {
-        tableCounts[tbl] = -1; // table might not exist yet
+        const fastRes = await executeD1Query('SELECT table_name, total_rows FROM table_row_counts');
+        for (const r of fastRes.results || []) {
+          if (r.table_name && tablesToAudit.includes(r.table_name)) {
+            tableCounts[r.table_name] = Number(r.total_rows ?? 0);
+          }
+        }
+      } catch {
+        // Fallback if table_row_counts does not exist yet
+      }
+
+      for (const tbl of tablesToAudit) {
+        if (typeof tableCounts[tbl] === 'number') continue;
+        try {
+          const countRes = await executeD1Query(`SELECT COUNT(*) as count FROM ${tbl}`);
+          tableCounts[tbl] = Number(countRes.results?.[0]?.count ?? 0);
+        } catch (e) {
+          tableCounts[tbl] = -1; // table might not exist yet
+        }
       }
     }
   } catch (e) {
@@ -2673,14 +2830,13 @@ app.post('/api/d1/query', async (req: Request, res: Response) => {
   }
 });
 
-// Batch Transaction Execution (Invalidates query cache)
+// Batch Transaction Execution (Table-scoped cache invalidation per statement)
 app.post('/api/d1/batch', async (req: Request, res: Response) => {
   try {
     const { statements } = req.body;
     if (!Array.isArray(statements)) {
       return res.status(400).json({ error: 'Array of statements is required' });
     }
-    invalidateD1Cache();
     const batchResults = [];
     for (const stmt of statements) {
       const resStmt = await executeD1Query(stmt.sql, stmt.params || [], true);
@@ -2692,9 +2848,33 @@ app.post('/api/d1/batch', async (req: Request, res: Response) => {
   }
 });
 
-// Optimized Aggregate Dashboard Counts (1 single query, zero table scanning)
+// Optimized Aggregate Dashboard Counts (reads O(1) table_row_counts when available)
 app.get('/api/dashboard/counts', async (_req: Request, res: Response) => {
   try {
+    try {
+      const fastRes = await executeD1Query('SELECT table_name, total_rows FROM table_row_counts');
+      if (fastRes.results && fastRes.results.length >= 6) {
+        const map = new Map<string, number>();
+        for (const r of fastRes.results) {
+          map.set(String(r.table_name), Number(r.total_rows ?? 0));
+        }
+        return res.json({
+          success: true,
+          counts: {
+            rawMaterialsCount: map.get('raw_materials') ?? 0,
+            packagingCount: map.get('packaging_materials') ?? 0,
+            productsCount: map.get('products') ?? 0,
+            formulasCount: map.get('bulk_formulations') ?? 0,
+            grnCount: map.get('warehouse_grn') ?? 0,
+            qcCount: map.get('qc_inspection_reports') ?? 0,
+            stockMovementsCount: map.get('stock_movements') ?? 0,
+          },
+        });
+      }
+    } catch {
+      // Fallback if table_row_counts not yet initialized
+    }
+
     const statsSql = `
       SELECT
         (SELECT COUNT(*) FROM raw_materials) as rawMaterialsCount,
@@ -2880,6 +3060,78 @@ app.post('/api/materials/qc-specs', async (req: Request, res: Response) => {
   }
 });
 
+// WAREHOUSE GRN AGGREGATE STATS (Zero row payload, single SQL GROUP BY)
+app.get('/api/grn/stats', async (_req: Request, res: Response) => {
+  try {
+    const { results } = await executeD1Query(
+      `SELECT material_type, qc_status, COUNT(*) as cnt
+       FROM warehouse_grn
+       WHERE grn_number != 'SYSTEM-STOCK-LEDGER'
+       GROUP BY material_type, qc_status`
+    );
+
+    const RELEASED_STATUSES = new Set(['PASSED', 'RELEASED', 'PASSED_WITH_DEVIATION', 'RELEASE_DEVIATION']);
+    let totalIncoming = 0;
+    let inQuarantine = 0;
+    let underTesting = 0;
+    let awaitingAuth = 0;
+    let passedQC = 0;
+    let rejected = 0;
+    let rawCount = 0;
+    let packagingCount = 0;
+    let rawUnreleased = 0;
+    let rawReleased = 0;
+    let packagingUnreleased = 0;
+    let packagingReleased = 0;
+
+    for (const row of results || []) {
+      const cnt = Number(row.cnt || 0);
+      const normType = String(row.material_type || '').toLowerCase().trim();
+      const isPkg = normType === 'packaging' || normType === 'pm' || normType === 'bk' || normType.includes('kemas');
+      const status = String(row.qc_status || '').trim();
+
+      totalIncoming += cnt;
+      if (isPkg) packagingCount += cnt;
+      else rawCount += cnt;
+
+      if (status === 'QUARANTINE') inQuarantine += cnt;
+      else if (status === 'QUALITY_CONTROL_PROCESS') underTesting += cnt;
+      else if (status === 'AWAITING_QM_AUTHORIZATION') awaitingAuth += cnt;
+      else if (status === 'REJECTED') rejected += cnt;
+
+      const isReleased = RELEASED_STATUSES.has(status);
+      if (isReleased) {
+        passedQC += cnt;
+        if (isPkg) packagingReleased += cnt;
+        else rawReleased += cnt;
+      } else {
+        if (isPkg) packagingUnreleased += cnt;
+        else rawUnreleased += cnt;
+      }
+    }
+
+    res.json({
+      success: true,
+      stats: {
+        totalIncoming,
+        inQuarantine,
+        underTesting,
+        awaitingAuth,
+        passedQC,
+        rejected,
+      },
+      counts: {
+        rawCount,
+        packagingCount,
+        raw: { unreleasedCount: rawUnreleased, releasedCount: rawReleased },
+        packaging: { unreleasedCount: packagingUnreleased, releasedCount: packagingReleased },
+      },
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // WAREHOUSE GRN ENDPOINTS
 app.get('/api/grn', async (req: Request, res: Response) => {
   try {
@@ -2955,6 +3207,9 @@ app.get('/api/grn', async (req: Request, res: Response) => {
       'coa_attachment',
       'coa_drive_file_id',
       'coa_drive_view_link',
+      'revert_reason',
+      'reverted_by',
+      'reverted_at',
       'notes',
       'created_at',
     ].join(', ');
@@ -3042,6 +3297,19 @@ app.patch('/api/grn', async (req: Request, res: Response) => {
       qcStatus: 'qc_status',
       qc_status: 'qc_status',
       notes: 'notes',
+      manufacturer: 'manufacturer',
+      distributor: 'distributor',
+      batchNumber: 'batch_number',
+      deliveryNoteNumber: 'delivery_note_number',
+      poNumber: 'purchase_order_number',
+      quantityReceived: 'quantity_received',
+      unit: 'unit',
+      containerCount: 'container_count',
+      containerType: 'container_type',
+      receivedDate: 'received_date',
+      expiryDate: 'expiration_date',
+      storageLocation: 'storage_location',
+      storageConditions: 'storage_conditions',
       currentQuantity: 'current_quantity',
       current_quantity: 'current_quantity',
       revertReason: 'revert_reason',
@@ -3182,6 +3450,14 @@ app.post('/api/qc', async (req: Request, res: Response) => {
     const qmSigJson = typeof b.qmSignature === 'string' ? b.qmSignature : JSON.stringify(b.qmSignature || {});
     const aiJson = typeof b.aiAssessment === 'string' ? b.aiAssessment : (b.aiAssessment ? JSON.stringify(b.aiAssessment) : null);
 
+    const rawRevertReason = typeof (b.revertReason ?? b.revert_reason) === 'string'
+      ? String(b.revertReason ?? b.revert_reason).trim()
+      : '';
+    const sanitizedRevertReason =
+      rawRevertReason && !/^[\s\-–—_.*]+$/.test(rawRevertReason) && !['n/a', 'na', 'null', 'none', 'kosong'].includes(rawRevertReason.toLowerCase())
+        ? rawRevertReason
+        : null;
+
     await executeD1Query(sql, [
       newId, b.grnId || b.grn_id || null, b.grnNumber || b.grn_number || null, b.reportNumber || b.report_number || b.lotInternalNumber || b.lot_internal_number || null,
       b.lotInternalNumber || b.lot_internal_number || null, b.materialCode || b.material_code || null, b.materialName || b.material_name || null,
@@ -3195,7 +3471,7 @@ app.post('/api/qc', async (req: Request, res: Response) => {
       b.staffDecision || b.staff_decision || null, b.staffNotes || b.staff_notes || null,
       staffSigJson, b.qmDecision || b.qm_decision || null, b.qmNotes || b.qm_notes || null,
       b.qmDeviationNumber || b.qm_deviation_number || null, qmSigJson,
-      aiJson, b.revertReason || b.revert_reason || null, b.revertedBy || b.reverted_by || null, b.revertedAt || b.reverted_at || null
+      aiJson, sanitizedRevertReason, b.revertedBy || b.reverted_by || null, b.revertedAt || b.reverted_at || null
     ]);
     res.status(201).json({ success: true, id: newId });
   } catch (err: any) {
@@ -5359,12 +5635,23 @@ app.get(['/privacy', '/privacy-policy'], (_req: Request, res: Response) => {
 // -------------------------------------------------------------
 async function startServer() {
   if (!isProduction) {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
+    const vitePromise = import('vite').then(({ createServer: createViteServer }) =>
+      createViteServer({
+        server: { middlewareMode: true, hmr: false },
+        appType: 'spa',
+      })
+    );
+    vitePromise.catch((err) => {
+      console.error('[LMS DDMP] Vite dev middleware failed to initialize:', err);
     });
-    app.use(vite.middlewares);
+    app.use(async (req: Request, res: Response, next) => {
+      try {
+        const vite = await vitePromise;
+        vite.middlewares(req, res, next);
+      } catch (err) {
+        next(err);
+      }
+    });
   } else {
     const distPath = path.resolve(__dirname, 'dist');
     app.use(express.static(distPath));

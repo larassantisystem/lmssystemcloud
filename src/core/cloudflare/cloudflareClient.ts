@@ -16,15 +16,52 @@ export interface D1QueryResult<T = any> {
 
 class CloudflareD1Client {
   private apiBase: string;
+  private countCache = new Map<string, { timestamp: number; count: number; table: string }>();
+  private readonly COUNT_CACHE_TTL_MS = 120_000;
 
   constructor() {
     this.apiBase = '/api';
+  }
+
+  getCachedCount(table: string, key: string): number | undefined {
+    const entry = this.countCache.get(`${table}::${key}`);
+    if (entry && Date.now() - entry.timestamp < this.COUNT_CACHE_TTL_MS) {
+      return entry.count;
+    }
+    return undefined;
+  }
+
+  setCachedCount(table: string, key: string, count: number): void {
+    if (this.countCache.size > 300) {
+      const oldest = this.countCache.keys().next().value;
+      if (oldest) this.countCache.delete(oldest);
+    }
+    this.countCache.set(`${table}::${key}`, { timestamp: Date.now(), count, table });
+  }
+
+  invalidateTableCount(table?: string): void {
+    if (!table) {
+      this.countCache.clear();
+      return;
+    }
+    const target = table.toLowerCase();
+    for (const [k, v] of this.countCache.entries()) {
+      if (v.table.toLowerCase() === target) {
+        this.countCache.delete(k);
+      }
+    }
   }
 
   /**
    * Execute raw SQL query against Cloudflare D1
    */
   async query<T = any>(sql: string, params: any[] = []): Promise<D1QueryResult<T>> {
+    const trimmedSql = sql.trim();
+    const isSelect = /^SELECT/i.test(trimmedSql) || /^PRAGMA/i.test(trimmedSql);
+    if (!isSelect) {
+      const m = trimmedSql.match(/\b(?:INTO|UPDATE|DELETE\s+FROM)\s+[`"'\[]?([a-zA-Z0-9_]+)[`"'\]]?/i);
+      this.invalidateTableCount(m?.[1]);
+    }
     try {
       // All queries are routed via the server-side proxy (${this.apiBase}/d1/query)
       // to avoid client-side browser CORS restrictions and securely handle credentials.
@@ -250,6 +287,7 @@ class D1DeleteBuilder {
       }
       const sql = `DELETE FROM ${this.table}${wherePart}`;
       await this.client.query(sql, params);
+      this.client.invalidateTableCount(this.table);
       return { data: null, error: null };
     } catch (err: any) {
       return { data: null, error: err };
@@ -336,6 +374,7 @@ class D1UpdateBuilder {
 
       const sql = `UPDATE ${this.table} SET ${sets}${wherePart}`;
       await this.client.query(sql, params);
+      this.client.invalidateTableCount(this.table);
       return { data: [this.values], error: null };
     } catch (err: any) {
       return { data: null, error: err };
@@ -800,11 +839,48 @@ class D1QueryBuilder {
       wherePart = ` WHERE ${parts.join(' AND ')}`;
     }
 
+    const COUNTED_METADATA_TABLES = new Set([
+      'raw_materials',
+      'packaging_materials',
+      'products',
+      'product_variants',
+      'bulk_formulations',
+      'qc_inspection_reports',
+      'stock_movements',
+      'profiles',
+    ]);
+    const countCacheKey = `${wherePart}::${JSON.stringify(params)}`;
+
+    const fetchAccurateTableCount = async (): Promise<number> => {
+      const cachedCount = this.client.getCachedCount(this.table, countCacheKey);
+      if (cachedCount !== undefined) {
+        return cachedCount;
+      }
+      if (!wherePart && COUNTED_METADATA_TABLES.has(this.table.toLowerCase())) {
+        try {
+          const metaRes = await this.client.query(
+            'SELECT total_rows as count FROM table_row_counts WHERE table_name = ? LIMIT 1',
+            [this.table.toLowerCase()]
+          );
+          if (metaRes.results && metaRes.results.length > 0 && typeof metaRes.results[0].count === 'number') {
+            const c = Number(metaRes.results[0].count);
+            this.client.setCachedCount(this.table, countCacheKey, c);
+            return c;
+          }
+        } catch {
+          // Fallback to standard COUNT(*) if metadata table is unavailable
+        }
+      }
+      const countSql = `SELECT COUNT(*) as count FROM ${this.table}${wherePart}`;
+      const countRes = await this.client.query(countSql, params);
+      const c = Number(countRes.results[0]?.count || 0);
+      this.client.setCachedCount(this.table, countCacheKey, c);
+      return c;
+    };
+
     if (this.headOnly) {
       try {
-        const countSql = `SELECT COUNT(*) as count FROM ${this.table}${wherePart}`;
-        const countRes = await this.client.query(countSql, params);
-        const count = countRes.results[0]?.count || 0;
+        const count = await fetchAccurateTableCount();
         return { data: null, count, error: null };
       } catch (err: any) {
         return { data: null, count: 0, error: err };
@@ -826,14 +902,17 @@ class D1QueryBuilder {
     }
 
     try {
+      const res = await this.client.query(sql, params);
       let count = undefined;
       if (this.countMode === 'exact') {
-        const countSql = `SELECT COUNT(*) as count FROM ${this.table}${wherePart}`;
-        const countRes = await this.client.query(countSql, params);
-        count = countRes.results[0]?.count || 0;
+        if ((this.offsetVal || 0) === 0 && this.limitVal !== undefined && res.results.length < this.limitVal) {
+          count = res.results.length;
+          this.client.setCachedCount(this.table, countCacheKey, count);
+        } else {
+          count = await fetchAccurateTableCount();
+        }
       }
 
-      const res = await this.client.query(sql, params);
       return { data: res.results, count, error: null };
     } catch (err: any) {
       return { data: null, count: 0, error: err };

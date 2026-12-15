@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { QcInspectionReport } from '../types/qcTypes';
 import { useEscapeKey } from '../../../core/utils/useEscapeKey';
+import { validateRevertReason } from '../utils/revertReasonUtils';
 
 interface QcRevertModalProps {
   isOpen: boolean;
@@ -56,8 +57,12 @@ export const QcRevertModal: React.FC<QcRevertModalProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!reason.trim() || reason.trim().length < 5) {
-      setErrorMsg('Alasan pengembalian / pembatalan rilis wajib diisi dengan jelas minimal 5 karakter.');
+    const reasonCheck = validateRevertReason(
+      reason,
+      isReleased ? 'Alasan pembatalan release' : 'Alasan pengembalian ke Gudang'
+    );
+    if (!reasonCheck.valid) {
+      setErrorMsg(reasonCheck.error || 'Alasan pengembalian / pembatalan rilis wajib diisi dengan jelas.');
       return;
     }
 
@@ -70,7 +75,7 @@ export const QcRevertModal: React.FC<QcRevertModalProps> = ({
       setIsSubmitting(true);
       setErrorMsg('');
       const targetDestination = isReleased ? destination : 'warehouse';
-      await onConfirmRevert(report.id, targetDestination, reason.trim(), password.trim());
+      await onConfirmRevert(report.id, targetDestination, reasonCheck.cleaned, password.trim());
       setReason('');
       setPassword('');
       onClose();
@@ -258,7 +263,10 @@ export const QcRevertModal: React.FC<QcRevertModalProps> = ({
               rows={3}
               required
               value={reason}
-              onChange={(e) => setReason(e.target.value)}
+              onChange={(e) => {
+                setReason(e.target.value);
+                if (errorMsg) setErrorMsg('');
+              }}
               placeholder={
                 isReleased
                   ? destination === 'analyst'
@@ -268,6 +276,9 @@ export const QcRevertModal: React.FC<QcRevertModalProps> = ({
               }
               className="w-full text-xs border border-slate-300 rounded-xl p-3 focus:outline-hidden focus:ring-2 focus:ring-teal-500 focus:border-teal-500 text-slate-800 placeholder-slate-400"
             />
+            <p className="text-[10.5px] text-slate-500 mt-1">
+              Wajib diisi alasan perbaikan yang jelas (minimal 5 huruf/angka, dilarang mengisi tanda strip "-").
+            </p>
           </div>
 
           <div>

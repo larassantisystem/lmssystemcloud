@@ -2,6 +2,7 @@ import { QcInspectionReport, QcInspectionStatus } from '../../features/quality/t
 import { GrnRecord } from '../../features/warehouse/types/grnTypes';
 import { supabase, isSupabaseConfigured } from '../auth/supabaseClient';
 import { normalizeLotNumber, calculateAutoRetestDate } from '../../features/quality/utils/qcNumbering';
+import { sanitizeRevertReason } from '../../features/quality/utils/revertReasonUtils';
 
 const QC_TAG_START = '<!--QC_PAYLOAD_START-->';
 const QC_TAG_END = '<!--QC_PAYLOAD_END-->';
@@ -28,6 +29,9 @@ export interface SerializedQcPayload {
   revertReason?: string;
   revertedBy?: string;
   revertedAt?: string;
+  qmRevertToLabReason?: string;
+  qmRevertToLabBy?: string;
+  qmRevertToLabAt?: string;
   updatedAt?: string;
   stockLedger?: any[];
   currentQuantity?: number;
@@ -64,9 +68,12 @@ export function packGrnNotes(userNotes?: string | null, qcReport?: Partial<QcIns
     sampledBy: qcReport.sampledBy,
     samplingDateTime: qcReport.samplingDateTime,
     retestDate: qcReport.retestDate || (qcReport.materialType === 'raw' ? calculateAutoRetestDate('raw', qcReport.expiryDate, qcReport.receivedDate) : undefined),
-    revertReason: qcReport.revertReason,
+    revertReason: sanitizeRevertReason(qcReport.revertReason),
     revertedBy: qcReport.revertedBy,
     revertedAt: qcReport.revertedAt,
+    qmRevertToLabReason: sanitizeRevertReason(qcReport.qmRevertToLabReason),
+    qmRevertToLabBy: qcReport.qmRevertToLabBy,
+    qmRevertToLabAt: qcReport.qmRevertToLabAt,
     updatedAt: qcReport.updatedAt || new Date().toISOString(),
     stockLedger: (qcReport as any).stockLedger || undefined,
     currentQuantity: (qcReport as any).currentQuantity !== undefined ? Number((qcReport as any).currentQuantity) : undefined,

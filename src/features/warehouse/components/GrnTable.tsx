@@ -35,6 +35,7 @@ import { authService } from '../../../core/auth/authService';
 
 interface GrnTableProps {
   records: GrnRecord[];
+  refreshKey?: number;
   onDeleteRecord: (id: string) => void;
   onUpdateRecord?: (id: string, updatedData: Partial<GrnRecord>) => Promise<void>;
   onPrintLabel?: (record: GrnRecord) => void;
@@ -43,6 +44,7 @@ interface GrnTableProps {
 
 export const GrnTable: React.FC<GrnTableProps> = ({
   records,
+  refreshKey = 0,
   onDeleteRecord,
   onUpdateRecord,
   onPrintLabel,
@@ -74,10 +76,23 @@ export const GrnTable: React.FC<GrnTableProps> = ({
   } | null>(null);
   const [isServerLoading, setIsServerLoading] = useState(false);
 
-  // Fetch group counts for the tabs
+  const [categoryCounts, setCategoryCounts] = useState<{ rawCount: number; packagingCount: number }>({
+    rawCount: 0,
+    packagingCount: 0,
+  });
+
+  // Fetch lightweight aggregate group & category counts for the tabs
   useEffect(() => {
-    warehouseService.getGrnGroupCounts(activeCategory).then(setGroupCounts);
-  }, [activeCategory, records]);
+    warehouseService.getGrnStatsAggregate(false).then((agg) => {
+      if (agg?.counts) {
+        setCategoryCounts({
+          rawCount: agg.counts.rawCount,
+          packagingCount: agg.counts.packagingCount,
+        });
+        setGroupCounts(activeCategory === 'packaging' ? agg.counts.packaging : agg.counts.raw);
+      }
+    });
+  }, [activeCategory, refreshKey]);
 
   // Detail Modal State
   const [selectedRecord, setSelectedRecord] = useState<GrnRecord | null>(null);
@@ -112,7 +127,7 @@ export const GrnTable: React.FC<GrnTableProps> = ({
           status: statusFilter,
           releaseGroup: releaseGroupTab,
           search: searchQuery,
-          forceRefresh: true,
+          forceRefresh: false,
         })
         .then((res) => {
           if (!isCancelled) {
@@ -134,17 +149,11 @@ export const GrnTable: React.FC<GrnTableProps> = ({
       isCancelled = true;
       clearTimeout(timer);
     };
-  }, [currentPage, itemsPerPage, activeCategory, releaseGroupTab, statusFilter, searchQuery, records]);
+  }, [currentPage, itemsPerPage, activeCategory, releaseGroupTab, statusFilter, searchQuery, refreshKey]);
 
-  // Category counts
-  const rawCount = useMemo(
-    () => records.filter((r) => r.materialType === 'raw').length,
-    [records]
-  );
-  const packagingCount = useMemo(
-    () => records.filter((r) => r.materialType === 'packaging').length,
-    [records]
-  );
+  // Category counts from SQL aggregate (or fallback to prop records if available)
+  const rawCount = categoryCounts.rawCount || records.filter((r) => r.materialType === 'raw').length;
+  const packagingCount = categoryCounts.packagingCount || records.filter((r) => r.materialType === 'packaging').length;
 
   // Fallback client filter
   const filteredRecords = useMemo(() => {

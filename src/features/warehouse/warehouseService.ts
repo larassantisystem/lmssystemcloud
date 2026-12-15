@@ -6,6 +6,7 @@ import { packGrnNotes, unpackGrnNotes } from '../../core/utils/qcStorageSync';
 import { generateLotInternalNumber, normalizeLotNumber, calculateAutoRetestDate } from '../quality/utils/qcNumbering';
 import { formatToIsoDateString } from '../../core/utils/dateUtils';
 import { authService } from '../../core/auth/authService';
+import { sanitizeRevertReason } from '../quality/utils/revertReasonUtils';
 
 const WAREHOUSE_GRN_STORAGE_KEY = 'lsm_warehouse_grn_v1';
 
@@ -23,6 +24,19 @@ const GRN_CACHE_TTL_MS = 10 * 60 * 1000; // 10 menit cache di RAM
 // In-memory runtime cache per kueri paginasi
 const paginatedGrnCache = new Map<string, { timestamp: number; data: GrnPaginatedResponse }>();
 const PAGINATED_CACHE_TTL_MS = 10 * 60 * 1000; // 10 menit cache di RAM
+
+interface GrnStatsAggregateResponse {
+  stats: GrnStats;
+  counts: {
+    rawCount: number;
+    packagingCount: number;
+    raw: { unreleasedCount: number; releasedCount: number };
+    packaging: { unreleasedCount: number; releasedCount: number };
+  };
+}
+let cachedGrnStatsAgg: { timestamp: number; data: GrnStatsAggregateResponse } | null = null;
+let pendingGrnStatsAggPromise: Promise<GrnStatsAggregateResponse | null> | null = null;
+const GRN_STATS_CACHE_TTL_MS = 60 * 1000;
 
 const knownMissingColumns = new Set<string>();
 
@@ -91,7 +105,8 @@ function buildPrimarySupabasePayload(record: GrnRecord): Record<string, any> {
   };
 
   // Conditionally include optional physical columns if they have values and are not known to be absent
-  if (record.revertReason && !knownMissingColumns.has('revert_reason')) payload.revert_reason = record.revertReason;
+  const sanitizedRevertReason = sanitizeRevertReason(record.revertReason);
+  if (sanitizedRevertReason && !knownMissingColumns.has('revert_reason')) payload.revert_reason = sanitizedRevertReason;
   if (record.revertedBy && !knownMissingColumns.has('reverted_by')) payload.reverted_by = record.revertedBy;
   if (record.revertedAt && !knownMissingColumns.has('reverted_at')) payload.reverted_at = record.revertedAt;
   if (record.actualSampleSize !== undefined && record.actualSampleSize !== null && !knownMissingColumns.has('actual_sample_size')) {
@@ -290,6 +305,8 @@ function mapDbRowToGrnRecord(d: any): GrnRecord {
     } catch {}
   }
 
+  const cleanedRevertReason = sanitizeRevertReason(d.revert_reason || d.revertReason || qcPayload?.revertReason);
+
   let resolvedQcStatus = 'QUARANTINE';
   if (isOpnameGrn) {
     resolvedQcStatus = 'RELEASED';
@@ -323,7 +340,17 @@ function mapDbRowToGrnRecord(d: any): GrnRecord {
     rawDbStatus === 'REVERTED_TO_WAREHOUSE' ||
     rawDbStatus === 'DIKEMBALIKAN KE GUDANG' ||
     localQcReportStatus === 'REVERTED_TO_WAREHOUSE' ||
-    (Boolean(d.revert_reason || d.revertReason) && rawDbStatus !== 'QUARANTINE' && rawDbStatus !== 'PASSED' && rawDbStatus !== 'RELEASED')
+    (Boolean(cleanedRevertReason) &&
+      ![
+        'QUARANTINE',
+        'QUALITY_CONTROL_PROCESS',
+        'AWAITING_QM_AUTHORIZATION',
+        'PASSED',
+        'PASSED_WITH_DEVIATION',
+        'RELEASED',
+        'RELEASE_DEVIATION',
+        'REJECTED',
+      ].includes(rawDbStatus))
   ) {
     resolvedQcStatus = 'REVERTED_TO_WAREHOUSE';
   } else if (payloadStatus === 'QUALITY_CONTROL_PROCESS' || rawDbStatus === 'QUALITY_CONTROL_PROCESS' || localQcReportStatus === 'QUALITY_CONTROL_PROCESS') {
@@ -396,7 +423,7 @@ function mapDbRowToGrnRecord(d: any): GrnRecord {
     createdAt: d.created_at || d.createdAt || new Date().toISOString(),
     notes: userNotes,
     qcPayload: qcPayload || undefined,
-    revertReason: d.revert_reason || d.revertReason || qcPayload?.revertReason,
+    revertReason: cleanedRevertReason,
     revertedBy: d.reverted_by || d.revertedBy || qcPayload?.revertedBy,
     revertedAt: d.reverted_at || d.revertedAt || qcPayload?.revertedAt,
     actualSampleSize: d.actual_sample_size !== undefined && d.actual_sample_size !== null
@@ -576,6 +603,8 @@ export const warehouseService = {
 
   invalidateCache: () => {
     lastGrnFetchTime = 0;
+    paginatedGrnCache.clear();
+    cachedGrnStatsAgg = null;
   },
 
   getGrnRecords: async (forceRefresh = false, releaseGroup: 'unreleased' | 'released' | 'all' = 'all'): Promise<GrnRecord[]> => {
@@ -589,7 +618,7 @@ export const warehouseService = {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ 
-              sql: 'SELECT id, grn_number, material_type, material_code, material_name, manufacturer, distributor, delivery_note_number, purchase_order_number, supplier_batch_number, batch_number, internal_lot_number, received_date, expiration_date, quantity_received, unit, container_count, container_type, qc_status, coa_attachment, coa_drive_file_id, coa_drive_view_link, notes, created_at FROM warehouse_grn ORDER BY created_at DESC LIMIT 2000', 
+              sql: 'SELECT id, grn_number, material_type, material_code, material_name, manufacturer, distributor, delivery_note_number, purchase_order_number, supplier_batch_number, batch_number, internal_lot_number, received_date, expiration_date, quantity_received, unit, container_count, container_type, qc_status, coa_attachment, coa_drive_file_id, coa_drive_view_link, revert_reason, reverted_by, reverted_at, notes, created_at FROM warehouse_grn ORDER BY created_at DESC LIMIT 2000', 
               params: [] 
             })
           });
@@ -616,7 +645,7 @@ export const warehouseService = {
           let { data, error }: { data: any; error: any } = await withTimeout(
             supabase
               .from('warehouse_grn')
-              .select('id, grn_number, material_type, material_code, material_name, manufacturer, distributor, delivery_note_number, purchase_order_number, supplier_batch_number, batch_number, internal_lot_number, received_date, expiration_date, quantity_received, current_quantity, unit, container_count, container_type, qc_status, notes, created_at')
+              .select('id, grn_number, material_type, material_code, material_name, manufacturer, distributor, delivery_note_number, purchase_order_number, supplier_batch_number, batch_number, internal_lot_number, received_date, expiration_date, quantity_received, current_quantity, unit, container_count, container_type, qc_status, revert_reason, reverted_by, reverted_at, notes, created_at')
               .order('created_at', { ascending: false })
               .limit(2000),
             15000
@@ -680,47 +709,91 @@ export const warehouseService = {
     return (await warehouseService.getGrnRecords()).slice(0, limit);
   },
 
-  getGrnStatsServer: async (): Promise<GrnStats | null> => {
-    try {
-      const allRecords = await warehouseService.getGrnRecords(false, 'all');
-      const stats = warehouseService.calculateStats(allRecords);
+  getGrnStatsAggregate: async (forceRefresh = false): Promise<GrnStatsAggregateResponse | null> => {
+    if (!forceRefresh && cachedGrnStatsAgg && (Date.now() - cachedGrnStatsAgg.timestamp < GRN_STATS_CACHE_TTL_MS)) {
+      return cachedGrnStatsAgg.data;
+    }
+    if (!forceRefresh && pendingGrnStatsAggPromise) {
+      return pendingGrnStatsAggPromise;
+    }
+
+    pendingGrnStatsAggPromise = (async () => {
       try {
-        if (typeof window !== 'undefined' && window.localStorage) {
-          const rawQc = localStorage.getItem('lsm_qc_reports_v2');
-          if (rawQc) {
-            const reports = JSON.parse(rawQc);
-            if (Array.isArray(reports)) {
-              const passedCount = reports.filter((r: any) => r.status === 'PASSED' || r.status === 'PASSED_WITH_DEVIATION' || r.qmDecision === 'RELEASE' || r.qmDecision === 'RELEASE_BY_DEVIATION').length;
-              if (passedCount > stats.passedQC) {
-                stats.passedQC = passedCount;
-              }
-            }
+        const res = await fetch('/api/grn/stats');
+        if (res.ok) {
+          const json = await res.json();
+          if (json?.stats && json?.counts) {
+            const payload: GrnStatsAggregateResponse = {
+              stats: json.stats,
+              counts: json.counts,
+            };
+            cachedGrnStatsAgg = { timestamp: Date.now(), data: payload };
+            return payload;
           }
         }
-      } catch {}
-      return stats;
-    } catch (err) {
-      console.warn('[warehouseService] getGrnStatsServer error:', err);
-      return null;
-    }
+      } catch (err) {
+        console.warn('[warehouseService] /api/grn/stats fallback:', err);
+      }
+
+      // Fallback using cached or fetched GRN list only if /api/grn/stats fails
+      try {
+        const allRecords = await warehouseService.getGrnRecords(false, 'all');
+        const stats = warehouseService.calculateStats(allRecords);
+        const isPkg = (r: GrnRecord) => {
+          const t = String(r.materialType || '').toLowerCase().trim();
+          return t === 'packaging' || t === 'pm' || t === 'bk' || t.includes('kemas');
+        };
+        const rawList = allRecords.filter((r) => !isPkg(r));
+        const pkgList = allRecords.filter(isPkg);
+        const payload: GrnStatsAggregateResponse = {
+          stats,
+          counts: {
+            rawCount: rawList.length,
+            packagingCount: pkgList.length,
+            raw: {
+              unreleasedCount: rawList.filter((r) => UNRELEASED_QC_STATUSES.includes(r.qcStatus)).length,
+              releasedCount: rawList.filter((r) => RELEASED_QC_STATUSES.includes(r.qcStatus)).length,
+            },
+            packaging: {
+              unreleasedCount: pkgList.filter((r) => UNRELEASED_QC_STATUSES.includes(r.qcStatus)).length,
+              releasedCount: pkgList.filter((r) => RELEASED_QC_STATUSES.includes(r.qcStatus)).length,
+            },
+          },
+        };
+        cachedGrnStatsAgg = { timestamp: Date.now(), data: payload };
+        return payload;
+      } catch {
+        return null;
+      }
+    })().finally(() => {
+      pendingGrnStatsAggPromise = null;
+    });
+
+    return pendingGrnStatsAggPromise;
   },
 
-  getGrnGroupCounts: async (materialType?: 'raw' | 'packaging'): Promise<{ unreleasedCount: number; releasedCount: number }> => {
-    try {
-      const allRecords = await warehouseService.getGrnRecords(false, 'all');
-      const filtered = materialType
-        ? allRecords.filter((r) => {
-            const normalizedType = String(r.materialType || '').toLowerCase().trim();
-            const isPackaging = normalizedType === 'packaging' || normalizedType === 'pm' || normalizedType === 'bk' || normalizedType.includes('kemas');
-            return materialType === 'packaging' ? isPackaging : !isPackaging;
-          })
-        : allRecords;
-      const unreleasedCount = filtered.filter((r) => UNRELEASED_QC_STATUSES.includes(r.qcStatus)).length;
-      const releasedCount = filtered.filter((r) => RELEASED_QC_STATUSES.includes(r.qcStatus)).length;
-      return { unreleasedCount, releasedCount };
-    } catch {
-      return { unreleasedCount: 0, releasedCount: 0 };
-    }
+  getGrnStatsServer: async (forceRefresh = false): Promise<GrnStats | null> => {
+    const agg = await warehouseService.getGrnStatsAggregate(forceRefresh);
+    return agg?.stats || null;
+  },
+
+  getGrnCategoryCounts: async (forceRefresh = false): Promise<{ rawCount: number; packagingCount: number }> => {
+    const agg = await warehouseService.getGrnStatsAggregate(forceRefresh);
+    return {
+      rawCount: agg?.counts?.rawCount ?? 0,
+      packagingCount: agg?.counts?.packagingCount ?? 0,
+    };
+  },
+
+  getGrnGroupCounts: async (materialType?: 'raw' | 'packaging', forceRefresh = false): Promise<{ unreleasedCount: number; releasedCount: number }> => {
+    const agg = await warehouseService.getGrnStatsAggregate(forceRefresh);
+    if (!agg?.counts) return { unreleasedCount: 0, releasedCount: 0 };
+    if (materialType === 'packaging') return agg.counts.packaging;
+    if (materialType === 'raw') return agg.counts.raw;
+    return {
+      unreleasedCount: agg.counts.raw.unreleasedCount + agg.counts.packaging.unreleasedCount,
+      releasedCount: agg.counts.raw.releasedCount + agg.counts.packaging.releasedCount,
+    };
   },
 
   /**
@@ -1080,9 +1153,30 @@ export const warehouseService = {
       }
     }
 
+    const baseQcPayload =
+      updatedData.qcPayload !== undefined
+        ? updatedData.qcPayload
+        : (matchedItem.qcPayload || remotePayload);
+
+    const resolvedPayload =
+      baseQcPayload && updatedData.qcStatus
+        ? {
+            ...baseQcPayload,
+            status: updatedData.qcStatus,
+            revertReason: sanitizeRevertReason(
+              updatedData.revertReason !== undefined ? updatedData.revertReason : matchedItem.revertReason
+            ),
+            revertedBy: updatedData.revertedBy !== undefined ? updatedData.revertedBy : matchedItem.revertedBy,
+            revertedAt: updatedData.revertedAt !== undefined ? updatedData.revertedAt : matchedItem.revertedAt,
+          }
+        : baseQcPayload;
+
     const updatedRecord: GrnRecord = {
       ...matchedItem,
       ...updatedData,
+      revertReason: sanitizeRevertReason(
+        updatedData.revertReason !== undefined ? updatedData.revertReason : matchedItem.revertReason
+      ),
       currentQuantity: updatedData.currentQuantity !== undefined
         ? Number(updatedData.currentQuantity)
         : (updatedData.qcPayload?.currentQuantity !== undefined
@@ -1090,9 +1184,7 @@ export const warehouseService = {
             : (matchedItem.currentQuantity !== undefined
                 ? Number(matchedItem.currentQuantity)
                 : Number(matchedItem.quantityReceived))),
-      qcPayload: updatedData.qcPayload !== undefined 
-        ? updatedData.qcPayload 
-        : (matchedItem.qcPayload || remotePayload),
+      qcPayload: resolvedPayload,
     };
 
     if (isSupabaseConfigured && supabase) {
@@ -1146,11 +1238,24 @@ export const warehouseService = {
           grn_number: updatedRecord.grnNumber,
           qcStatus: updatedRecord.qcStatus,
           qc_status: updatedRecord.qcStatus,
-          notes: updatedRecord.notes,
+          notes: packGrnNotes(updatedRecord.notes, updatedRecord.qcPayload) || updatedRecord.notes,
+          manufacturer: updatedRecord.manufacturer,
+          distributor: updatedRecord.distributor,
+          batchNumber: updatedRecord.batchNumber,
+          deliveryNoteNumber: updatedRecord.deliveryNoteNumber,
+          poNumber: updatedRecord.poNumber,
+          quantityReceived: updatedRecord.quantityReceived,
+          unit: updatedRecord.unit,
+          containerCount: updatedRecord.containerCount,
+          containerType: updatedRecord.containerType,
+          receivedDate: updatedRecord.receivedDate,
+          expiryDate: updatedRecord.expiryDate,
+          storageLocation: updatedRecord.storageLocation,
+          storageConditions: updatedRecord.storageConditions,
           currentQuantity: updatedRecord.currentQuantity,
           current_quantity: updatedRecord.currentQuantity,
-          revertReason: updatedRecord.revertReason || null,
-          revert_reason: updatedRecord.revertReason || null,
+          revertReason: sanitizeRevertReason(updatedRecord.revertReason) || null,
+          revert_reason: sanitizeRevertReason(updatedRecord.revertReason) || null,
           revertedBy: updatedRecord.revertedBy || null,
           reverted_by: updatedRecord.revertedBy || null,
           revertedAt: updatedRecord.revertedAt || null,

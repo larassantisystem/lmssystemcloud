@@ -278,28 +278,42 @@ export const materialService = {
     return inMemoryRawMaterials.find((m) => m.id === id) || null;
   },
 
-  searchMaterials: async (term: string, limit = 20): Promise<Array<{ id: string; code: string; name: string; chemicalName: string }>> => {
+  searchMaterials: async (term: string, limit = 25): Promise<Array<{ id: string; code: string; name: string; chemicalName: string; manufacturer?: string; category?: string; storageConditions?: string }>> => {
     if (isSupabaseConfigured && supabase) {
       try {
         let query = supabase
           .from('raw_materials')
-          .select('id, code, name, chemical_name')
+          .select('id, code, name, chemical_name, manufacturer, category, categories, storage_conditions')
           .order('code', { ascending: true })
           .limit(limit);
 
         if (term && term.trim()) {
           const s = term.trim();
-          query = query.or(`name.ilike.%${s}%,code.ilike.%${s}%,chemical_name.ilike.%${s}%`);
+          query = query.or(`name.ilike.%${s}%,code.ilike.%${s}%,chemical_name.ilike.%${s}%,manufacturer.ilike.%${s}%`);
         }
 
         const { data, error } = await query;
         if (!error && data) {
-          return data.map((d: any) => ({
-            id: d.id,
-            code: d.code,
-            name: d.name,
-            chemicalName: d.chemical_name || '',
-          }));
+          return data.map((d: any) => {
+            let cat = d.category || 'Bahan Baku';
+            if (typeof d.categories === 'string' && d.categories.trim().startsWith('[')) {
+              try {
+                const arr = JSON.parse(d.categories);
+                if (Array.isArray(arr) && arr.length > 0) cat = arr[0];
+              } catch {}
+            } else if (Array.isArray(d.categories) && d.categories.length > 0) {
+              cat = d.categories[0];
+            }
+            return {
+              id: d.id,
+              code: d.code,
+              name: d.name,
+              chemicalName: d.chemical_name || '',
+              manufacturer: d.manufacturer || '-',
+              category: cat,
+              storageConditions: d.storage_conditions || '',
+            };
+          });
         }
       } catch (err) {
         console.warn('[materialService] search error:', err);
@@ -308,7 +322,15 @@ export const materialService = {
     return inMemoryRawMaterials
       .filter((m) => !term || m.name.toLowerCase().includes(term.toLowerCase()) || m.code.toLowerCase().includes(term.toLowerCase()))
       .slice(0, limit)
-      .map((m) => ({ id: m.id, code: m.code, name: m.name, chemicalName: m.chemicalName }));
+      .map((m) => ({
+        id: m.id,
+        code: m.code,
+        name: m.name,
+        chemicalName: m.chemicalName,
+        manufacturer: m.manufacturer,
+        category: m.categories?.[0] || m.category,
+        storageConditions: m.storageConditions,
+      }));
   },
 
   getMaterials: async (forceRefresh = false): Promise<RawMaterial[]> => {

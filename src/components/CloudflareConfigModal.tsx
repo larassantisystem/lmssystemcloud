@@ -69,7 +69,7 @@ export const CloudflareConfigModal: React.FC<CloudflareConfigModalProps> = ({
   const fetchStatus = async () => {
     setLoadingStatus(true);
     try {
-      const res = await fetch('/api/cloudflare/status');
+      const res = await fetch('/api/cloudflare/status?includeCounts=1');
       if (res.ok) {
         const data: CloudflareStatusData = await res.json();
         setStatus(data);

@@ -17,6 +17,7 @@ import { UserProfile } from '../../types';
 import { soundService } from '../../core/utils/soundService';
 import { toggleContainerSampled } from './utils/samplingUtils';
 import { syncQcReportToSupabase, syncQcReportToD1, packGrnNotes, unpackGrnNotes } from '../../core/utils/qcStorageSync';
+import { sanitizeRevertReason, validateRevertReason } from './utils/revertReasonUtils';
 
 const QC_REPORTS_STORAGE_KEY = 'lsm_qc_reports_v2';
 const QC_NOTIFICATIONS_STORAGE_KEY = 'lsm_qc_notifications_v2';
@@ -113,6 +114,9 @@ if (typeof window !== 'undefined') {
     lastReportsFetchTime = 0;
     memoryReports = [];
   });
+  window.addEventListener('warehouse_grn_updated', () => {
+    lastReportsFetchTime = 0;
+  });
 }
 
 export const qualityService = {
@@ -201,6 +205,9 @@ export const qualityService = {
               qmNotes: d1Row.qm_notes || '',
               qmDeviationNumber: d1Row.qm_deviation_number || '',
               qmSignature: d1QmSig,
+              revertReason: sanitizeRevertReason(d1Row.revert_reason),
+              revertedBy: d1Row.reverted_by || undefined,
+              revertedAt: d1Row.reverted_at || undefined,
               actualSampleSize: d1Row.actual_sample_size !== null ? Number(d1Row.actual_sample_size) : undefined,
               actualSampleUnit: d1Row.actual_sample_unit || undefined,
               sampledContainers: d1Row.sampled_containers || undefined,
@@ -221,6 +228,11 @@ export const qualityService = {
             if (d1Row.qm_notes !== undefined) report.qmNotes = d1Row.qm_notes;
             if (d1Row.qm_deviation_number !== undefined) report.qmDeviationNumber = d1Row.qm_deviation_number;
             if (d1QmSig) report.qmSignature = d1QmSig;
+            const d1Revert = sanitizeRevertReason(d1Row.revert_reason);
+            if (d1Revert) report.revertReason = d1Revert;
+            else report.revertReason = sanitizeRevertReason(report.revertReason);
+            if (d1Row.reverted_by) report.revertedBy = d1Row.reverted_by;
+            if (d1Row.reverted_at) report.revertedAt = d1Row.reverted_at;
             if (d1Row.lot_internal_number) {
               report.lotInternalNumber = d1Row.lot_internal_number;
               report.reportNumber = d1Row.lot_internal_number;
@@ -276,6 +288,21 @@ export const qualityService = {
             }
             if (fullGrn.qcPayload.status && report.status === 'QUARANTINE') {
               report.status = fullGrn.qcPayload.status;
+            }
+            const grnRevert = sanitizeRevertReason(fullGrn.revertReason || fullGrn.qcPayload.revertReason);
+            if (grnRevert && !sanitizeRevertReason(report.revertReason)) {
+              report.revertReason = grnRevert;
+            }
+            if (!report.revertedBy && (fullGrn.revertedBy || fullGrn.qcPayload.revertedBy)) {
+              report.revertedBy = fullGrn.revertedBy || fullGrn.qcPayload.revertedBy;
+            }
+            if (!report.revertedAt && (fullGrn.revertedAt || fullGrn.qcPayload.revertedAt)) {
+              report.revertedAt = fullGrn.revertedAt || fullGrn.qcPayload.revertedAt;
+            }
+            if (!report.qmRevertToLabReason && sanitizeRevertReason(fullGrn.qcPayload.qmRevertToLabReason)) {
+              report.qmRevertToLabReason = sanitizeRevertReason(fullGrn.qcPayload.qmRevertToLabReason);
+              report.qmRevertToLabBy = fullGrn.qcPayload.qmRevertToLabBy;
+              report.qmRevertToLabAt = fullGrn.qcPayload.qmRevertToLabAt;
             }
           }
         }
@@ -569,6 +596,12 @@ export const qualityService = {
         let qmSignature: any = undefined;
         let aiAssessment: any = undefined;
         let retestDate: string | undefined = undefined;
+        let revertReason: string | undefined = undefined;
+        let revertedBy: string | undefined = undefined;
+        let revertedAt: string | undefined = undefined;
+        let qmRevertToLabReason: string | undefined = undefined;
+        let qmRevertToLabBy: string | undefined = undefined;
+        let qmRevertToLabAt: string | undefined = undefined;
 
         // Restore from physical D1 table if available, or fallback to remote QC payload
         if (matchedD1) {
@@ -581,6 +614,12 @@ export const qualityService = {
           if (d1QmSig) qmSignature = d1QmSig;
           if (d1AiAssessment) aiAssessment = d1AiAssessment;
           if (matchedD1.retest_date) retestDate = matchedD1.retest_date;
+          revertReason = sanitizeRevertReason(matchedD1.revert_reason || grn.revertReason || grn.qcPayload?.revertReason);
+          revertedBy = matchedD1.reverted_by || grn.revertedBy || grn.qcPayload?.revertedBy || undefined;
+          revertedAt = matchedD1.reverted_at || grn.revertedAt || grn.qcPayload?.revertedAt || undefined;
+          qmRevertToLabReason = sanitizeRevertReason(grn.qcPayload?.qmRevertToLabReason);
+          qmRevertToLabBy = grn.qcPayload?.qmRevertToLabBy || undefined;
+          qmRevertToLabAt = grn.qcPayload?.qmRevertToLabAt || undefined;
         } else if (grn.qcPayload) {
           staffDecision = grn.qcPayload.staffDecision;
           staffNotes = grn.qcPayload.staffNotes || '';
@@ -591,6 +630,16 @@ export const qualityService = {
           qmSignature = grn.qcPayload.qmSignature;
           aiAssessment = grn.qcPayload.aiAssessment;
           retestDate = grn.qcPayload.retestDate;
+          revertReason = sanitizeRevertReason(grn.revertReason || grn.qcPayload.revertReason);
+          revertedBy = grn.revertedBy || grn.qcPayload.revertedBy || undefined;
+          revertedAt = grn.revertedAt || grn.qcPayload.revertedAt || undefined;
+          qmRevertToLabReason = sanitizeRevertReason(grn.qcPayload.qmRevertToLabReason);
+          qmRevertToLabBy = grn.qcPayload.qmRevertToLabBy || undefined;
+          qmRevertToLabAt = grn.qcPayload.qmRevertToLabAt || undefined;
+        } else {
+          revertReason = sanitizeRevertReason(grn.revertReason);
+          revertedBy = grn.revertedBy || undefined;
+          revertedAt = grn.revertedAt || undefined;
         }
 
         if (effectiveParamTemplates.length > 0) {
@@ -675,6 +724,12 @@ export const qualityService = {
           qmSignature,
           aiAssessment,
           retestDate,
+          revertReason,
+          revertedBy,
+          revertedAt,
+          qmRevertToLabReason,
+          qmRevertToLabBy,
+          qmRevertToLabAt,
           sampledContainers: grn.sampledContainers || grn.qcPayload?.sampledContainers || undefined,
           sampledBy: grn.sampledBy || grn.qcPayload?.sampledBy || undefined,
           samplingDateTime: grn.samplingDateTime || grn.qcPayload?.samplingDateTime || undefined,
@@ -757,9 +812,50 @@ export const qualityService = {
             existingReport.reportNumber = matchedD1.lot_internal_number;
             needsUpdate = true;
           }
+          const d1RevertReason = sanitizeRevertReason(matchedD1.revert_reason);
+          if (d1RevertReason && sanitizeRevertReason(existingReport.revertReason) !== d1RevertReason) {
+            existingReport.revertReason = d1RevertReason;
+            needsUpdate = true;
+          } else {
+            const sanitizedExisting = sanitizeRevertReason(existingReport.revertReason);
+            if (existingReport.revertReason !== sanitizedExisting) {
+              existingReport.revertReason = sanitizedExisting;
+              needsUpdate = true;
+            }
+          }
+          if (matchedD1.reverted_by && existingReport.revertedBy !== matchedD1.reverted_by) {
+            existingReport.revertedBy = matchedD1.reverted_by;
+            needsUpdate = true;
+          }
+          if (matchedD1.reverted_at && existingReport.revertedAt !== matchedD1.reverted_at) {
+            existingReport.revertedAt = matchedD1.reverted_at;
+            needsUpdate = true;
+          }
           if (d1Params && d1Params.length > 0) {
             existingReport.parameters = d1Params;
           }
+        }
+
+        // Hydrate revert metadata from GRN / qcPayload when missing in memory
+        const grnRevertReason = sanitizeRevertReason(grn.revertReason || grn.qcPayload?.revertReason);
+        if (grnRevertReason && !sanitizeRevertReason(existingReport.revertReason)) {
+          existingReport.revertReason = grnRevertReason;
+          needsUpdate = true;
+          if (!matchedD1 || !sanitizeRevertReason(matchedD1.revert_reason)) needsD1Sync = true;
+        }
+        if (!existingReport.revertedBy && (grn.revertedBy || grn.qcPayload?.revertedBy)) {
+          existingReport.revertedBy = grn.revertedBy || grn.qcPayload?.revertedBy;
+          needsUpdate = true;
+        }
+        if (!existingReport.revertedAt && (grn.revertedAt || grn.qcPayload?.revertedAt)) {
+          existingReport.revertedAt = grn.revertedAt || grn.qcPayload?.revertedAt;
+          needsUpdate = true;
+        }
+        if (!existingReport.qmRevertToLabReason && sanitizeRevertReason(grn.qcPayload?.qmRevertToLabReason)) {
+          existingReport.qmRevertToLabReason = sanitizeRevertReason(grn.qcPayload?.qmRevertToLabReason);
+          existingReport.qmRevertToLabBy = grn.qcPayload?.qmRevertToLabBy;
+          existingReport.qmRevertToLabAt = grn.qcPayload?.qmRevertToLabAt;
+          needsUpdate = true;
         }
 
         // Merge remote QC payload if available (only mark D1 sync if D1 actually lacks or differs from payload)
@@ -1087,6 +1183,9 @@ export const qualityService = {
           qmNotes: row.qm_notes || '',
           qmDeviationNumber: row.qm_deviation_number || '',
           qmSignature: qSig,
+          revertReason: sanitizeRevertReason(row.revert_reason),
+          revertedBy: row.reverted_by || undefined,
+          revertedAt: row.reverted_at || undefined,
           actualSampleSize: row.actual_sample_size !== null ? Number(row.actual_sample_size) : undefined,
           actualSampleUnit: row.actual_sample_unit || undefined,
           sampledContainers: row.sampled_containers || undefined,
@@ -1188,9 +1287,14 @@ export const qualityService = {
       throw new Error(verifyRes.error || 'Kata sandi tidak valid. Otorisasi pembatalan / revert ditolak.');
     }
 
-    if (!reason || reason.trim().length < 5) {
-      throw new Error('Alasan pembatalan / revert wajib diisi dengan jelas (minimal 5 karakter).');
+    const reasonCheck = validateRevertReason(
+      reason,
+      destination === 'warehouse' ? 'Alasan pengembalian ke Gudang' : 'Alasan pembatalan release'
+    );
+    if (!reasonCheck.valid) {
+      throw new Error(reasonCheck.error || 'Alasan pembatalan / revert wajib diisi dengan jelas (minimal 5 karakter).');
     }
+    const cleanReason = reasonCheck.cleaned;
 
     let reports = await qualityService.getReports();
     let report = findMatchingQcReport(reports, reportId);
@@ -1215,7 +1319,7 @@ export const qualityService = {
 
     if (destination === 'warehouse') {
       report.status = 'REVERTED_TO_WAREHOUSE';
-      report.revertReason = reason.trim();
+      report.revertReason = cleanReason;
       report.revertedBy = `${user.name} (${user.role.toUpperCase()})`;
       report.revertedAt = now;
       report.updatedAt = now;
@@ -1223,9 +1327,9 @@ export const qualityService = {
       // Sync to warehouse
       await qualityService.syncGrnStatus(report.grnId, 'REVERTED_TO_WAREHOUSE', {
         notes: isFromRelease
-          ? `Pembatalan Rilis ke Gudang oleh ${user.name}: "${reason.trim()}"`
-          : reason.trim(),
-        revertReason: reason.trim(),
+          ? `Pembatalan Rilis ke Gudang oleh ${user.name}: "${cleanReason}"`
+          : cleanReason,
+        revertReason: cleanReason,
         revertedBy: `${user.name} (${user.role.toUpperCase()})`,
         revertedAt: report.revertedAt,
       });
@@ -1233,7 +1337,7 @@ export const qualityService = {
       // Broadcast warning notification to Warehouse & Quality
       await qualityService.createNotification({
         title: isFromRelease ? 'Rilis Dibatalkan (Dikembalikan ke Gudang)' : 'Penerimaan Direvert oleh QC',
-        message: `Bahan ${report.materialName} (${report.grnNumber}) ${isFromRelease ? 'dibatalkan rilisnya dan ' : ''}dikembalikan ke Gudang oleh ${user.name}. Alasan: "${reason.trim()}". Gudang dapat melakukan koreksi data.`,
+        message: `Bahan ${report.materialName} (${report.grnNumber}) ${isFromRelease ? 'dibatalkan rilisnya dan ' : ''}dikembalikan ke Gudang oleh ${user.name}. Alasan: "${cleanReason}". Gudang dapat melakukan koreksi data.`,
         type: 'WARNING',
         targetDepartments: ['warehouse', 'quality'],
         targetRoles: ['staff', 'supervisor', 'manager'],
@@ -1243,7 +1347,7 @@ export const qualityService = {
     } else {
       // destination === 'analyst' (Ke Analisa)
       report.status = 'QUALITY_CONTROL_PROCESS';
-      report.qmRevertToLabReason = reason.trim();
+      report.qmRevertToLabReason = cleanReason;
       report.qmRevertToLabBy = `${user.name} (${user.role.toUpperCase()})`;
       report.qmRevertToLabAt = now;
       report.updatedAt = now;
@@ -1255,14 +1359,14 @@ export const qualityService = {
       // Sync to warehouse
       await qualityService.syncGrnStatus(report.grnId, 'QUALITY_CONTROL_PROCESS', {
         notes: isFromRelease
-          ? `Pembatalan Rilis ke Analisa Lab QC oleh ${user.name}: "${reason.trim()}"`
-          : `Dikembalikan ke Proses Analisa Lab oleh ${user.name}: "${reason.trim()}"`,
+          ? `Pembatalan Rilis ke Analisa Lab QC oleh ${user.name}: "${cleanReason}"`
+          : `Dikembalikan ke Proses Analisa Lab oleh ${user.name}: "${cleanReason}"`,
       });
 
       // Broadcast notification to Quality Department
       await qualityService.createNotification({
         title: isFromRelease ? 'Rilis Dibatalkan (Dikembalikan ke Uji Lab)' : 'Dikembalikan ke Proses Analisa Lab',
-        message: `Bahan ${report.materialName} (${report.grnNumber}) ${isFromRelease ? 'dibatalkan rilisnya dan ' : ''}dikembalikan ke meja Analis QC oleh ${user.name} untuk pengujian/koreksi hasil analisa. Catatan: "${reason.trim()}".`,
+        message: `Bahan ${report.materialName} (${report.grnNumber}) ${isFromRelease ? 'dibatalkan rilisnya dan ' : ''}dikembalikan ke meja Analis QC oleh ${user.name} untuk pengujian/koreksi hasil analisa. Catatan: "${cleanReason}".`,
         type: 'WARNING',
         targetDepartments: ['quality'],
         targetRoles: ['staff', 'supervisor', 'admin', 'manager'],
@@ -1321,9 +1425,11 @@ export const qualityService = {
       throw new Error(verifyRes.error || 'Kata sandi tidak valid. Otorisasi pengembalian ke uji lab ditolak.');
     }
 
-    if (!revisionInstruction || revisionInstruction.trim().length < 5) {
-      throw new Error('Instruksi/alasan revisi uji lab wajib diisi dengan jelas (minimal 5 karakter).');
+    const instructionCheck = validateRevertReason(revisionInstruction, 'Instruksi/alasan revisi uji lab');
+    if (!instructionCheck.valid) {
+      throw new Error(instructionCheck.error || 'Instruksi/alasan revisi uji lab wajib diisi dengan jelas (minimal 5 karakter).');
     }
+    const cleanInstruction = instructionCheck.cleaned;
 
     let reports = await qualityService.getReports();
     let report = findMatchingQcReport(reports, reportId);
@@ -1340,14 +1446,14 @@ export const qualityService = {
     const now = new Date().toISOString();
 
     report.status = 'QUALITY_CONTROL_PROCESS';
-    report.qmRevertToLabReason = revisionInstruction.trim();
+    report.qmRevertToLabReason = cleanInstruction;
     report.qmRevertToLabBy = `${qmUser.name} (Quality Manager)`;
     report.qmRevertToLabAt = now;
     report.updatedAt = now;
 
     // Sync to warehouse
     await qualityService.syncGrnStatus(report.grnId, 'QUALITY_CONTROL_PROCESS', {
-      notes: `Revisi Uji Lab dari QM (${qmUser.name}): "${revisionInstruction.trim()}"`,
+      notes: `Revisi Uji Lab dari QM (${qmUser.name}): "${cleanInstruction}"`,
     });
     await syncQcReportToSupabase(report);
 
@@ -1358,7 +1464,7 @@ export const qualityService = {
     // Broadcast notification to Quality Department
     await qualityService.createNotification({
       title: 'Laporan Dikembalikan ke Uji Lab oleh QM',
-      message: `Laporan Lot ${report.lotInternalNumber || report.grnNumber} (${report.materialName}) dikembalikan ke Uji Lab oleh QM (${qmUser.name}). Catatan revisi: "${revisionInstruction.trim()}".`,
+      message: `Laporan Lot ${report.lotInternalNumber || report.grnNumber} (${report.materialName}) dikembalikan ke Uji Lab oleh QM (${qmUser.name}). Catatan revisi: "${cleanInstruction}".`,
       type: 'WARNING',
       targetDepartments: ['quality'],
       targetRoles: ['staff', 'supervisor', 'admin'],
@@ -1931,7 +2037,7 @@ export const qualityService = {
         } else if (opts.notes) {
           target.notes = opts.notes;
         }
-        if (opts.revertReason !== undefined) target.revertReason = opts.revertReason;
+        if (opts.revertReason !== undefined) target.revertReason = sanitizeRevertReason(opts.revertReason);
         if (opts.revertedBy !== undefined) target.revertedBy = opts.revertedBy;
         if (opts.revertedAt !== undefined) target.revertedAt = opts.revertedAt;
         if (opts.actualSampleSize !== undefined) target.actualSampleSize = opts.actualSampleSize;
@@ -1940,18 +2046,26 @@ export const qualityService = {
         if (opts.sampledBy !== undefined) target.sampledBy = opts.sampledBy;
         if (opts.samplingDateTime !== undefined) target.samplingDateTime = opts.samplingDateTime;
 
-        const isOfficialRelease = newStatus === 'PASSED' || newStatus === 'RELEASED' || newStatus === 'PASSED_WITH_DEVIATION' || newStatus === 'RELEASE_DEVIATION';
-        const finalRevertReason = isOfficialRelease ? undefined : (opts.revertReason !== undefined ? opts.revertReason : target.revertReason);
-        const finalRevertedBy = isOfficialRelease ? undefined : (opts.revertedBy !== undefined ? opts.revertedBy : target.revertedBy);
-        const finalRevertedAt = isOfficialRelease ? undefined : (opts.revertedAt !== undefined ? opts.revertedAt : target.revertedAt);
+        // Preserve historical revert notes on GRN record across subsequent QC/release transitions
+        const finalRevertReason = sanitizeRevertReason(opts.revertReason !== undefined ? opts.revertReason : target.revertReason);
+        const finalRevertedBy = opts.revertedBy !== undefined ? opts.revertedBy : target.revertedBy;
+        const finalRevertedAt = opts.revertedAt !== undefined ? opts.revertedAt : target.revertedAt;
 
-        if (isOfficialRelease) {
-          target.revertReason = undefined;
-          target.revertedBy = undefined;
-          target.revertedAt = undefined;
+        if (target.qcPayload) {
+          target.qcPayload = {
+            ...target.qcPayload,
+            revertReason: finalRevertReason,
+            revertedBy: finalRevertedBy,
+            revertedAt: finalRevertedAt,
+            qmRevertToLabReason: matchingReport?.qmRevertToLabReason,
+            qmRevertToLabBy: matchingReport?.qmRevertToLabBy,
+            qmRevertToLabAt: matchingReport?.qmRevertToLabAt,
+          };
+          const { userNotes } = unpackGrnNotes(opts.notes || target.notes);
+          target.notes = packGrnNotes(userNotes, target.qcPayload);
         }
 
-        // Synchronize directly with Supabase via warehouseService
+        // Synchronize directly with Supabase & D1 via warehouseService
         await warehouseService.updateGrnRecord(target.id, {
           qcStatus: newStatus as any,
           notes: opts.notes || target.notes,

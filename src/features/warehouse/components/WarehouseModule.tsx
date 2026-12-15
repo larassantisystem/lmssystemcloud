@@ -68,30 +68,21 @@ export const WarehouseModule: React.FC<WarehouseModuleProps> = ({
     if (activeSubTab) setCurrentTab(activeSubTab);
   }, [activeSubTab]);
 
-  const [allGrnRecordsForStats, setAllGrnRecordsForStats] = useState<GrnRecord[]>([]);
+  const [grnRefreshKey, setGrnRefreshKey] = useState(0);
 
-  const loadData = async () => {
-    // 1. Fetch exact aggregate stats and all records for accurate stats
-    warehouseService.getGrnStatsServer()
+  const loadData = async (forceStatsRefresh = false) => {
+    setIsLoadingGrn(true);
+    // 1. Fetch exact SQL GROUP BY aggregate stats (zero row payload)
+    warehouseService.getGrnStatsServer(forceStatsRefresh)
       .then((st) => {
         if (st) setServerStats(st);
       })
-      .catch((err) => console.warn('[WarehouseModule] getGrnStatsServer fallback:', err));
-
-    // 1. Fetch exact aggregate stats and all records for accurate stats & full tab filtering
-    warehouseService.getGrnRecords(false, 'all')
-      .then((all) => {
-        if (all && all.length > 0) {
-          setAllGrnRecordsForStats(all);
-          setGrnRecords(all);
-        }
-      })
-      .catch(() => {})
+      .catch((err) => console.warn('[WarehouseModule] getGrnStatsServer fallback:', err))
       .finally(() => {
         setIsLoadingGrn(false);
       });
 
-    // 3. Fetch lightweight COUNT(*) only (full catalogs lazy-loaded only when user opens GRN entry modal)
+    // 2. Fetch lightweight cached COUNT(*) only for master catalog badges
     Promise.all([
       materialService.getMaterialsCount().catch(() => rawMaterials.length),
       packagingService.getPackagingMaterialsCount().catch(() => packagingMaterials.length),
@@ -106,42 +97,22 @@ export const WarehouseModule: React.FC<WarehouseModuleProps> = ({
   };
 
   const handleOpenGrnModal = () => {
+    // MaterialSearchDropdown queries server-side (LIMIT 25) on-demand without downloading 2,600+ rows
     setIsModalOpen(true);
-    if (rawMaterials.length === 0 || packagingMaterials.length === 0) {
-      setIsLoadingMaster(true);
-      Promise.all([
-        rawMaterials.length === 0 ? materialService.getMaterials() : Promise.resolve(rawMaterials),
-        packagingMaterials.length === 0 ? packagingService.getPackagingMaterials() : Promise.resolve(packagingMaterials),
-      ])
-        .then(([rms, pms]) => {
-          if (rms && rms.length > 0) {
-            setRawMaterials(rms);
-            setRawMasterCount(rms.length);
-          }
-          if (pms && pms.length > 0) {
-            setPackagingMaterials(pms);
-            setPackagingMasterCount(pms.length);
-          }
-        })
-        .catch((err) => {
-          console.warn('[WarehouseModule] Master materials lazy fetch notice:', err);
-        })
-        .finally(() => {
-          setIsLoadingMaster(false);
-        });
-    }
   };
 
   useEffect(() => {
     loadData();
   }, []);
 
-  const stats: GrnStats = serverStats || warehouseService.calculateStats(allGrnRecordsForStats.length > 0 ? allGrnRecordsForStats : grnRecords);
+  const stats: GrnStats = serverStats || warehouseService.calculateStats(grnRecords);
 
   const handleSaveGrn = async (recordData: Omit<GrnRecord, 'id' | 'createdAt'> & { grnNumber?: string }) => {
     const saved = await warehouseService.saveGrnRecord(recordData);
     setGrnRecords((prev) => [saved, ...prev]);
-    warehouseService.getGrnStatsServer().then((st) => st && setServerStats(st)).catch(() => {});
+    warehouseService.invalidateCache();
+    setGrnRefreshKey((k) => k + 1);
+    warehouseService.getGrnStatsServer(true).then((st) => st && setServerStats(st)).catch(() => {});
     // Synchronize stock lots
     await stockService.getStockLots();
     // Auto-upload official GRN PDF report to Google Drive (non-blocking)
@@ -151,15 +122,23 @@ export const WarehouseModule: React.FC<WarehouseModuleProps> = ({
   };
 
   const handleUpdateGrn = async (id: string, updatedData: Partial<GrnRecord>) => {
-    const prevRecord = grnRecords.find((r) => r.id === id);
+    let prevRecord = grnRecords.find((r) => r.id === id) || warehouseService.getLocalRecords().find((r) => r.id === id);
+    if (!prevRecord) {
+      prevRecord = (await warehouseService.getGrnDetail(id)) || undefined;
+    }
     const wasReverted = prevRecord?.qcStatus === 'REVERTED_TO_WAREHOUSE';
 
     const updated = await warehouseService.updateGrnRecord(id, updatedData);
     setGrnRecords((prev) => prev.map((r) => (r.id === id ? updated : r)));
+    warehouseService.invalidateCache();
+    setGrnRefreshKey((k) => k + 1);
+    warehouseService.getGrnStatsServer(true).then((st) => st && setServerStats(st)).catch(() => {});
     await stockService.getStockLots();
 
-    // If this was a correction of a reverted GRN, notify QC team
+    // If this was a correction of a reverted GRN, sync QC report status back to QUARANTINE and notify QC team
     if (wasReverted && updated.qcStatus === 'QUARANTINE') {
+      qualityService.invalidateCache();
+      void qualityService.getReports(true);
       await qualityService.createNotification({
         title: 'GRN Selesai Diperbaiki Gudang',
         message: `Data penerimaan untuk bahan ${updated.materialName} (${updated.grnNumber}) telah diperbaiki oleh Gudang dan dikembalikan ke status Karantina untuk diproses QC.`,
@@ -176,6 +155,9 @@ export const WarehouseModule: React.FC<WarehouseModuleProps> = ({
     await warehouseService.deleteGrnRecord(id);
     await qualityService.deleteReportByGrnId(id);
     setGrnRecords((prev) => prev.filter((r) => r.id !== id));
+    warehouseService.invalidateCache();
+    setGrnRefreshKey((k) => k + 1);
+    warehouseService.getGrnStatsServer(true).then((st) => st && setServerStats(st)).catch(() => {});
     await stockService.getStockLots();
   };
 
@@ -211,7 +193,11 @@ export const WarehouseModule: React.FC<WarehouseModuleProps> = ({
           {/* Action Buttons */}
           <div className="flex items-center gap-2.5">
             <button
-              onClick={loadData}
+              onClick={() => {
+                warehouseService.invalidateCache();
+                setGrnRefreshKey((k) => k + 1);
+                loadData(true);
+              }}
               title="Muat ulang data"
               className="p-2.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-500 hover:text-slate-900 transition-colors cursor-pointer"
             >
@@ -295,6 +281,7 @@ export const WarehouseModule: React.FC<WarehouseModuleProps> = ({
       {currentTab === 'inbound' && (
         <GrnTable
           records={grnRecords}
+          refreshKey={grnRefreshKey}
           onDeleteRecord={handleDeleteGrn}
           onUpdateRecord={handleUpdateGrn}
           onPrintLabel={(rec) => setQuarantineRecordToPrint(rec)}

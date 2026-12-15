@@ -1,7 +1,9 @@
 import React, { useState, useMemo, useRef, useEffect } from 'react';
-import { Search, CheckCircle2, ChevronDown, X, AlertCircle } from 'lucide-react';
+import { Search, CheckCircle2, ChevronDown, X, AlertCircle, Loader2 } from 'lucide-react';
 import { RawMaterial, PackagingMaterial } from '../../../types';
 import { GrnMaterialType } from '../types/grnTypes';
+import { materialService } from '../../rnd/materials/materialService';
+import { packagingService } from '../../rnd/materials/packagingService';
 
 interface MaterialOption {
   id: string;
@@ -32,10 +34,108 @@ export const MaterialSearchDropdown: React.FC<MaterialSearchDropdownProps> = ({
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [isOpen, setIsOpen] = useState(true);
+  const [serverOptions, setServerOptions] = useState<MaterialOption[]>([]);
+  const [isSearchingServer, setIsSearchingServer] = useState(false);
+  const [selectedDetailOption, setSelectedDetailOption] = useState<MaterialOption | null>(null);
   const wrapperRef = useRef<HTMLDivElement>(null);
 
-  // Normalize material data into standardized options
-  const options: MaterialOption[] = useMemo(() => {
+  const hasLocalCatalog = type === 'raw' ? rawMaterials.length > 0 : packagingMaterials.length > 0;
+
+  // Lightweight server-side search (LIMIT 25) whenever local catalog is not preloaded
+  useEffect(() => {
+    if (hasLocalCatalog) return;
+    let isCancelled = false;
+    setIsSearchingServer(true);
+
+    const timer = setTimeout(async () => {
+      try {
+        if (type === 'raw') {
+          const rows = await materialService.searchMaterials(searchQuery, 25);
+          if (!isCancelled) {
+            setServerOptions(
+              rows.map((rm) => ({
+                id: rm.id,
+                code: rm.code,
+                name: rm.name,
+                chemicalName: rm.chemicalName,
+                manufacturer: rm.manufacturer || '-',
+                category: rm.category || 'Bahan Baku',
+                unit: 'kg',
+                storageConditions: rm.storageConditions || '-',
+                qcParametersCount: 0,
+              }))
+            );
+          }
+        } else {
+          const rows = await packagingService.searchPackagingMaterials(searchQuery, 25);
+          if (!isCancelled) {
+            setServerOptions(
+              rows.map((pm) => ({
+                id: pm.id,
+                code: pm.code,
+                name: pm.name,
+                chemicalName: '',
+                manufacturer: pm.supplier || pm.manufacturer || '-',
+                category: pm.type === 'primary' ? 'Primer' : pm.type === 'secondary' ? 'Sekunder' : 'Tersier',
+                unit: pm.unit || 'Pcs',
+                storageConditions: pm.storageConditions || '-',
+                qcParametersCount: 0,
+              }))
+            );
+          }
+        }
+      } catch (err) {
+        console.warn('[MaterialSearchDropdown] server search notice:', err);
+      } finally {
+        if (!isCancelled) setIsSearchingServer(false);
+      }
+    }, 220);
+
+    return () => {
+      isCancelled = true;
+      clearTimeout(timer);
+    };
+  }, [type, searchQuery, hasLocalCatalog]);
+
+  const handleSelectOption = async (item: MaterialOption) => {
+    onSelect(item);
+    if (!hasLocalCatalog && item.id) {
+      try {
+        if (type === 'raw') {
+          const full = await materialService.getMaterialById(item.id);
+          if (full) {
+            const enriched: MaterialOption = {
+              ...item,
+              manufacturer: full.manufacturer || item.manufacturer,
+              storageConditions: full.storageConditions || item.storageConditions,
+              qcParametersCount: full.qcParameters?.length || 0,
+            };
+            setSelectedDetailOption(enriched);
+            onSelect(enriched);
+          }
+        } else {
+          const full = await packagingService.getPackagingMaterialDetail(item.id);
+          if (full) {
+            const enriched: MaterialOption = {
+              ...item,
+              manufacturer: full.supplier || full.manufacturer || item.manufacturer,
+              unit: full.unit || item.unit,
+              storageConditions: full.storageConditions || item.storageConditions,
+              qcParametersCount: full.qcParameters?.length || 0,
+            };
+            setSelectedDetailOption(enriched);
+            onSelect(enriched);
+          }
+        }
+      } catch {
+        // Keep baseline selection
+      }
+    }
+  };
+
+  // Normalize local material data into standardized options
+  const localOptions: MaterialOption[] = useMemo(() => {
+    if (!hasLocalCatalog) return [];
     if (type === 'raw') {
       return rawMaterials.map((rm) => ({
         id: rm.id,
@@ -61,22 +161,25 @@ export const MaterialSearchDropdown: React.FC<MaterialSearchDropdownProps> = ({
         qcParametersCount: pm.qcParameters?.length || 0,
       }));
     }
-  }, [type, rawMaterials, packagingMaterials]);
+  }, [type, rawMaterials, packagingMaterials, hasLocalCatalog]);
 
   // Filter options based on query
   const filteredOptions = useMemo(() => {
-    if (!searchQuery.trim()) return options;
+    if (!hasLocalCatalog) {
+      return serverOptions.map((opt) =>
+        selectedDetailOption && selectedDetailOption.code === opt.code ? selectedDetailOption : opt
+      );
+    }
+    if (!searchQuery.trim()) return localOptions;
     const q = searchQuery.toLowerCase();
-    return options.filter(
+    return localOptions.filter(
       (opt) =>
         opt.name.toLowerCase().includes(q) ||
         opt.code.toLowerCase().includes(q) ||
         opt.manufacturer.toLowerCase().includes(q) ||
         (opt.chemicalName && opt.chemicalName.toLowerCase().includes(q))
     );
-  }, [options, searchQuery]);
-
-  const selectedItem = options.find((opt) => opt.code === selectedCode);
+  }, [hasLocalCatalog, localOptions, serverOptions, selectedDetailOption, searchQuery]);
 
   return (
     <div ref={wrapperRef} className="space-y-2">
@@ -98,7 +201,9 @@ export const MaterialSearchDropdown: React.FC<MaterialSearchDropdownProps> = ({
           }
           className="w-full pl-10 pr-10 py-2.5 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all shadow-2xs"
         />
-        {searchQuery && (
+        {isSearchingServer ? (
+          <Loader2 className="absolute right-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-400 animate-spin" />
+        ) : searchQuery ? (
           <button
             type="button"
             onClick={() => setSearchQuery('')}
@@ -106,7 +211,7 @@ export const MaterialSearchDropdown: React.FC<MaterialSearchDropdownProps> = ({
           >
             <X className="w-3.5 h-3.5" />
           </button>
-        )}
+        ) : null}
       </div>
 
       {/* Selectable Dropdown List Card (Matching uploaded image layout) */}
@@ -118,7 +223,7 @@ export const MaterialSearchDropdown: React.FC<MaterialSearchDropdownProps> = ({
               return (
                 <div
                   key={item.id || item.code}
-                  onClick={() => onSelect(item)}
+                  onClick={() => void handleSelectOption(item)}
                   className={`px-4 py-3 flex items-center justify-between gap-3 cursor-pointer transition-colors ${
                     isSelected
                       ? type === 'raw'
@@ -173,7 +278,7 @@ export const MaterialSearchDropdown: React.FC<MaterialSearchDropdownProps> = ({
                   {/* Right side QC Parameter Badge */}
                   <div className="shrink-0 text-right">
                     <span className="text-[10px] font-extrabold tracking-wider text-slate-500 uppercase bg-slate-100 px-2 py-1 rounded-md border border-slate-200/70">
-                      {item.qcParametersCount} PARAMETER UJI
+                      {item.qcParametersCount > 0 ? `${item.qcParametersCount} PARAMETER UJI` : 'MASTER QC'}
                     </span>
                   </div>
                 </div>
@@ -183,10 +288,10 @@ export const MaterialSearchDropdown: React.FC<MaterialSearchDropdownProps> = ({
             <div className="p-6 text-center space-y-2">
               <AlertCircle className="w-6 h-6 text-amber-500 mx-auto" />
               <p className="text-xs font-semibold text-slate-700">
-                Tidak ada data {type === 'raw' ? 'bahan baku' : 'bahan kemas'} yang cocok
+                {isSearchingServer ? 'Mencari data bahan...' : `Tidak ada data ${type === 'raw' ? 'bahan baku' : 'bahan kemas'} yang cocok`}
               </p>
               <p className="text-[11px] text-slate-500">
-                Pastikan master data telah didaftarkan di modul RnD atau bersihkan kata kunci pencarian.
+                Pastikan master data telah didaftarkan di modul RnD atau gunakan kata kunci pencarian lain.
               </p>
             </div>
           )}

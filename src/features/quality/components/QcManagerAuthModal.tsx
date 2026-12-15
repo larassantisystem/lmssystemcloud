@@ -18,6 +18,7 @@ import { QcInspectionReport } from '../types/qcTypes';
 import { useAuth } from '../../../core/auth/AuthContext';
 import { isQualityManager } from '../../../core/auth/permissionGuard';
 import { useEscapeKey } from '../../../core/utils/useEscapeKey';
+import { validateRevertReason } from '../utils/revertReasonUtils';
 
 interface QcManagerAuthModalProps {
   isOpen: boolean;
@@ -89,8 +90,9 @@ export const QcManagerAuthModal: React.FC<QcManagerAuthModalProps> = ({
     }
 
     if (activeMode === 'REVERT_TO_LAB') {
-      if (!revertToLabInstruction || revertToLabInstruction.trim().length < 5) {
-        setErrorMessage('Instruksi/alasan perbaikan uji lab wajib diisi (minimal 5 karakter).');
+      const instructionCheck = validateRevertReason(revertToLabInstruction, 'Instruksi/alasan revisi uji lab');
+      if (!instructionCheck.valid) {
+        setErrorMessage(instructionCheck.error || 'Instruksi/alasan perbaikan uji lab wajib diisi (minimal 5 karakter).');
         return;
       }
 
@@ -102,7 +104,7 @@ export const QcManagerAuthModal: React.FC<QcManagerAuthModalProps> = ({
       try {
         setIsSubmitting(true);
         setErrorMessage('');
-        await onRevertToLab(report.id, revertToLabInstruction.trim(), passwordInput);
+        await onRevertToLab(report.id, instructionCheck.cleaned, passwordInput);
         onClose();
       } catch (err: any) {
         setErrorMessage(err.message || 'Gagal mengembalikan laporan ke proses uji lab');

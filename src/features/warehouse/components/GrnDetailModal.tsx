@@ -24,6 +24,7 @@ import { GrnRecord, GrnQcStatus } from '../types/grnTypes';
 import { CoaViewerModal } from './CoaViewerModal';
 import { useEscapeKey } from '../../../core/utils/useEscapeKey';
 import { warehouseService } from '../warehouseService';
+import { sanitizeRevertReason } from '../../quality/utils/revertReasonUtils';
 import {
   generateGrnReportPdf,
   uploadOfficialPdfPayload,
@@ -217,39 +218,93 @@ export const GrnDetailModal: React.FC<GrnDetailModalProps> = ({
 
         {/* Content Body */}
         <div className="p-6 space-y-4 text-xs text-slate-700 max-h-[75vh] overflow-y-auto">
-          {/* Revert Banner Alert */}
-          {(record.qcStatus === 'REVERTED_TO_WAREHOUSE' || Boolean(record.revertReason && record.revertReason.trim())) && (
-            <div className="p-4 rounded-2xl bg-amber-50 border border-amber-300 text-amber-950 space-y-2 animate-in fade-in">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2 text-amber-900 font-bold text-xs">
-                  <RotateCcw className="w-4 h-4 text-amber-600 shrink-0" />
-                  <span>CATATAN PENGEMBALIAN DARI QUALITY CONTROL (REVERT)</span>
+          {/* Revert Banner Alert (Active Revert or Historical Revert Audit Trail) */}
+          {(() => {
+            const cleanRevertReason = sanitizeRevertReason(record.revertReason);
+            const isCurrentlyReverted = record.qcStatus === 'REVERTED_TO_WAREHOUSE';
+            if (!isCurrentlyReverted && !cleanRevertReason) return null;
+
+            return (
+              <div
+                className={`p-4 rounded-2xl border space-y-2 animate-in fade-in ${
+                  isCurrentlyReverted
+                    ? 'bg-amber-50 border-amber-300 text-amber-950'
+                    : 'bg-slate-50 border-slate-200 text-slate-800'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div
+                    className={`flex items-center gap-2 font-bold text-xs ${
+                      isCurrentlyReverted ? 'text-amber-900' : 'text-slate-800'
+                    }`}
+                  >
+                    <RotateCcw
+                      className={`w-4 h-4 shrink-0 ${
+                        isCurrentlyReverted ? 'text-amber-600' : 'text-slate-500'
+                      }`}
+                    />
+                    <span>
+                      {isCurrentlyReverted
+                        ? 'CATATAN PENGEMBALIAN DARI QUALITY CONTROL (REVERT)'
+                        : 'RIWAYAT PENGEMBALIAN SEBELUMNYA (REVERT QC)'}
+                    </span>
+                  </div>
+                  <span
+                    className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full ${
+                      isCurrentlyReverted
+                        ? 'bg-amber-200 text-amber-900'
+                        : 'bg-emerald-100 text-emerald-800 border border-emerald-200'
+                    }`}
+                  >
+                    {isCurrentlyReverted ? 'Perlu Koreksi Gudang' : 'Sudah Diperbaiki Gudang'}
+                  </span>
                 </div>
-                <span className="text-[10px] font-bold bg-amber-200 text-amber-900 px-2.5 py-0.5 rounded-full">
-                  Perlu Koreksi Gudang
-                </span>
-              </div>
-              <div className="bg-white/80 border border-amber-200 rounded-xl p-3 pl-3.5">
-                <span className="text-[10px] font-bold text-slate-500 uppercase block">Alasan Pengembalian:</span>
-                <p className="text-xs text-amber-950 font-semibold mt-0.5">
-                  "{record.revertReason || record.notes || 'Pengujian dibatalkan/dikembalikan oleh QC untuk verifikasi data penerimaan fisik.'}"
-                </p>
-                {record.revertedBy && (
-                  <p className="text-[10.5px] text-slate-500 mt-1.5 pt-1.5 border-t border-amber-100 flex items-center justify-between">
-                    <span>Otorisator QC: <strong className="text-slate-700">{record.revertedBy}</strong></span>
-                    {record.revertedAt && (
-                      <span className="font-mono text-[10px] text-slate-400">
-                        {new Date(record.revertedAt).toLocaleString('id-ID')}
-                      </span>
-                    )}
+                <div
+                  className={`bg-white/90 border rounded-xl p-3 pl-3.5 ${
+                    isCurrentlyReverted ? 'border-amber-200' : 'border-slate-200'
+                  }`}
+                >
+                  <span className="text-[10px] font-bold text-slate-500 uppercase block">
+                    {isCurrentlyReverted ? 'Alasan Pengembalian:' : 'Alasan Revert Sebelumnya:'}
+                  </span>
+                  <p
+                    className={`text-xs font-semibold mt-0.5 ${
+                      isCurrentlyReverted ? 'text-amber-950' : 'text-slate-800'
+                    }`}
+                  >
+                    "{cleanRevertReason || record.notes || 'Pengujian dibatalkan/dikembalikan oleh QC untuk verifikasi data penerimaan fisik.'}"
                   </p>
-                )}
+                  {record.revertedBy && (
+                    <p
+                      className={`text-[10.5px] text-slate-500 mt-1.5 pt-1.5 border-t flex items-center justify-between ${
+                        isCurrentlyReverted ? 'border-amber-100' : 'border-slate-100'
+                      }`}
+                    >
+                      <span>Otorisator QC: <strong className="text-slate-700">{record.revertedBy}</strong></span>
+                      {record.revertedAt && (
+                        <span className="font-mono text-[10px] text-slate-400">
+                          {new Date(record.revertedAt).toLocaleString('id-ID')}
+                        </span>
+                      )}
+                    </p>
+                  )}
+                </div>
+                <p
+                  className={`text-[10.5px] ${
+                    isCurrentlyReverted ? 'text-amber-800' : 'text-slate-500'
+                  }`}
+                >
+                  {isCurrentlyReverted
+                    ? (
+                      <>
+                        Data penerimaan ini dapat diedit kembali oleh tim Gudang Logistik. Menyimpan perubahan akan mengembalikan status ke <strong>KARANTINA</strong> untuk pengujian ulang oleh QC.
+                      </>
+                    )
+                    : 'Catatan revert sebelumnya telah ditindaklanjuti dan diperbaiki oleh Gudang Logistik untuk proses QC lanjutan.'}
+                </p>
               </div>
-              <p className="text-[10.5px] text-amber-800">
-                Data penerimaan ini dapat diedit kembali oleh tim Gudang Logistik. Menyimpan perubahan akan mengembalikan status ke <strong>KARANTINA</strong> untuk pengujian ulang oleh QC.
-              </p>
-            </div>
-          )}
+            );
+          })()}
 
           {/* Quick Status Bar */}
           <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200/80 flex items-center justify-between">

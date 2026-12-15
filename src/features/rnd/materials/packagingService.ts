@@ -250,23 +250,32 @@ export const packagingService = {
     };
   },
 
-  searchPackagingMaterials: async (term: string, limit = 20): Promise<Array<{ id: string; code: string; name: string; type: string }>> => {
+  searchPackagingMaterials: async (term: string, limit = 25): Promise<Array<{ id: string; code: string; name: string; type: string; unit?: string; supplier?: string; manufacturer?: string; storageConditions?: string }>> => {
     if (isSupabaseConfigured && supabase) {
       try {
         let query = supabase
           .from('packaging_materials')
-          .select('id, code, name, type')
+          .select('id, code, name, type, unit, supplier, manufacturer, storage_conditions')
           .order('code', { ascending: true })
           .limit(limit);
 
         if (term && term.trim()) {
           const s = term.trim();
-          query = query.or(`name.ilike.%${s}%,code.ilike.%${s}%`);
+          query = query.or(`name.ilike.%${s}%,code.ilike.%${s}%,supplier.ilike.%${s}%,manufacturer.ilike.%${s}%`);
         }
 
         const { data, error } = await query;
         if (!error && data) {
-          return data;
+          return data.map((d: any) => ({
+            id: d.id,
+            code: d.code,
+            name: d.name,
+            type: d.type || 'primary',
+            unit: d.unit || 'Pcs',
+            supplier: d.supplier || d.manufacturer || '',
+            manufacturer: d.manufacturer || d.supplier || '',
+            storageConditions: d.storage_conditions || '',
+          }));
         }
       } catch (err) {
         console.warn('[packagingService] search error:', err);
@@ -275,55 +284,71 @@ export const packagingService = {
     return inMemoryPackaging
       .filter((p) => !term || p.name.toLowerCase().includes(term.toLowerCase()) || p.code.toLowerCase().includes(term.toLowerCase()))
       .slice(0, limit)
-      .map((p) => ({ id: p.id, code: p.code, name: p.name, type: p.type }));
+      .map((p) => ({
+        id: p.id,
+        code: p.code,
+        name: p.name,
+        type: p.type,
+        unit: p.unit,
+        supplier: p.supplier,
+        manufacturer: p.manufacturer,
+        storageConditions: p.storageConditions,
+      }));
   },
 
   getBasicPackagingMaterialsPaginated: async (params: {
-        page?: number;
-        pageSize?: number;
-        search?: string;
-    }): Promise<{ items: PackagingMaterial[]; totalCount: number; page: number; pageSize: number; totalPages: number }> => {
-        const page = Math.max(1, params.page || 1);
-        const pageSize = Math.max(1, params.pageSize || 50);
-        const from = (page - 1) * pageSize;
-        const to = from + pageSize - 1;
+    page?: number;
+    pageSize?: number;
+    search?: string;
+    type?: string;
+  }): Promise<{ items: PackagingMaterial[]; totalCount: number; page: number; pageSize: number; totalPages: number }> => {
+    const page = Math.max(1, params.page || 1);
+    const pageSize = Math.max(1, params.pageSize || 50);
+    const from = (page - 1) * pageSize;
+    const to = from + pageSize - 1;
 
-        if (isSupabaseConfigured && supabase) {
-            try {
-                let query = supabase
-                    .from('packaging_materials')
-                    .select('id, code, name');
-                if (params.search && params.search.trim()) {
-                    const s = params.search.trim();
-                    query = query.or(`name.ilike.%${s}%,code.ilike.%${s}%`);
-                }
-                query = query.order('code', { ascending: true }).range(from, to);
-                const { data, error } = await query;
-                if (!error && data) {
-                    const mapped: PackagingMaterial[] = data.map((p: any) => ({
-                        id: p.id,
-                        code: p.code,
-                        name: p.name,
-                        specNumber: '',
-                        type: 'primary',
-                        unit: 'Pcs',
-                        storageConditions: '',
-                        qcParameters: [],
-                    } as PackagingMaterial));
-                    return {
-                        items: mapped,
-                        totalCount: 0,
-                        page,
-                        pageSize,
-                        totalPages: 1,
-                    };
-                }
-            } catch (err) {
-                console.warn('[packagingService] basic query error:', err);
-            }
+    if (isSupabaseConfigured && supabase) {
+      try {
+        let query = supabase
+          .from('packaging_materials')
+          .select('id, code, name, type, unit, supplier, manufacturer', { count: 'exact' });
+        if (params.search && params.search.trim()) {
+          const s = params.search.trim();
+          query = query.or(`name.ilike.%${s}%,code.ilike.%${s}%,supplier.ilike.%${s}%,manufacturer.ilike.%${s}%`);
         }
-        return { items: [], totalCount: 0, page, pageSize, totalPages: 1 };
-    },
+        if (params.type && params.type !== 'all') {
+          query = query.eq('type', params.type);
+        }
+        query = query.order('code', { ascending: true }).range(from, to);
+        const { data, count, error } = await query;
+        const totalCount = typeof count === 'number' ? count : (data ? data.length : 0);
+        if (!error && data) {
+          const mapped: PackagingMaterial[] = data.map((p: any) => ({
+            id: p.id,
+            code: p.code,
+            name: p.name,
+            specNumber: `SP-BK-${p.code}`,
+            type: p.type || 'primary',
+            unit: p.unit || 'Pcs',
+            supplier: p.supplier || p.manufacturer || '',
+            manufacturer: p.manufacturer || p.supplier || '',
+            storageConditions: '',
+            qcParameters: [],
+          } as PackagingMaterial));
+          return {
+            items: mapped,
+            totalCount,
+            page,
+            pageSize,
+            totalPages: Math.ceil(totalCount / pageSize) || 1,
+          };
+        }
+      } catch (err) {
+        console.warn('[packagingService] basic query error:', err);
+      }
+    }
+    return { items: [], totalCount: 0, page, pageSize, totalPages: 1 };
+  },
 
   getPackagingMaterials: async (forceRefresh = false): Promise<PackagingMaterial[]> => {
     const isCacheValid = !forceRefresh && inMemoryPackaging.length > 0 && (Date.now() - lastFetchTime < CACHE_TTL_MS);

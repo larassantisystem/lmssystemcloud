@@ -58,6 +58,7 @@ import { Pagination } from '../../../core/ui-components/Pagination';
 import { useAuth } from '../../../core/auth/AuthContext';
 import { isQualityManager } from '../../../core/auth/permissionGuard';
 import { formatDateDDMMMYYYY } from '../../../utils/dateUtils';
+import { sanitizeRevertReason } from '../utils/revertReasonUtils';
 import {
   autoArchiveQcReportPdf,
   BatchArchiveSyncState,
@@ -262,6 +263,13 @@ export const QualityModule: React.FC<QualityModuleProps> = ({
       });
     };
 
+    const handleWarehouseUpdate = () => {
+      qualityService.invalidateCache();
+      qualityService.getReports(true).then((data) => {
+        setReports(data);
+      });
+    };
+
     const handleMasterUpdate = () => {
       qualityService.invalidateCache();
       qualityService.getReports(true).then((data) => {
@@ -271,13 +279,13 @@ export const QualityModule: React.FC<QualityModuleProps> = ({
 
     window.addEventListener('qc_reports_updated', handleUpdate);
     window.addEventListener('qc_sampling_updated', handleUpdate);
-    window.addEventListener('warehouse_grn_updated', handleUpdate);
+    window.addEventListener('warehouse_grn_updated', handleWarehouseUpdate);
     window.addEventListener('master_materials_updated', handleMasterUpdate);
 
     return () => {
       window.removeEventListener('qc_reports_updated', handleUpdate);
       window.removeEventListener('qc_sampling_updated', handleUpdate);
-      window.removeEventListener('warehouse_grn_updated', handleUpdate);
+      window.removeEventListener('warehouse_grn_updated', handleWarehouseUpdate);
       window.removeEventListener('master_materials_updated', handleMasterUpdate);
     };
   }, []);
@@ -1315,30 +1323,39 @@ export const QualityModule: React.FC<QualityModuleProps> = ({
                   </span>
                 </div>
                 <div className="space-y-1.5 text-xs">
-                  {revertedReports.map((rev) => (
-                    <div
-                      key={rev.id}
-                      className="bg-white/90 border border-amber-200 p-2.5 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-2 shadow-2xs"
-                    >
-                      <div className="space-y-0.5">
-                        <div className="flex items-center gap-2">
-                          <span className="font-bold text-slate-900">{rev.materialCode} - {rev.materialName}</span>
-                          <span className="font-mono text-[10.5px] text-slate-500">({rev.grnNumber})</span>
+                  {revertedReports.map((rev) => {
+                    const displayRevertReason = sanitizeRevertReason(rev.revertReason);
+                    return (
+                      <div
+                        key={rev.id}
+                        className="bg-white/90 border border-amber-200 p-2.5 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-2 shadow-2xs"
+                      >
+                        <div className="space-y-0.5">
+                          <div className="flex items-center gap-2">
+                            <span className="font-bold text-slate-900">{rev.materialCode} - {rev.materialName}</span>
+                            <span className="font-mono text-[10.5px] text-slate-500">({rev.grnNumber})</span>
+                          </div>
+                          {displayRevertReason ? (
+                            <p className="text-[11px] text-amber-900">
+                              <strong>Alasan Revert:</strong> "{displayRevertReason}"
+                            </p>
+                          ) : (
+                            <p className="text-[11px] text-amber-800 italic">
+                              <strong>Status Revert:</strong> Dikembalikan ke Gudang untuk verifikasi dan perbaikan data dokumen penerimaan fisik.
+                            </p>
+                          )}
+                          {rev.revertedBy && (
+                            <p className="text-[10px] text-slate-500">
+                              Direvert oleh: {rev.revertedBy} • {rev.revertedAt ? new Date(rev.revertedAt).toLocaleString('id-ID') : '-'}
+                            </p>
+                          )}
                         </div>
-                        <p className="text-[11px] text-amber-900">
-                          <strong>Alasan Revert:</strong> "{rev.revertReason || '-'}"
-                        </p>
-                        {rev.revertedBy && (
-                          <p className="text-[10px] text-slate-500">
-                            Direvert oleh: {rev.revertedBy} • {rev.revertedAt ? new Date(rev.revertedAt).toLocaleString('id-ID') : '-'}
-                          </p>
-                        )}
+                        <span className="text-[10.5px] font-semibold text-amber-800 bg-amber-100 px-2 py-1 rounded-md shrink-0 self-start sm:self-center">
+                          Hak Edit Gudang Aktif
+                        </span>
                       </div>
-                      <span className="text-[10.5px] font-semibold text-amber-800 bg-amber-100 px-2 py-1 rounded-md shrink-0 self-start sm:self-center">
-                        Hak Edit Gudang Aktif
-                      </span>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             )}
