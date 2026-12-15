@@ -3091,12 +3091,17 @@ export async function generateDeviationReportPdf(
       ];
     }
 
-    const hasImpact = imp ? imp.hasImpact : Boolean(v2Rev?.hasImpact);
-    const descriptionText = (imp?.impactDescription || v2Rev?.impactDescription || '-').trim() || '-';
-    const reviewerName = (imp?.reviewedBy || v2Rev?.reviewedBy || '-').trim() || '-';
-    const rawReviewDate = imp?.reviewDate || v2Rev?.reviewDate;
+    const hasImpact = v2Rev ? v2Rev.hasImpact : (imp ? imp.hasImpact : false);
+    const descriptionText = (v2Rev?.impactDescription || imp?.impactDescription || '-').trim() || '-';
+    const reviewerName = (v2Rev?.reviewedBy || imp?.reviewedBy || '-').trim() || '-';
+    const rawReviewDate = v2Rev?.reviewDate || imp?.reviewDate;
     const formattedDate = rawReviewDate ? formatDateDDMMMYYYY(rawReviewDate) : '';
-    const picSuffix = formattedDate ? `${reviewerName} (${formattedDate})` : reviewerName;
+    const qaApprovalSuffix = v2Rev?.status === 'APPROVED'
+      ? `\n✓ Disetujui QA: ${v2Rev.qaReviewedBy || 'QA'}${v2Rev.qaReviewNote && v2Rev.qaReviewNote !== 'Kajian disetujui QA' ? ` (${v2Rev.qaReviewNote})` : ''}`
+      : v2Rev?.status === 'SUBMITTED'
+      ? '\n· Status: Menunggu Review QA'
+      : '';
+    const picSuffix = formattedDate ? `${reviewerName} (${formattedDate})${qaApprovalSuffix}` : `${reviewerName}${qaApprovalSuffix}`;
 
     return [
       String(idx + 1),

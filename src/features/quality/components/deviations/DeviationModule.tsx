@@ -119,7 +119,16 @@ export const DeviationModule: React.FC<DeviationModuleProps> = ({ currentUser })
         const list = devRes.value;
         setDeviations(list);
         setSelectedDeviation((prev) => {
-          if (!prev) return null;
+          if (!prev) {
+            try {
+              const savedId = typeof window !== 'undefined' ? localStorage.getItem('lms_selected_deviation_id') : null;
+              if (savedId) {
+                const matched = list.find((item) => item.id === savedId);
+                if (matched) return matched;
+              }
+            } catch {}
+            return null;
+          }
           return list.find((item) => item.id === prev.id) || prev;
         });
       } else {
@@ -137,6 +146,16 @@ export const DeviationModule: React.FC<DeviationModuleProps> = ({ currentUser })
       setRefreshing(false);
     }
   }, []);
+
+  useEffect(() => {
+    try {
+      if (selectedDeviation?.id) {
+        localStorage.setItem('lms_selected_deviation_id', selectedDeviation.id);
+      } else {
+        localStorage.removeItem('lms_selected_deviation_id');
+      }
+    } catch {}
+  }, [selectedDeviation?.id]);
 
   useEffect(() => {
     loadData(false);

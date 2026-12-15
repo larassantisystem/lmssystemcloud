@@ -2980,29 +2980,34 @@ app.get('/api/notifications/summary', async (_req: Request, res: Response) => {
 app.post('/api/materials/qc-specs', async (req: Request, res: Response) => {
   try {
     const body = req.body || {};
-    const rawCodes: string[] = Array.from(
-      new Set((Array.isArray(body.rawCodes) ? body.rawCodes : []).map((v: any) => String(v || '').trim()).filter(Boolean))
-    );
-    const rawNames: string[] = Array.from(
-      new Set((Array.isArray(body.rawNames) ? body.rawNames : []).map((v: any) => String(v || '').trim()).filter(Boolean))
-    );
-    const packagingCodes: string[] = Array.from(
-      new Set((Array.isArray(body.packagingCodes) ? body.packagingCodes : []).map((v: any) => String(v || '').trim()).filter(Boolean))
-    );
-    const packagingNames: string[] = Array.from(
-      new Set((Array.isArray(body.packagingNames) ? body.packagingNames : []).map((v: any) => String(v || '').trim()).filter(Boolean))
-    );
+    const normalizeUnique = (arr: any): string[] => {
+      if (!Array.isArray(arr)) return [];
+      const byLower = new Map<string, string>();
+      for (const raw of arr) {
+        const clean = String(raw || '').trim();
+        if (!clean) continue;
+        const lower = clean.toLowerCase();
+        if (!byLower.has(lower)) byLower.set(lower, clean);
+      }
+      return Array.from(byLower.values()).sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+    };
+
+    const rawCodes = normalizeUnique(body.rawCodes);
+    const rawNames = normalizeUnique(body.rawNames);
+    const packagingCodes = normalizeUnique(body.packagingCodes);
+    const packagingNames = normalizeUnique(body.packagingNames);
+    const bypassCache = Boolean(body.bypassCache);
 
     const queryByFieldChunks = async (table: 'raw_materials' | 'packaging_materials', col: 'code' | 'name', values: string[]) => {
       const rows: any[] = [];
       const CHUNK = 30;
       for (let i = 0; i < values.length; i += CHUNK) {
         const slice = values.slice(i, i + CHUNK);
-        const orConds = slice.map(() => `${col} = ? COLLATE NOCASE`).join(' OR ');
+        const placeholders = slice.map(() => '?').join(', ');
         const { results } = await executeD1Query(
-          `SELECT id, code, name, qc_parameters, qc_parameters_json FROM ${table} WHERE ${orConds}`,
+          `SELECT id, code, name, qc_parameters, qc_parameters_json FROM ${table} WHERE ${col} COLLATE NOCASE IN (${placeholders})`,
           slice,
-          true
+          bypassCache
         );
         if (Array.isArray(results)) rows.push(...results);
       }

@@ -17,6 +17,7 @@ import {
   Printer,
   RotateCcw,
   Upload,
+  Users,
 } from 'lucide-react';
 import {
   DEVIATION_CATEGORY_LABELS,
@@ -570,22 +571,34 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
   const handleSaveQaTriage = async () => {
     setSavingKey('qa-triage');
     try {
-      const existingMap = new Map<string, DeviationDeptReviewItem>();
-      (wf.deptReviews || []).forEach((rev) => existingMap.set(rev.department, rev));
+      const existingReviews = wf.deptReviews || [];
+      const triageKeys = triageDepts.map((d) => d.trim().toLowerCase());
+      const nextDeptReviews: DeviationDeptReviewItem[] = [];
+      const handledKeys = new Set<string>();
 
-      const nextDeptReviews: DeviationDeptReviewItem[] = triageDepts.map((dept) => {
-        const key = dept.trim().toLowerCase();
-        const existing = existingMap.get(key);
-        if (existing) return existing;
-        return {
-          department: key,
-          departmentLabel: DEVIATION_DEPARTMENT_LABELS[key] || key.toUpperCase(),
-          status: 'PENDING',
-          hasImpact: false,
-          impactDescription: '',
-          evidenceFiles: [],
-          revisionCount: 0,
-        };
+      // 1. Preserve existing reviews in their exact order and content
+      existingReviews.forEach((rev) => {
+        const key = rev.department.trim().toLowerCase();
+        if (rev.status === 'SUBMITTED' || rev.status === 'APPROVED' || triageKeys.includes(key)) {
+          nextDeptReviews.push(rev);
+          handledKeys.add(key);
+        }
+      });
+
+      // 2. Append newly added departments as PENDING
+      triageKeys.forEach((key) => {
+        if (!handledKeys.has(key)) {
+          nextDeptReviews.push({
+            department: key,
+            departmentLabel: DEVIATION_DEPARTMENT_LABELS[key] || key.toUpperCase(),
+            status: 'PENDING',
+            hasImpact: false,
+            impactDescription: '',
+            evidenceFiles: [],
+            revisionCount: 0,
+          });
+          handledKeys.add(key);
+        }
       });
 
       const nextStatus: DeviationStatus = deviation.status === 'DRAFT' ? 'REVIEW' : deviation.status;
@@ -2252,18 +2265,36 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
                                     </div>
 
                                     <textarea
-                                      rows={2}
+                                      rows={4}
                                       value={draft.impactDescription}
                                       onChange={(e) =>
                                         handleDeptDraftChange(rev.department, {
                                           impactDescription: e.target.value,
                                         })
                                       }
-                                      placeholder={`Uraian kajian dampak dan tindak lanjut sementara dari ${rev.departmentLabel}...`}
-                                      className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
+                                      placeholder={`Uraian kajian dampak, analisis risiko, dan kesimpulan teknis dari ${rev.departmentLabel}...`}
+                                      className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg leading-relaxed focus:outline-hidden focus:ring-2 focus:ring-slate-900"
                                     />
 
-                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                    {(rev.evidenceFiles || []).length > 0 && (
+                                      <div className="flex flex-wrap gap-2 pt-0.5">
+                                        {rev.evidenceFiles.map((f) => (
+                                          <a
+                                            key={f.id}
+                                            href={f.webViewLink}
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 inline-flex items-center gap-1 text-[11px]"
+                                          >
+                                            <FileText className="w-3 h-3 shrink-0" />
+                                            <span className="truncate max-w-[200px]">{f.fileName}</span>
+                                            <ExternalLink className="w-3 h-3 shrink-0" />
+                                          </a>
+                                        ))}
+                                      </div>
+                                    )}
+
+                                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                                       <label
                                         className={`px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 font-medium inline-flex items-center gap-1.5 ${
                                           uploadingDept === rev.department
@@ -2306,41 +2337,101 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
                                       </button>
                                     </div>
                                   </div>
-                                ) : (
-                                  <div className="space-y-1.5">
-                                    <div className="text-slate-700">
-                                      <strong className="text-slate-900">
-                                        {rev.impactDescription
-                                          ? rev.hasImpact
-                                            ? 'Ada Dampak: '
-                                            : 'Tidak Ada Dampak: '
-                                          : ''}
-                                      </strong>
-                                      {rev.impactDescription || 'Menunggu pengisian oleh departemen terkait.'}
-                                    </div>
-                                  </div>
-                                )}
-
-                                {(rev.evidenceFiles || []).length > 0 && (
-                                  <div className="flex flex-wrap gap-2 pt-1">
-                                    {rev.evidenceFiles.map((f) => (
-                                      <a
-                                        key={f.id}
-                                        href={f.webViewLink}
-                                        target="_blank"
-                                        rel="noopener noreferrer"
-                                        className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 inline-flex items-center gap-1 text-[11px]"
+                                ) : rev.impactDescription ? (
+                                  /* Kajian Terkirim ke QA / Disetujui: Bentuk & Susunan Asli Pengkaji Tetap Terjaga */
+                                  <div className="space-y-3 pt-1">
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <span className="text-[11px] font-semibold text-slate-500">
+                                        Penilaian Dampak:
+                                      </span>
+                                      <span
+                                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-bold border ${
+                                          rev.hasImpact
+                                            ? 'bg-amber-50 border-amber-300 text-amber-800'
+                                            : 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                                        }`}
                                       >
-                                        <FileText className="w-3 h-3 shrink-0" />
-                                        <span className="truncate max-w-[200px]">{f.fileName}</span>
-                                        <ExternalLink className="w-3 h-3 shrink-0" />
-                                      </a>
-                                    ))}
+                                        {rev.hasImpact ? (
+                                          <>
+                                            <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                                            <span>Ada Dampak Operasional / Mutu</span>
+                                          </>
+                                        ) : (
+                                          <>
+                                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                                            <span>Tidak Ada Dampak Signifikan</span>
+                                          </>
+                                        )}
+                                      </span>
+                                    </div>
+
+                                    <div className="space-y-1">
+                                      <div className="flex items-center justify-between text-[11px] text-slate-500 font-medium">
+                                        <span>Uraian Hasil Kajian &amp; Analisis Risiko:</span>
+                                        <span className="text-slate-400">Susunan asli pengkaji ({rev.departmentLabel})</span>
+                                      </div>
+                                      <div className="p-3.5 bg-white rounded-xl border border-slate-200 text-xs text-slate-800 leading-relaxed whitespace-pre-wrap break-words font-sans shadow-2xs">
+                                        {rev.impactDescription}
+                                      </div>
+                                    </div>
+
+                                    {(rev.evidenceFiles || []).length > 0 && (
+                                      <div className="space-y-1 pt-0.5">
+                                        <div className="text-[11px] font-semibold text-slate-600">
+                                          Lampiran Bukti Pengkaji:
+                                        </div>
+                                        <div className="flex flex-wrap gap-2">
+                                          {rev.evidenceFiles.map((f) => (
+                                            <a
+                                              key={f.id}
+                                              href={f.webViewLink}
+                                              target="_blank"
+                                              rel="noopener noreferrer"
+                                              className="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-slate-50 text-slate-800 inline-flex items-center gap-1.5 text-[11px] font-medium transition-colors"
+                                            >
+                                              <FileText className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                                              <span className="truncate max-w-[220px]">{f.fileName}</span>
+                                              <ExternalLink className="w-3 h-3 text-slate-400 shrink-0" />
+                                            </a>
+                                          ))}
+                                        </div>
+                                      </div>
+                                    )}
+
+                                    {rev.status === 'APPROVED' && (
+                                      <div className="p-3 rounded-xl border border-emerald-200 bg-emerald-50/70 text-xs text-emerald-900 flex items-start gap-2.5">
+                                        <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                                        <div className="space-y-0.5 min-w-0 flex-1">
+                                          <div className="font-bold">
+                                            Disetujui QA {rev.qaReviewedBy ? `· ${rev.qaReviewedBy}` : ''}
+                                            {rev.qaReviewedAt ? ` (${formatDateDDMMMYYYY(rev.qaReviewedAt)})` : ''}
+                                          </div>
+                                          {rev.qaReviewNote && rev.qaReviewNote !== 'Kajian disetujui QA' && (
+                                            <p className="text-emerald-800 text-[11px] whitespace-pre-wrap">
+                                              {rev.qaReviewNote}
+                                            </p>
+                                          )}
+                                        </div>
+                                      </div>
+                                    )}
+                                  </div>
+                                ) : (
+                                  <div className="p-3 bg-white rounded-xl border border-slate-200 text-xs text-slate-400 italic">
+                                    Departemen {rev.departmentLabel} belum mengirimkan hasil kajian dampak.
                                   </div>
                                 )}
 
                                 {canQaReview && (
-                                  <div className="pt-2.5 border-t border-slate-200 flex flex-col sm:flex-row gap-2">
+                                  <div className="pt-3 border-t border-slate-200 space-y-2.5 bg-amber-50/40 p-3.5 rounded-xl border border-amber-200">
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                      <div className="font-bold text-amber-950 text-xs flex items-center gap-1.5">
+                                        <Users className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                                        <span>Tinjauan &amp; Keputusan QA (Kajian Pengkaji Tetap Utuh)</span>
+                                      </div>
+                                      <span className="text-[11px] text-amber-800 font-medium">
+                                        Kajian pengkaji tidak diubah saat QA memvalidasi
+                                      </span>
+                                    </div>
                                     <input
                                       type="text"
                                       value={qaReviewNotes[rev.department] || ''}
@@ -2350,31 +2441,31 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
                                           [rev.department]: e.target.value,
                                         }))
                                       }
-                                      placeholder="Catatan review QA (wajib jika dikembalikan revisi)..."
-                                      className="flex-1 px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg"
+                                      placeholder="Tulis catatan review QA (wajib diisi jika dikembalikan untuk revisi)..."
+                                      className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus:outline-hidden focus:ring-2 focus:ring-slate-900 text-slate-900"
                                     />
-                                    <div className="flex items-center gap-2 shrink-0">
+                                    <div className="flex items-center justify-end gap-2 pt-1">
                                       <button
                                         type="button"
                                         disabled={saving}
                                         onClick={() => handleQaReviewDept(rev, 'RETURNED')}
-                                        className="px-3 py-1.5 rounded-lg border border-red-200 bg-white hover:bg-red-50 text-red-700 font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap disabled:opacity-60"
+                                        className="px-3.5 py-1.5 rounded-lg border border-red-200 bg-white hover:bg-red-50 text-red-700 font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap text-xs disabled:opacity-60"
                                       >
                                         <RotateCcw className="w-3.5 h-3.5 shrink-0" />
-                                        <span>Kembalikan Revisi</span>
+                                        <span>Kembalikan Revisi ke Pengkaji</span>
                                       </button>
                                       <button
                                         type="button"
                                         disabled={saving}
                                         onClick={() => handleQaReviewDept(rev, 'APPROVED')}
-                                        className="px-3.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap disabled:opacity-60"
+                                        className="px-4 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap text-xs disabled:opacity-60"
                                       >
                                         {savingKey === `dept-qa-${rev.department}` ? (
                                           <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
                                         ) : (
                                           <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                                         )}
-                                        <span>Setujui QA</span>
+                                        <span>Setujui Kajian (QA Approved)</span>
                                       </button>
                                     </div>
                                   </div>

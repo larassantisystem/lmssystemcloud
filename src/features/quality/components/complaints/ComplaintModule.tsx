@@ -61,16 +61,35 @@ export const ComplaintModule: React.FC<ComplaintModuleProps> = ({
       setComplaints(list);
       setComplaintCapas(allCapas.filter((c) => c.sourceType === 'COMPLAINT'));
 
-      if (selectedComplaint) {
-        const refreshed = list.find((c) => c.id === selectedComplaint.id);
-        if (refreshed) setSelectedComplaint(refreshed);
-      }
+      setSelectedComplaint((prev) => {
+        if (!prev) {
+          try {
+            const savedId = typeof window !== 'undefined' ? localStorage.getItem('lms_selected_complaint_id') : null;
+            if (savedId) {
+              const matched = list.find((c) => c.id === savedId);
+              if (matched) return matched;
+            }
+          } catch {}
+          return null;
+        }
+        return list.find((c) => c.id === prev.id) || prev;
+      });
     } catch (err) {
       console.warn('[ComplaintModule] Failed loading complaints:', err);
     } finally {
       setLoading(false);
     }
   };
+
+  useEffect(() => {
+    try {
+      if (selectedComplaint?.id) {
+        localStorage.setItem('lms_selected_complaint_id', selectedComplaint.id);
+      } else {
+        localStorage.removeItem('lms_selected_complaint_id');
+      }
+    } catch {}
+  }, [selectedComplaint?.id]);
 
   useEffect(() => {
     loadData();

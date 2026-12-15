@@ -88,12 +88,14 @@ interface QualityModuleProps {
   subTab?: string;
   focusCapaTarget?: CapaFocusTarget | null;
   onFocusCapaHandled?: () => void;
+  onSelectSubTab?: (subTab: string) => void;
 }
 
 export const QualityModule: React.FC<QualityModuleProps> = ({
   subTab = 'queue',
   focusCapaTarget,
   onFocusCapaHandled,
+  onSelectSubTab,
 }) => {
   const { user } = useAuth();
 
@@ -299,6 +301,12 @@ export const QualityModule: React.FC<QualityModuleProps> = ({
       setCurrentTab(subTab as any);
     }
   }, [subTab]);
+
+  useEffect(() => {
+    if (currentTab && onSelectSubTab && currentTab !== subTab) {
+      onSelectSubTab(currentTab);
+    }
+  }, [currentTab, onSelectSubTab, subTab]);
 
   // Check URL query parameter for direct CoA access from QR scan
   useEffect(() => {

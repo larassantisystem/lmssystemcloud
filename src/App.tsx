@@ -36,27 +36,122 @@ import {
   ChevronRight
 } from 'lucide-react';
 
+const VALID_TABS: (Department | 'dashboard')[] = [
+  'dashboard',
+  'rnd',
+  'ppic',
+  'warehouse',
+  'quality',
+  'procurement',
+  'sales',
+  'management',
+  'admin',
+  'production',
+  'deviations',
+  'capa',
+  'complaints',
+];
+
+const VALID_RND_SUBTABS = ['materials', 'packaging', 'products', 'formula', 'bom-calculator'] as const;
+const VALID_ADMIN_SUBTABS = ['users', 'audit'] as const;
+const VALID_WAREHOUSE_SUBTABS = ['inbound', 'stock-raw', 'stock-packaging', 'weighing', 'finished-goods'] as const;
+const VALID_QUALITY_SUBTABS = [
+  'queue',
+  'testing',
+  'approval',
+  'archive',
+  'ipc-bulk',
+  'ipc-finished',
+  'ipc-rework',
+  'retained',
+  'stability',
+  'sop',
+  'deviations',
+  'capa',
+  'complaints',
+] as const;
+
+export type QualitySubTab = (typeof VALID_QUALITY_SUBTABS)[number];
+export type RndSubTab = (typeof VALID_RND_SUBTABS)[number];
+export type AdminSubTab = (typeof VALID_ADMIN_SUBTABS)[number];
+export type WarehouseSubTab = (typeof VALID_WAREHOUSE_SUBTABS)[number];
+
 const MainAppContent: React.FC = () => {
   const { user, isAuthenticated, isLoading } = useAuth();
-  const [activeTab, setActiveTab] = useState<Department | 'dashboard'>('dashboard');
-  const [activeRndSubTab, setActiveRndSubTab] = useState<'materials' | 'packaging' | 'products' | 'formula' | 'bom-calculator'>('products');
-  const [activeAdminSubTab, setActiveAdminSubTab] = useState<'users' | 'audit'>('users');
-  const [activeWarehouseSubTab, setActiveWarehouseSubTab] = useState<'inbound' | 'stock-raw' | 'stock-packaging' | 'weighing' | 'finished-goods'>('inbound');
-  const [activeQualitySubTab, setActiveQualitySubTab] = useState<
-    | 'queue'
-    | 'testing'
-    | 'approval'
-    | 'archive'
-    | 'ipc-bulk'
-    | 'ipc-finished'
-    | 'ipc-rework'
-    | 'retained'
-    | 'stability'
-    | 'sop'
-    | 'deviations'
-    | 'capa'
-    | 'complaints'
-  >('queue');
+
+  const [activeTab, setActiveTab] = useState<Department | 'dashboard'>(() => {
+    if (typeof window !== 'undefined') {
+      try {
+        const urlParams = new URLSearchParams(window.location.search);
+        if (urlParams.get('coa') || urlParams.get('coaId') || urlParams.get('reportId') || urlParams.get('lot')) {
+          return 'quality';
+        }
+        const paramTab = urlParams.get('tab') as Department | 'dashboard';
+        if (paramTab && VALID_TABS.includes(paramTab)) {
+          return paramTab;
+        }
+        const savedTab = localStorage.getItem('lms_last_active_tab') as Department | 'dashboard';
+        if (savedTab && VALID_TABS.includes(savedTab)) {
+          return savedTab;
+        }
+      } catch {
+        // ignore localStorage access issues
+      }
+    }
+    return 'dashboard';
+  });
+
+  const [activeRndSubTab, setActiveRndSubTab] = useState<RndSubTab>(() => {
+    if (typeof window !== 'undefined') {
+      try {
+        const saved = localStorage.getItem('lms_last_rnd_subtab') as RndSubTab;
+        if (saved && (VALID_RND_SUBTABS as readonly string[]).includes(saved)) {
+          return saved;
+        }
+      } catch {}
+    }
+    return 'products';
+  });
+
+  const [activeAdminSubTab, setActiveAdminSubTab] = useState<AdminSubTab>(() => {
+    if (typeof window !== 'undefined') {
+      try {
+        const saved = localStorage.getItem('lms_last_admin_subtab') as AdminSubTab;
+        if (saved && (VALID_ADMIN_SUBTABS as readonly string[]).includes(saved)) {
+          return saved;
+        }
+      } catch {}
+    }
+    return 'users';
+  });
+
+  const [activeWarehouseSubTab, setActiveWarehouseSubTab] = useState<WarehouseSubTab>(() => {
+    if (typeof window !== 'undefined') {
+      try {
+        const saved = localStorage.getItem('lms_last_warehouse_subtab') as WarehouseSubTab;
+        if (saved && (VALID_WAREHOUSE_SUBTABS as readonly string[]).includes(saved)) {
+          return saved;
+        }
+      } catch {}
+    }
+    return 'inbound';
+  });
+
+  const [activeQualitySubTab, setActiveQualitySubTab] = useState<QualitySubTab>(() => {
+    if (typeof window !== 'undefined') {
+      try {
+        const urlParams = new URLSearchParams(window.location.search);
+        if (urlParams.get('coa') || urlParams.get('coaId') || urlParams.get('reportId') || urlParams.get('lot')) {
+          return 'archive';
+        }
+        const saved = localStorage.getItem('lms_last_quality_subtab') as QualitySubTab;
+        if (saved && (VALID_QUALITY_SUBTABS as readonly string[]).includes(saved)) {
+          return saved;
+        }
+      } catch {}
+    }
+    return 'queue';
+  });
 
   const [scannedCoaQuery, setScannedCoaQuery] = React.useState<string | null>(() => {
     if (typeof window === 'undefined') return null;
@@ -76,6 +171,52 @@ const MainAppContent: React.FC = () => {
       }
     }
   }, [isAuthenticated]);
+
+  // Persist active tab & subtabs to localStorage whenever they change
+  React.useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      if (activeTab) {
+        localStorage.setItem('lms_last_active_tab', activeTab);
+      }
+    } catch {}
+  }, [activeTab]);
+
+  React.useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      if (activeRndSubTab) {
+        localStorage.setItem('lms_last_rnd_subtab', activeRndSubTab);
+      }
+    } catch {}
+  }, [activeRndSubTab]);
+
+  React.useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      if (activeAdminSubTab) {
+        localStorage.setItem('lms_last_admin_subtab', activeAdminSubTab);
+      }
+    } catch {}
+  }, [activeAdminSubTab]);
+
+  React.useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      if (activeWarehouseSubTab) {
+        localStorage.setItem('lms_last_warehouse_subtab', activeWarehouseSubTab);
+      }
+    } catch {}
+  }, [activeWarehouseSubTab]);
+
+  React.useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      if (activeQualitySubTab) {
+        localStorage.setItem('lms_last_quality_subtab', activeQualitySubTab);
+      }
+    } catch {}
+  }, [activeQualitySubTab]);
 
   const [pendingCapaTarget, setPendingCapaTarget] = React.useState<CapaFocusTarget | null>(null);
 
@@ -233,6 +374,7 @@ const MainAppContent: React.FC = () => {
         <div className="max-w-6xl mx-auto">
           <QualityModule
             subTab={activeQualitySubTab}
+            onSelectSubTab={(sub) => setActiveQualitySubTab(sub as any)}
             focusCapaTarget={pendingCapaTarget}
             onFocusCapaHandled={() => setPendingCapaTarget(null)}
           />

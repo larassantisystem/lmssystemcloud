@@ -216,24 +216,35 @@ export const DeviationEditModal: React.FC<DeviationEditModalProps> = ({
               targetDepartments,
             });
 
-        const existingReviewMap = new Map<string, DeviationDeptReviewItem>();
-        (baseWf.deptReviews || []).forEach((rev) => {
-          const key = String(rev.department || '').trim().toLowerCase();
-          if (key) existingReviewMap.set(key, rev);
+        const existingReviews = baseWf.deptReviews || [];
+        const targetKeys = targetDepartments.map((d) => d.trim().toLowerCase());
+        const syncedDeptReviews: DeviationDeptReviewItem[] = [];
+        const handledKeys = new Set<string>();
+
+        // 1. Preserve existing reviews in their exact sequence, format, and content.
+        // Reviews that have already been submitted to QA or approved are never dropped or modified.
+        existingReviews.forEach((rev) => {
+          const key = rev.department.trim().toLowerCase();
+          if (rev.status === 'SUBMITTED' || rev.status === 'APPROVED' || targetKeys.includes(key)) {
+            syncedDeptReviews.push(rev);
+            handledKeys.add(key);
+          }
         });
 
-        const syncedDeptReviews: DeviationDeptReviewItem[] = targetDepartments.map((deptKey) => {
-          const existing = existingReviewMap.get(deptKey);
-          if (existing) return existing;
-          return {
-            department: deptKey,
-            departmentLabel: DEVIATION_DEPARTMENT_LABELS[deptKey] || deptKey.toUpperCase(),
-            status: 'PENDING',
-            hasImpact: false,
-            impactDescription: '',
-            evidenceFiles: [],
-            revisionCount: 0,
-          };
+        // 2. Append any newly added target departments as PENDING
+        targetKeys.forEach((key) => {
+          if (!handledKeys.has(key)) {
+            syncedDeptReviews.push({
+              department: key,
+              departmentLabel: DEVIATION_DEPARTMENT_LABELS[key] || key.toUpperCase(),
+              status: 'PENDING',
+              hasImpact: false,
+              impactDescription: '',
+              evidenceFiles: [],
+              revisionCount: 0,
+            });
+            handledKeys.add(key);
+          }
         });
 
         const syncedImpacts = syncedDeptReviews

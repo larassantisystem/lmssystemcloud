@@ -82,12 +82,35 @@ export const CapaControlModule: React.FC<CapaControlModuleProps> = ({
     try {
       const list = await capaService.getCapas(forceRefresh);
       setCapas(list);
+      setSelectedCapa((prev) => {
+        if (!prev) {
+          try {
+            const savedId = typeof window !== 'undefined' ? localStorage.getItem('lms_selected_capa_id') : null;
+            if (savedId) {
+              const matched = list.find((c) => c.id === savedId);
+              if (matched) return matched;
+            }
+          } catch {}
+          return null;
+        }
+        return list.find((c) => c.id === prev.id) || prev;
+      });
     } catch (err: any) {
       setLoadError(err?.message || 'Gagal memuat daftar CAPA dari database.');
     } finally {
       setLoading(false);
     }
   };
+
+  useEffect(() => {
+    try {
+      if (selectedCapa?.id) {
+        localStorage.setItem('lms_selected_capa_id', selectedCapa.id);
+      } else {
+        localStorage.removeItem('lms_selected_capa_id');
+      }
+    } catch {}
+  }, [selectedCapa?.id]);
 
   useEffect(() => {
     loadData();

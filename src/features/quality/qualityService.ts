@@ -409,6 +409,14 @@ export const qualityService = {
       rawMap.set(makeMatKey(rm), rm);
     }
 
+    const d1QcMapByGrn = new Map<string, any>();
+    for (const row of d1QcRows) {
+      if (row?.id) d1QcMapByGrn.set(String(row.id), row);
+      if (row?.grn_id) d1QcMapByGrn.set(String(row.grn_id), row);
+      if (row?.grn_number) d1QcMapByGrn.set(String(row.grn_number), row);
+      if (row?.lot_internal_number) d1QcMapByGrn.set(String(row.lot_internal_number), row);
+    }
+
     const rawCodesToFetch = new Set<string>();
     const rawNamesToFetch = new Set<string>();
     const packagingCodesToFetch = new Set<string>();
@@ -419,8 +427,26 @@ export const qualityService = {
       const isFinalized = ['PASSED', 'PASSED_WITH_DEVIATION', 'REJECTED', 'RELEASED', 'RELEASE_DEVIATION'].includes(st);
       const stableId = grn.id ? (grn.id.startsWith('qc-rep-') ? grn.id : `qc-rep-${grn.id}`) : `qc-rep-${grn.grnNumber.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
       const existingMem = storedReports.find((r) => r.id === stableId || r.grnId === grn.id || r.grnNumber === grn.grnNumber);
-      // Skip master lookup only for finalized batches that already have saved parameters
-      if (isFinalized && ((existingMem?.parameters?.length || 0) > 0 || (grn.qcPayload?.parameters?.length || 0) > 0)) {
+      const matchedD1Quick =
+        d1QcMapByGrn.get(stableId) ||
+        (grn.id ? d1QcMapByGrn.get(String(grn.id)) : undefined) ||
+        (grn.grnNumber ? d1QcMapByGrn.get(String(grn.grnNumber)) : undefined) ||
+        (grn.internalLotNumber ? d1QcMapByGrn.get(String(grn.internalLotNumber)) : undefined);
+      let hasD1Params = false;
+      if (matchedD1Quick?.parameters_json) {
+        try {
+          const parsed =
+            typeof matchedD1Quick.parameters_json === 'string'
+              ? JSON.parse(matchedD1Quick.parameters_json)
+              : matchedD1Quick.parameters_json;
+          hasD1Params = Array.isArray(parsed) && parsed.length > 0;
+        } catch {}
+      }
+      // Skip master lookup for finalized batches that already have saved parameters
+      if (
+        isFinalized &&
+        (hasD1Params || (existingMem?.parameters?.length || 0) > 0 || (grn.qcPayload?.parameters?.length || 0) > 0)
+      ) {
         continue;
       }
 
