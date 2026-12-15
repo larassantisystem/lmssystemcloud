@@ -11,6 +11,7 @@ import {
   FileText,
   Lock,
   Plus,
+  Printer,
   Save,
   ShieldAlert,
   Users,
@@ -49,6 +50,7 @@ import {
 } from '../../../../core/google/officialReportPdfService';
 import { RcaCapaAiAssistantPanel } from '../shared/RcaCapaAiAssistantPanel';
 import { DeviationSixStepWorkspace } from './DeviationSixStepWorkspace';
+import { DeviationInvestigationFormModal } from './DeviationInvestigationFormModal';
 
 export type DeviationWorkspaceStep = 'detail' | 'review' | 'rca' | 'capa' | 'closure';
 
@@ -71,6 +73,7 @@ const DeviationLegacyDetailWorkspace: React.FC<DeviationDetailWorkspaceProps> = 
   const [showSop12Drawer, setShowSop12Drawer] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [pdfBusy, setPdfBusy] = useState(false);
+  const [showInvestigationForm, setShowInvestigationForm] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   // Linked CAPAs from Centralized CAPA Control Center
@@ -553,7 +556,15 @@ const DeviationLegacyDetailWorkspace: React.FC<DeviationDetailWorkspaceProps> = 
           </div>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setShowInvestigationForm(true)}
+            className="px-3 py-2 rounded-lg border border-orange-300 bg-orange-50 hover:bg-orange-100 text-orange-800 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 transition-colors"
+          >
+            <Printer className="w-3.5 h-3.5" />
+            <span>Form Investigasi</span>
+          </button>
           <button
             type="button"
             onClick={() => setShowSop12Drawer((v) => !v)}
@@ -1681,6 +1692,13 @@ const DeviationLegacyDetailWorkspace: React.FC<DeviationDetailWorkspaceProps> = 
           </div>
         </div>
       )}
+
+      <DeviationInvestigationFormModal
+        isOpen={showInvestigationForm}
+        onClose={() => setShowInvestigationForm(false)}
+        deviation={deviation}
+        defaultInvestigator={{ name: currentUser.name, nik: currentUser.nik }}
+      />
     </div>
   );
 };

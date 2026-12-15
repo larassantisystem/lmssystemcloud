@@ -9,6 +9,7 @@ import {
   Filter,
   Loader2,
   Plus,
+  Printer,
   RefreshCw,
   RotateCcw,
   Search,
@@ -33,6 +34,7 @@ import { capaService } from '../../services/capaService';
 import { CapaActionRecord, getCapaOverdueDays } from '../../types/capaTypes';
 import { DeviationCreateModal } from './DeviationCreateModal';
 import { DeviationDetailWorkspace } from './DeviationDetailWorkspace';
+import { DeviationInvestigationFormModal } from './DeviationInvestigationFormModal';
 import { formatDateDDMMMYYYY } from '../../../../utils/dateUtils';
 import {
   downloadPdfBlob,
@@ -91,6 +93,7 @@ export const DeviationModule: React.FC<DeviationModuleProps> = ({ currentUser })
 
   const [isCreateOpen, setIsCreateOpen] = useState(false);
   const [selectedDeviation, setSelectedDeviation] = useState<DeviationReport | null>(null);
+  const [investigationFormDeviation, setInvestigationFormDeviation] = useState<DeviationReport | null>(null);
   const [pdfExportingId, setPdfExportingId] = useState<string | null>(null);
   const [bannerError, setBannerError] = useState<string | null>(null);
 
@@ -978,6 +981,17 @@ export const DeviationModule: React.FC<DeviationModuleProps> = ({ currentUser })
                         <div className="inline-flex items-center justify-end gap-1.5">
                           <button
                             type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setInvestigationFormDeviation(deviation);
+                            }}
+                            title="Cetak Form Investigasi Lapangan (F-DQA-004-01)"
+                            className="p-1.5 rounded-lg border border-slate-200 bg-white hover:bg-orange-50 hover:border-orange-300 text-slate-600 hover:text-orange-700 transition-colors cursor-pointer"
+                          >
+                            <Printer className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
                             onClick={(e) => handleExportPdf(e, deviation, linkedCapas)}
                             disabled={pdfExportingId === deviation.id}
                             title="Ekspor PDF Laporan Deviasi CPKB"
@@ -1078,6 +1092,14 @@ export const DeviationModule: React.FC<DeviationModuleProps> = ({ currentUser })
           }
         }}
         currentUser={currentUser}
+      />
+
+      {/* Printable Field Investigation Form Modal */}
+      <DeviationInvestigationFormModal
+        isOpen={Boolean(investigationFormDeviation)}
+        onClose={() => setInvestigationFormDeviation(null)}
+        deviation={investigationFormDeviation}
+        defaultInvestigator={{ name: currentUser.name, nik: currentUser.nik }}
       />
     </div>
   );

@@ -3319,4 +3319,401 @@ export async function autoArchiveDeviationReportPdf(
   }
 }
 
+export interface DeviationInvestigationFormMeta {
+  investigatorName?: string;
+  investigatorNik?: string;
+  inspectionLocation?: string;
+  inspectionDate?: string;
+  inspectionTime?: string;
+}
+
+export async function generateDeviationInvestigationFormPdf(
+  deviation: DeviationReport,
+  meta: DeviationInvestigationFormMeta = {}
+): Promise<OfficialPdfPayload> {
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const margin = 12;
+  const contentWidth = pageWidth - margin * 2;
+  const verifyUrl = `https://larassanti.co.id/quality/deviation?no=${encodeURIComponent(
+    deviation.deviationNumber
+  )}&form=F-DQA-004-01`;
+
+  const [logoDataUrl, qrDataUrl] = await Promise.all([
+    loadLogoDataUrl(),
+    createQrDataUrl(verifyUrl),
+  ]);
+
+  let y = drawCompanyHeader(doc, {
+    logoDataUrl,
+    docNumber: 'F-DQA-004-01',
+    effectiveDate: '01 OKT 2026',
+    replacesDocNumber: 'F-DQA-004-00',
+    docTitle: 'FORMULIR INVESTIGASI LAPANGAN DEVIASI CPKB',
+    subTitle: `NO. DEVIASI: ${deviation.deviationNumber} • RISIKO: ${deviation.severity} • KATEGORI: ${
+      DEVIATION_CATEGORY_LABELS[deviation.category] || deviation.category
+    }`,
+    accentRgb: [194, 65, 12],
+  });
+
+  if (qrDataUrl) {
+    try {
+      doc.addImage(qrDataUrl, 'PNG', margin + contentWidth - 15, 27.2, 13, 13, undefined, 'FAST');
+    } catch {}
+  }
+
+  const v2Wf = isDeviationV2(deviation) ? deviation.workflowData : undefined;
+  const slaDays = getDeviationSlaDays(deviation.severity);
+  const ageDays = getDeviationAgeDays(deviation);
+  const incidentDateText = v2Wf?.incidentDate
+    ? formatDateDDMMMYYYY(v2Wf.incidentDate)
+    : formatDateDDMMMYYYY(deviation.createdAt);
+  const targetDeptsText =
+    (deviation.targetDepartments || []).map((d) => getDeviationDepartmentLabel(d)).join(', ') || '-';
+  const immediateActionText =
+    v2Wf?.immediateAction?.trim() ||
+    (v2Wf?.qaTriage?.triageNotes?.trim() ? `Triase QA: ${v2Wf.qaTriage.triageNotes.trim()}` : '-');
+  const quarantineText = v2Wf?.batchQuarantine?.required
+    ? `${v2Wf.batchQuarantine.executed ? 'SUDAH DIKARANTINA / HOLD' : 'PERLU KARANTINA'} — Lot/Ref: ${
+        v2Wf.batchQuarantine.lotRef || deviation.batchNumber || '-'
+      }${v2Wf.batchQuarantine.holdNote ? ` (${v2Wf.batchQuarantine.holdNote})` : ''}`
+    : v2Wf?.batchQuarantine?.executed
+    ? `Batch Di-Hold (${v2Wf.batchQuarantine.lotRef || deviation.batchNumber || '-'})`
+    : 'Tidak memerlukan karantina khusus / cek fisik di area';
+
+  // Section I: Identitas Deviasi, Produk, Batch & Containment Awal
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.5);
+  doc.setTextColor(15, 23, 42);
+  doc.text('I. INFORMASI DEVIASI, PRODUK / MATERIAL & CONTAINMENT AWAL', margin, y);
+  y += 2;
+
+  autoTable(doc, {
+    startY: y,
+    margin: { left: margin, right: margin },
+    theme: 'grid',
+    styles: {
+      fontSize: 7.4,
+      cellPadding: 1.8,
+      textColor: [15, 23, 42],
+      lineColor: [148, 163, 184],
+      lineWidth: 0.2,
+      valign: 'top',
+    },
+    columnStyles: {
+      0: { fillColor: [248, 250, 252], fontStyle: 'bold', cellWidth: 34 },
+      1: { cellWidth: 59 },
+      2: { fillColor: [248, 250, 252], fontStyle: 'bold', cellWidth: 34 },
+      3: { cellWidth: contentWidth - 127 },
+    },
+    body: [
+      [
+        'No. Tiket Deviasi',
+        { content: deviation.deviationNumber, styles: { fontStyle: 'bold' } },
+        'Tgl Kejadian / Lapor',
+        `${incidentDateText} / ${formatDateDDMMMYYYY(deviation.createdAt)}`,
+      ],
+      [
+        'Judul Penyimpangan',
+        { content: deviation.title || '-', colSpan: 3, styles: { fontStyle: 'bold' } },
+      ],
+      [
+        'Pelapor / Dept Asal',
+        `${deviation.initiatorName} (${deviation.initiatorNik}) · ${getDeviationDepartmentLabel(
+          deviation.department
+        )}`,
+        'SLA / Dept Terkait',
+        `Target ${slaDays} HK (Umur ${ageDays} HK) · ${targetDeptsText}`,
+      ],
+      [
+        'Nomor Batch / Lot',
+        { content: deviation.batchNumber || '......................... (Isi bila ada)', styles: { fontStyle: 'bold' } },
+        'Produk / Material',
+        [deviation.materialCode, deviation.materialName].filter(Boolean).join(' - ') ||
+          '......................... (Isi bila ada)',
+      ],
+      [
+        'Kronologi Awal',
+        { content: deviation.description || '-', colSpan: 3 },
+      ],
+      [
+        'Containment Awal',
+        { content: immediateActionText, colSpan: 3 },
+      ],
+      [
+        'Status Karantina Batch',
+        { content: quarantineText, colSpan: 3 },
+      ],
+    ],
+  });
+
+  y = (doc as any).lastAutoTable.finalY + 4;
+
+  // Section II: Penugasan & Checklist Observasi Lapangan
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.5);
+  doc.setTextColor(15, 23, 42);
+  doc.text('II. PENUGASAN INVESTIGATOR & CHECKLIST OBSERVASI LAPANGAN', margin, y);
+  y += 2;
+
+  const invNameDisplay = meta.investigatorName?.trim()
+    ? `${meta.investigatorName.trim()}${meta.investigatorNik?.trim() ? ` (${meta.investigatorNik.trim()})` : ''}`
+    : '....................................................';
+  const locDisplay = meta.inspectionLocation?.trim() || '....................................................';
+  const inspDateDisplay = meta.inspectionDate?.trim()
+    ? `${formatDateDDMMMYYYY(meta.inspectionDate)}${meta.inspectionTime?.trim() ? ` · Pukul ${meta.inspectionTime.trim()}` : ' · Pukul ........ WIB'}`
+    : '........ / ........ / 20.... · Pukul ........ WIB';
+
+  autoTable(doc, {
+    startY: y,
+    margin: { left: margin, right: margin },
+    theme: 'grid',
+    styles: {
+      fontSize: 7.4,
+      cellPadding: 1.8,
+      textColor: [15, 23, 42],
+      lineColor: [148, 163, 184],
+      lineWidth: 0.2,
+    },
+    columnStyles: {
+      0: { fillColor: [248, 250, 252], fontStyle: 'bold', cellWidth: 34 },
+      1: { cellWidth: 59 },
+      2: { fillColor: [248, 250, 252], fontStyle: 'bold', cellWidth: 34 },
+      3: { cellWidth: contentWidth - 127 },
+    },
+    body: [
+      ['Investigator Lapangan', invNameDisplay, 'Waktu Turun Lapangan', inspDateDisplay],
+      ['Lokasi / Area Kejadian', { content: locDisplay, colSpan: 3 }],
+    ],
+  });
+
+  y = (doc as any).lastAutoTable.finalY + 2.5;
+
+  const observationChecklist = [
+    'Kondisi fisik & kebersihan area, mesin, dan peralatan yang terlibat saat kejadian',
+    'Parameter proses, setting mesin, status kalibrasi, serta kondisi ruangan (suhu / RH / tekanan)',
+    'Ketersediaan & kepatuhan pelaksanaan SOP, Instruksi Kerja, serta Catatan Pengolahan/Pengemasan Bets',
+    'Kejelasan identitas label status, segel karantina/hold, penandaan batch, dan pemisahan barang',
+    'Kondisi fisik bahan baku/kemas/produk ruahan/jadi dan ketersediaan sampel pembanding (retain)',
+    'Riwayat line clearance, pembersihan terakhir, atau perubahan/perbaikan alat sebelum deviasi terjadi',
+    'Kondisi & kepatuhan personel di area kerja (kelengkapan APD, pembagian tugas, beban kerja)',
+  ];
+
+  autoTable(doc, {
+    startY: y,
+    margin: { left: margin, right: margin },
+    theme: 'grid',
+    headStyles: {
+      fillColor: [15, 23, 42],
+      textColor: [255, 255, 255],
+      fontStyle: 'bold',
+      fontSize: 7.2,
+      cellPadding: 1.8,
+    },
+    styles: {
+      fontSize: 7.2,
+      cellPadding: 2,
+      textColor: [15, 23, 42],
+      lineColor: [148, 163, 184],
+      lineWidth: 0.2,
+      minCellHeight: 11,
+      valign: 'middle',
+    },
+    columnStyles: {
+      0: { cellWidth: 8, halign: 'center', fontStyle: 'bold' },
+      1: { cellWidth: 74 },
+      2: { cellWidth: 32, halign: 'center', fontSize: 6.8 },
+      3: { cellWidth: contentWidth - 114 },
+    },
+    head: [['No', 'Aspek Pemeriksaan Lapangan CPKB', 'Temuan', 'Catatan Observasi & Nilai Aktual (Tulis Tangan)']],
+    body: observationChecklist.map((item, idx) => [
+      String(idx + 1),
+      item,
+      '[ ] Sesuai\n[ ] Menyimpang  [ ] N/A',
+      '',
+    ]),
+  });
+
+  y = (doc as any).lastAutoTable.finalY + 3;
+
+  // Handwritten Observation Summary Box at bottom of Page 1 (if space remains, else move cleanly)
+  if (y + 34 > 282) {
+    doc.addPage();
+    y = 14;
+  }
+  doc.setDrawColor(148, 163, 184);
+  doc.setFillColor(248, 250, 252);
+  doc.rect(margin, y, contentWidth, 6, 'FD');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.4);
+  doc.setTextColor(15, 23, 42);
+  doc.text('Catatan Tambahan Hasil Observasi Visual, Pengukuran Alat, & Kondisi Lokasi (Tulis Tangan):', margin + 2.5, y + 4.1);
+  doc.setFillColor(255, 255, 255);
+  doc.rect(margin, y + 6, contentWidth, 26, 'FD');
+  doc.setDrawColor(203, 213, 225);
+  for (let lineY = y + 12.5; lineY < y + 31; lineY += 6) {
+    doc.line(margin + 2.5, lineY, margin + contentWidth - 2.5, lineY);
+  }
+
+  // Always start Page 2 cleanly for Interviews, Evidence Checklist & Signatures
+  doc.addPage();
+  let y2 = 12;
+
+  // Compact Page 2 Header
+  doc.setFillColor(248, 250, 252);
+  doc.setDrawColor(148, 163, 184);
+  doc.rect(margin, y2, contentWidth, 13, 'FD');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.5);
+  doc.setTextColor(15, 23, 42);
+  doc.text('PT. LARASSANTI MAKMUR SEJAHTERA • FORMULIR INVESTIGASI LAPANGAN DEVIASI CPKB', margin + 3, y2 + 5);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7.4);
+  doc.setTextColor(51, 65, 85);
+  doc.text(
+    `No. Deviasi: ${deviation.deviationNumber}   |   No. Formulir: F-DQA-004-01   |   Batch: ${
+      deviation.batchNumber || '-'
+    }   |   Halaman 2 dari 2`,
+    margin + 3,
+    y2 + 10
+  );
+  if (qrDataUrl) {
+    try {
+      doc.addImage(qrDataUrl, 'PNG', margin + contentWidth - 11.5, y2 + 1.2, 10.5, 10.5, undefined, 'FAST');
+    } catch {}
+  }
+
+  y2 += 18;
+
+  // Section III: Catatan Wawancara Personel / Saksi Lapangan
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.5);
+  doc.setTextColor(15, 23, 42);
+  doc.text('III. CATATAN WAWANCARA PERSONEL / SAKSI LAPANGAN', margin, y2);
+  y2 += 2;
+
+  autoTable(doc, {
+    startY: y2,
+    margin: { left: margin, right: margin },
+    theme: 'grid',
+    headStyles: {
+      fillColor: [15, 23, 42],
+      textColor: [255, 255, 255],
+      fontStyle: 'bold',
+      fontSize: 7.2,
+      cellPadding: 1.8,
+    },
+    styles: {
+      fontSize: 7.2,
+      cellPadding: 2,
+      textColor: [15, 23, 42],
+      lineColor: [148, 163, 184],
+      lineWidth: 0.2,
+      minCellHeight: 22,
+      valign: 'top',
+    },
+    columnStyles: {
+      0: { cellWidth: 8, halign: 'center', fontStyle: 'bold' },
+      1: { cellWidth: 46 },
+      2: { cellWidth: 16, halign: 'center' },
+      3: { cellWidth: contentWidth - 70 },
+    },
+    head: [['No', 'Nama Lengkap / NIK / Jabatan & Dept', 'Jam', 'Ringkasan Keterangan / Kronologi Menurut Personel (Tulis Tangan)']],
+    body: [
+      ['1', 'Nama:\nNIK / Dept:', '', ''],
+      ['2', 'Nama:\nNIK / Dept:', '', ''],
+      ['3', 'Nama:\nNIK / Dept:', '', ''],
+      ['4', 'Nama:\nNIK / Dept:', '', ''],
+    ],
+  });
+
+  y2 = (doc as any).lastAutoTable.finalY + 6;
+
+  // Section IV: Ringkasan Awal Investigator
+  doc.setDrawColor(148, 163, 184);
+  doc.setFillColor(248, 250, 252);
+  doc.rect(margin, y2, contentWidth, 6, 'FD');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.4);
+  doc.setTextColor(15, 23, 42);
+  doc.text('IV. RINGKASAN AWAL TEMUAN INVESTIGATOR & TINDAK LANJUT SEMENTARA (TULIS TANGAN)', margin + 2.5, y2 + 4.1);
+  doc.setFillColor(255, 255, 255);
+  doc.rect(margin, y2 + 6, contentWidth, 42, 'FD');
+  doc.setDrawColor(203, 213, 225);
+  for (let lineY = y2 + 13; lineY < y2 + 46; lineY += 6.5) {
+    doc.line(margin + 2.5, lineY, margin + contentWidth - 2.5, lineY);
+  }
+
+  y2 += 54;
+
+  // Section V: Pengesahan & Tanda Tangan Lapangan
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.5);
+  doc.setTextColor(15, 23, 42);
+  doc.text('V. PENGESAHAN & TANDA TANGAN INVESTIGASI LAPANGAN', margin, y2);
+  y2 += 2.5;
+
+  const boxGap = 4;
+  const sigBoxW = (contentWidth - boxGap * 2) / 3;
+  const sigBoxH = 38;
+  const sigRoles = [
+    {
+      title: 'Dilaksanakan Oleh (Investigator)',
+      nameVal: meta.investigatorName?.trim() || '............................................',
+      nikVal: meta.investigatorNik?.trim() || '....................',
+    },
+    {
+      title: 'Saksi / Perwakilan Dept. Area',
+      nameVal: '............................................',
+      nikVal: '....................',
+    },
+    {
+      title: 'Diterima & Diverifikasi (QA / QM)',
+      nameVal: '............................................',
+      nikVal: '....................',
+    },
+  ];
+
+  sigRoles.forEach((role, idx) => {
+    const bx = margin + idx * (sigBoxW + boxGap);
+    doc.setDrawColor(148, 163, 184);
+    doc.setFillColor(248, 250, 252);
+    doc.rect(bx, y2, sigBoxW, 7, 'FD');
+    doc.setFillColor(255, 255, 255);
+    doc.rect(bx, y2 + 7, sigBoxW, sigBoxH - 7, 'FD');
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.2);
+    doc.setTextColor(15, 23, 42);
+    doc.text(role.title, bx + sigBoxW / 2, y2 + 4.7, { align: 'center' });
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(6.8);
+    doc.setTextColor(71, 85, 105);
+    doc.text('(Tanda Tangan)', bx + sigBoxW / 2, y2 + 21, { align: 'center' });
+
+    doc.setTextColor(15, 23, 42);
+    doc.text(`Nama : ${role.nameVal}`, bx + 2.5, y2 + 28.5);
+    doc.text(`NIK  : ${role.nikVal}`, bx + 2.5, y2 + 32.5);
+    doc.text('Tgl / Jam : ........ / ........ / 20....', bx + 2.5, y2 + 36.3);
+  });
+
+  drawFooter(
+    doc,
+    `FORM INVESTIGASI LAPANGAN DEVIASI CPKB #${deviation.deviationNumber} • PT. Larassanti Makmur Sejahtera`,
+    'Form: F-DQA-004-01 • Audit Mutu CPKB'
+  );
+
+  const fileName = `Form_Investigasi_Deviasi_${sanitizeFilePart(deviation.deviationNumber)}.pdf`;
+
+  return {
+    blob: doc.output('blob'),
+    fileName,
+    folderCategory: 'regulatory',
+    description: `Formulir Investigasi Lapangan Deviasi CPKB (${deviation.deviationNumber}) - ${deviation.title}`,
+    documentLabel: `Form Investigasi ${deviation.deviationNumber}`,
+  };
+}
+
+
 

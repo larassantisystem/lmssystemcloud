@@ -13,6 +13,7 @@ import {
   Loader2,
   Lock,
   Plus,
+  Printer,
   RotateCcw,
   Upload,
 } from 'lucide-react';
@@ -62,6 +63,7 @@ import { formatDateDDMMMYYYY } from '../../../../utils/dateUtils';
 import { RcaCapaAiAssistantPanel } from '../shared/RcaCapaAiAssistantPanel';
 import { TieredRcaWorkspace } from '../shared/TieredRcaWorkspace';
 import { CapaCreateModal } from '../capa/CapaCreateModal';
+import { DeviationInvestigationFormModal } from './DeviationInvestigationFormModal';
 import {
   RcaAiAnalysisStage,
   RcaCapaAiAnalysisResult,
@@ -235,6 +237,7 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
   const saving = savingKey !== null;
   const [pdfBusyKey, setPdfBusyKey] = useState<string | null>(null);
   const pdfBusy = pdfBusyKey !== null;
+  const [showInvestigationForm, setShowInvestigationForm] = useState(false);
   const [lastSavedNotice, setLastSavedNotice] = useState<{ step: number; text: string } | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
@@ -1248,6 +1251,15 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setShowInvestigationForm(true)}
+            className="px-3 py-1.5 rounded-lg border border-orange-300 bg-orange-50 hover:bg-orange-100 text-orange-800 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 transition-colors"
+          >
+            <Printer className="w-3.5 h-3.5 shrink-0" />
+            <span>Form Investigasi</span>
+          </button>
+
           <button
             type="button"
             onClick={openCentralCapaMenu}
@@ -2869,6 +2881,14 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
           loadLinkedCapas(true);
           showToast('success', 'Tindakan CAPA baru ditambahkan ke Kontrol CAPA Terpusat.');
         }}
+      />
+
+      {/* Printable Field Investigation Form Modal */}
+      <DeviationInvestigationFormModal
+        isOpen={showInvestigationForm}
+        onClose={() => setShowInvestigationForm(false)}
+        deviation={deviation}
+        defaultInvestigator={{ name: currentUser.name, nik: currentUser.nik }}
       />
     </div>
   );
