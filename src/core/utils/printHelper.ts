@@ -167,6 +167,7 @@ export function printHtmlElement(
     <html>
       <head>
         <meta charset="utf-8" />
+        <base href="${window.location.origin}/" />
         <title>${options.title || 'Dokumen Resmi CPKB'}</title>
         ${styleElements}
         <style>

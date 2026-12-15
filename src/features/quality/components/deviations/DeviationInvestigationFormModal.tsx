@@ -261,44 +261,44 @@ export const DeviationInvestigationFormModal: React.FC<DeviationInvestigationFor
           <div className="print-page bg-white text-slate-900 shadow-xl border border-slate-300 px-[12mm] py-[10mm] min-h-[297mm] print:min-h-[274mm] print:p-0 print:border-0 print:shadow-none flex flex-col justify-between box-border">
             <div className="space-y-3">
               {/* Official Kop Perusahaan & Doc Control */}
-              <div className="border-b-2 border-slate-900 pb-2.5 flex items-start justify-between gap-3">
-                <div className="flex items-start gap-3">
-                  <div className="w-14 h-11 rounded border border-slate-300 flex items-center justify-center bg-white shrink-0 overflow-hidden">
+              <div className="border-b-2 border-slate-900 pb-2.5 flex flex-row items-center justify-between gap-3">
+                <div className="flex flex-row items-center gap-3 min-w-0 flex-1">
+                  <div className="w-[18mm] h-[14mm] p-1 rounded border border-slate-300 flex items-center justify-center bg-white shrink-0">
                     {!logoFailed ? (
                       <img
                         src="/logo.png"
                         alt="PT. Larassanti Makmur Sejahtera"
                         referrerPolicy="no-referrer"
                         onError={() => setLogoFailed(true)}
-                        className="w-12 h-9 object-contain"
+                        className="w-[15mm] h-[11.5mm] object-contain"
                       />
                     ) : (
                       <span className="text-[10px] font-bold text-slate-700">LMS</span>
                     )}
                   </div>
-                  <div>
-                    <div className="text-[13px] font-extrabold tracking-tight text-slate-900 leading-tight">
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[13px] font-extrabold tracking-tight text-slate-900 leading-tight uppercase">
                       PT. LARASSANTI MAKMUR SEJAHTERA
                     </div>
-                    <div className="text-[9.5px] font-semibold text-slate-700 mt-0.5">
+                    <div className="text-[9px] font-semibold text-slate-700 mt-0.5 leading-tight">
                       Industri Kosmetika & Personal Care · Sertifikasi CPKB Golongan A
                     </div>
-                    <div className="text-[8.5px] text-slate-600 mt-0.5">
+                    <div className="text-[8px] text-slate-600 mt-0.5 leading-tight">
                       Jl. Pembangunan 3 No.38 A, B, C, D, RT.002/RW.001, Batusari, Batuceper, Tangerang 15121
                     </div>
                   </div>
                 </div>
 
-                <div className="border border-slate-300 bg-slate-50 rounded px-2.5 py-1.5 text-[8.5px] leading-snug shrink-0 min-w-[48mm] tabular-nums">
-                  <div className="flex justify-between gap-2">
+                <div className="border border-slate-300 bg-slate-50 rounded px-2.5 py-1.5 text-[8px] leading-snug shrink-0 w-[54mm] tabular-nums">
+                  <div className="flex items-center justify-between gap-1.5 whitespace-nowrap">
                     <span className="text-slate-600">No. Dokumen</span>
                     <span className="font-mono font-bold text-slate-900">: F-DQA-004-01</span>
                   </div>
-                  <div className="flex justify-between gap-2">
+                  <div className="flex items-center justify-between gap-1.5 whitespace-nowrap">
                     <span className="text-slate-600">Tgl Berlaku</span>
                     <span className="font-semibold text-slate-900">: 01 OKT 2026</span>
                   </div>
-                  <div className="flex justify-between gap-2">
+                  <div className="flex items-center justify-between gap-1.5 whitespace-nowrap">
                     <span className="text-slate-600">Mengganti</span>
                     <span className="font-mono text-slate-800">: F-DQA-004-00</span>
                   </div>
@@ -306,17 +306,18 @@ export const DeviationInvestigationFormModal: React.FC<DeviationInvestigationFor
               </div>
 
               {/* Banner Title + QR */}
-              <div className="flex items-center justify-between gap-3 border-b border-slate-300 pb-2">
-                <div className="flex-1 text-center">
-                  <h1 className="text-[12px] font-extrabold tracking-wide text-slate-900 uppercase">
+              <div className="flex flex-row items-center justify-between gap-3 border-b border-slate-300 pb-2">
+                <div className="w-[13mm] shrink-0" aria-hidden="true" />
+                <div className="flex-1 text-center min-w-0">
+                  <h1 className="text-[12px] font-extrabold tracking-wide text-slate-900 uppercase leading-tight">
                     FORMULIR INVESTIGASI LAPANGAN DEVIASI CPKB
                   </h1>
-                  <p className="text-[9.5px] font-bold text-orange-700 mt-0.5 tabular-nums">
+                  <p className="text-[9px] font-bold text-orange-700 mt-0.5 tabular-nums leading-tight">
                     NO. DEVIASI: {deviation.deviationNumber} · RISIKO: {deviation.severity} · KATEGORI:{' '}
                     {DEVIATION_CATEGORY_LABELS[deviation.category] || deviation.category}
                   </p>
                 </div>
-                <QrCodeBadge value={verifyUrl} size={44} className="shrink-0" />
+                <QrCodeBadge value={verifyUrl} size={46} className="shrink-0 print:shadow-none" />
               </div>
 
               {/* Section I: Info Deviasi, Produk, Batch & Containment Awal */}

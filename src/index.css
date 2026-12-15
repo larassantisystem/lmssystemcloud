@@ -65,7 +65,7 @@
   body.printing-label > .fixed,
   body.printing-label > [class*="fixed"],
   .overflow-y-auto,
-  [class*="overflow-"] {
+  [class*="overflow-"]:not(.print-page):not(.print-page *) {
     position: static !important;
     display: block !important;
     overflow: visible !important;
