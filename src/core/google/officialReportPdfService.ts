@@ -32,6 +32,7 @@ import {
   COMPLAINT_STATUS_LABELS,
   COMPLAINT_VALIDITY_LABELS,
   COMPLAINT_RESOLUTION_LABELS,
+  INVESTIGATION_DEPARTMENT_LABELS,
   INVESTIGATION_TASK_STATUS_LABELS,
   INITIAL_SUSPECTED_ORIGIN_LABELS,
   formatComplaintExpiredDate,
@@ -58,6 +59,7 @@ import {
 import {
   FISHBONE_CATEGORY_LABEL_MAP,
   getActiveWhyBranches,
+  getWhyBranchStepDetails,
 } from '../../features/quality/utils/tieredRcaUtils';
 
 export interface DriveArchiveQueueMeta {
@@ -1484,7 +1486,7 @@ function renderTieredRcaPdfSection(
         combinedBody.push([
           {
             content: `Faktor Terpilih ${idx + 1} (${FISHBONE_CATEGORY_LABEL_MAP[hyp.category] || hyp.category}) · ${hyp.factorTitle || '-'}`,
-            colSpan: 2,
+            colSpan: 3,
             styles: { fillColor: [248, 250, 252], fontStyle: 'bold', textColor: [15, 23, 42] },
           },
         ]);
@@ -1493,18 +1495,38 @@ function renderTieredRcaPdfSection(
             content: 'Hasil Investigasi / Bukti',
             styles: { fontStyle: 'bold', textColor: [71, 85, 105] },
           },
-          hyp.investigationNotes?.trim() || '-',
+          {
+            content: hyp.investigationNotes?.trim() || '-',
+            colSpan: 2,
+          },
         ]);
 
-        const steps = (matchedBranch?.steps || []).map((s) => String(s || '').trim()).filter(Boolean);
-        if (steps.length > 0) {
-          steps.forEach((stepText, sIdx) => {
+        const stepDetails = getWhyBranchStepDetails(matchedBranch).filter(
+          (d) => d.why.trim() || d.because.trim()
+        );
+        if (stepDetails.length > 0) {
+          combinedBody.push([
+            {
+              content: 'Langkah',
+              styles: { fillColor: [241, 245, 249], fontStyle: 'bold', textColor: [71, 85, 105] },
+            },
+            {
+              content: 'Pertanyaan (Why)',
+              styles: { fillColor: [241, 245, 249], fontStyle: 'bold', textColor: [71, 85, 105] },
+            },
+            {
+              content: 'Jawaban (Because)',
+              styles: { fillColor: [241, 245, 249], fontStyle: 'bold', textColor: [71, 85, 105] },
+            },
+          ]);
+          stepDetails.forEach((detail, sIdx) => {
             combinedBody.push([
               {
                 content: `Why ${sIdx + 1}`,
                 styles: { fontStyle: 'bold', textColor: [71, 85, 105] },
               },
-              stepText,
+              detail.why || '-',
+              detail.because || '-',
             ]);
           });
         } else {
@@ -1513,7 +1535,10 @@ function renderTieredRcaPdfSection(
               content: 'Penelusuran Why',
               styles: { fontStyle: 'bold', textColor: [71, 85, 105] },
             },
-            'Belum ada rincian langkah Why pada faktor terpilih ini.',
+            {
+              content: 'Belum ada rincian langkah Why pada faktor terpilih ini.',
+              colSpan: 2,
+            },
           ]);
         }
 
@@ -1525,6 +1550,7 @@ function renderTieredRcaPdfSection(
             },
             {
               content: matchedBranch.branchRootCause.trim(),
+              colSpan: 2,
               styles: { fontStyle: 'bold', textColor: [15, 23, 42] },
             },
           ]);
@@ -1535,20 +1561,48 @@ function renderTieredRcaPdfSection(
         combinedBody.push([
           {
             content: `Faktor Terpilih ${bIdx + 1} (${FISHBONE_CATEGORY_LABEL_MAP[branch.category] || branch.category}) · ${branch.causeTitle || '-'}`,
-            colSpan: 2,
+            colSpan: 3,
             styles: { fillColor: [248, 250, 252], fontStyle: 'bold', textColor: [15, 23, 42] },
           },
         ]);
-        const steps = (branch.steps || []).map((s) => String(s || '').trim()).filter(Boolean);
-        (steps.length > 0 ? steps : ['-']).forEach((stepText, sIdx) => {
+        const stepDetails = getWhyBranchStepDetails(branch).filter(
+          (d) => d.why.trim() || d.because.trim()
+        );
+        if (stepDetails.length > 0) {
           combinedBody.push([
             {
-              content: `Why ${sIdx + 1}`,
+              content: 'Langkah',
+              styles: { fillColor: [241, 245, 249], fontStyle: 'bold', textColor: [71, 85, 105] },
+            },
+            {
+              content: 'Pertanyaan (Why)',
+              styles: { fillColor: [241, 245, 249], fontStyle: 'bold', textColor: [71, 85, 105] },
+            },
+            {
+              content: 'Jawaban (Because)',
+              styles: { fillColor: [241, 245, 249], fontStyle: 'bold', textColor: [71, 85, 105] },
+            },
+          ]);
+          stepDetails.forEach((detail, sIdx) => {
+            combinedBody.push([
+              {
+                content: `Why ${sIdx + 1}`,
+                styles: { fontStyle: 'bold', textColor: [71, 85, 105] },
+              },
+              detail.why || '-',
+              detail.because || '-',
+            ]);
+          });
+        } else {
+          combinedBody.push([
+            {
+              content: 'Why 1',
               styles: { fontStyle: 'bold', textColor: [71, 85, 105] },
             },
-            stepText,
+            '-',
+            '-',
           ]);
-        });
+        }
         if (branch.branchRootCause?.trim()) {
           combinedBody.push([
             {
@@ -1557,6 +1611,7 @@ function renderTieredRcaPdfSection(
             },
             {
               content: branch.branchRootCause.trim(),
+              colSpan: 2,
               styles: { fontStyle: 'bold', textColor: [15, 23, 42] },
             },
           ]);
@@ -1565,9 +1620,15 @@ function renderTieredRcaPdfSection(
     } else {
       combinedBody.push([
         { content: 'Status Penyaringan Fishbone', styles: { fontStyle: 'bold', textColor: [71, 85, 105] } },
-        'Belum ada faktor Fishbone berstatus Terpilih untuk didalami ke rantai Why.',
+        {
+          content: 'Belum ada faktor Fishbone berstatus Terpilih untuk didalami ke rantai Why.',
+          colSpan: 2,
+        },
       ]);
     }
+
+    const whyNumColW = 24;
+    const qaColW = (contentWidth - whyNumColW) / 2;
 
     autoTable(doc, {
       startY: y,
@@ -1575,11 +1636,12 @@ function renderTieredRcaPdfSection(
       theme: 'grid',
       styles: { fontSize: 7.2, cellPadding: 1.8, textColor: [15, 23, 42], lineColor: [203, 213, 225] },
       headStyles: { fillColor: [241, 245, 249], textColor: [15, 23, 42], fontStyle: 'bold' },
-      head: [[{ content: `${roman}.A. FAKTOR FISHBONE TERPILIH & PENELUSURAN WHY BERANTAI`, colSpan: 2 }]],
+      head: [[{ content: `${roman}.A. FAKTOR FISHBONE TERPILIH & PENELUSURAN WHY BERANTAI`, colSpan: 3 }]],
       body: combinedBody,
       columnStyles: {
-        0: { cellWidth: 44 },
-        1: { cellWidth: contentWidth - 44 },
+        0: { cellWidth: whyNumColW },
+        1: { cellWidth: qaColW },
+        2: { cellWidth: qaColW },
       },
     });
     y = ((doc as any).lastAutoTable?.finalY || y + 36) + 2.5;
@@ -3018,16 +3080,16 @@ export async function generateDeviationReportPdf(
 
   y = ((doc as any).lastAutoTable?.finalY || y + 40) + 4;
 
-  // II. Product Recovery — Tindakan Penyelamatan & Status Rilis Bulk
+  // II. Product Recovery
   const pr = v2Wf?.productRecovery;
   const prStatusLabel = PRODUCT_RECOVERY_STATUS_LABELS[pr?.status || 'PENDING'];
   const prRows: Array<[string, string]> = [
     ['Status Product Recovery', prStatusLabel],
-    ['Metode Penyelamatan Bulk', pr?.recoveryMethod?.trim() || '-'],
-    ['Batch / Tanki / Qty Bulk', pr?.bulkLotRef?.trim() || deviation.batchNumber || '-'],
-    ['Tindakan Penyelamatan Bulk', pr?.actionPlan?.trim() || '-'],
+    ['Metode Product Recovery', pr?.recoveryMethod?.trim() || '-'],
+    ['Batch / Tanki / Qty', pr?.bulkLotRef?.trim() || deviation.batchNumber || '-'],
+    ['Uraian Tindakan Recovery', pr?.actionPlan?.trim() || '-'],
     ['Hasil Uji Ulang QC Pasca-Recovery', pr?.retestResult?.trim() || '-'],
-    ['Keputusan Rilis Bulk (QA/QC)', pr?.releaseDecisionNote?.trim() || '-'],
+    ['Keputusan Rilis (QA/QC)', pr?.releaseDecisionNote?.trim() || '-'],
     [
       'PIC & Target Recovery',
       [
@@ -3045,7 +3107,7 @@ export async function generateDeviationReportPdf(
     theme: 'grid',
     styles: { fontSize: 7.2, cellPadding: 1.8, textColor: [15, 23, 42], lineColor: [203, 213, 225] },
     headStyles: { fillColor: [241, 245, 249], textColor: [15, 23, 42], fontStyle: 'bold' },
-    head: [[{ content: 'II. PRODUCT RECOVERY — PENYELAMATAN & STATUS RILIS BULK', colSpan: 2 }]],
+    head: [[{ content: 'II. PRODUCT RECOVERY', colSpan: 2 }]],
     body: prRows,
     columnStyles: {
       0: { cellWidth: 46, fontStyle: 'bold', textColor: [71, 85, 105] },
@@ -3728,6 +3790,427 @@ export async function generateDeviationInvestigationFormPdf(
     folderCategory: 'regulatory',
     description: `Formulir Investigasi Lapangan Deviasi CPKB (${deviation.deviationNumber}) - ${deviation.title}`,
     documentLabel: `Form Investigasi ${deviation.deviationNumber}`,
+  };
+}
+
+export interface ComplaintInvestigationFormMeta {
+  investigatorName?: string;
+  investigatorNik?: string;
+  inspectionLocation?: string;
+  inspectionDate?: string;
+  inspectionTime?: string;
+}
+
+export async function generateComplaintInvestigationFormPdf(
+  complaint: QualityComplaintRecord,
+  meta: ComplaintInvestigationFormMeta = {}
+): Promise<OfficialPdfPayload> {
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const margin = 12;
+  const contentWidth = pageWidth - margin * 2;
+  const verifyUrl = `https://larassanti.co.id/quality/complaint?no=${encodeURIComponent(
+    complaint.complaintNumber
+  )}&form=F-DQA-005-01`;
+
+  const [logoDataUrl, qrDataUrl] = await Promise.all([
+    loadLogoDataUrl(),
+    createQrDataUrl(verifyUrl),
+  ]);
+
+  let y = drawCompanyHeader(doc, {
+    logoDataUrl,
+    docNumber: 'F-DQA-005-01',
+    effectiveDate: '01 OKT 2026',
+    replacesDocNumber: 'F-DQA-005-00',
+    docTitle: 'FORMULIR INVESTIGASI KELUHAN PELANGGAN CPKB',
+    subTitle: `NO. KOMPLAIN: ${complaint.complaintNumber} • RISIKO: ${complaint.severity} • KATEGORI: ${
+      complaint.complaintCategory || '-'
+    }`,
+    accentRgb: [15, 23, 42],
+  });
+
+  if (qrDataUrl) {
+    try {
+      doc.addImage(qrDataUrl, 'PNG', margin + contentWidth - 15, 27.2, 13, 13, undefined, 'FAST');
+    } catch {}
+  }
+
+  const batchListText =
+    complaint.affectedBatches && complaint.affectedBatches.length > 0
+      ? complaint.affectedBatches
+          .map(
+            (b) =>
+              `${b.batchNumber || '-'}${
+                b.expiredDate ? ` (Exp: ${formatComplaintExpiredDate(b.expiredDate)})` : ''
+              }`
+          )
+          .join('; ')
+      : complaint.batchNumber || '-';
+
+  const containmentText = complaint.batchActions?.quarantineTriggered
+    ? `KARANTINA / HOLD AKTIF (${complaint.batchActions.quarantineLotRef || complaint.batchNumber || '-'})${
+        complaint.batchActions.quarantineQtyNote ? ` — ${complaint.batchActions.quarantineQtyNote}` : ''
+      }`
+    : complaint.investigation?.containment?.warehouseHoldExecuted
+    ? 'Hold stok gudang telah dilaksanakan'
+    : complaint.investigation?.containment?.containmentActionPlan?.trim() ||
+      complaint.investigation?.containment?.coordinationNotes?.trim() ||
+      'Belum memerlukan karantina / verifikasi fisik area & retain sample';
+
+  const sampleText = complaint.physicalSampleReceived
+    ? `Diterima (${
+        complaint.physicalSampleReceivedDate
+          ? formatDateDDMMMYYYY(complaint.physicalSampleReceivedDate)
+          : 'Tgl tidak dicatat'
+      })${
+        complaint.investigation?.physicalSampleCondition
+          ? ` · Kondisi: ${complaint.investigation.physicalSampleCondition}`
+          : ''
+      }`
+    : 'Belum ada sampel fisik retur / mengandalkan sampel pertinggal (retained)';
+
+  // Section I: Identitas Keluhan, Pelanggan & Produk
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.5);
+  doc.setTextColor(15, 23, 42);
+  doc.text('I. INFORMASI KELUHAN PELANGGAN, PRODUK / BATCH & PENANGANAN AWAL', margin, y);
+  y += 2;
+
+  autoTable(doc, {
+    startY: y,
+    margin: { left: margin, right: margin },
+    theme: 'grid',
+    styles: {
+      fontSize: 7.4,
+      cellPadding: 1.8,
+      textColor: [15, 23, 42],
+      lineColor: [148, 163, 184],
+      lineWidth: 0.2,
+      valign: 'top',
+    },
+    columnStyles: {
+      0: { fillColor: [248, 250, 252], fontStyle: 'bold', cellWidth: 34 },
+      1: { cellWidth: 59 },
+      2: { fillColor: [248, 250, 252], fontStyle: 'bold', cellWidth: 34 },
+      3: { cellWidth: contentWidth - 127 },
+    },
+    body: [
+      [
+        'No. Tiket Keluhan',
+        { content: complaint.complaintNumber, styles: { fontStyle: 'bold' } },
+        'Tgl Terima / SLA',
+        `${formatDateDDMMMYYYY(complaint.receivedDate || complaint.createdAt)} / Batas ${formatDateDDMMMYYYY(
+          complaint.slaDueAt
+        )}`,
+      ],
+      [
+        'Pelanggan / PIC',
+        `${complaint.customerName} (${COMPLAINT_CUSTOMER_TYPE_LABELS[complaint.customerType] || complaint.customerType}) · ${
+          complaint.contactPerson || '-'
+        }`,
+        'Kanal / Kontak',
+        `${COMPLAINT_CHANNEL_LABELS[complaint.complaintChannel] || complaint.complaintChannel} · ${
+          complaint.phoneOrEmail || '-'
+        }`,
+      ],
+      [
+        'Produk Terdampak',
+        {
+          content: [complaint.productCode, complaint.productName].filter(Boolean).join(' - ') || '-',
+          styles: { fontStyle: 'bold' },
+        },
+        'Batch & Exp Date',
+        batchListText,
+      ],
+      [
+        'Sampel Fisik',
+        { content: sampleText, colSpan: 3 },
+      ],
+      [
+        'Uraian Keluhan',
+        { content: complaint.complaintDescription || '-', colSpan: 3 },
+      ],
+      [
+        'Containment / Hold',
+        { content: containmentText, colSpan: 3 },
+      ],
+    ],
+  });
+
+  y = (doc as any).lastAutoTable.finalY + 4;
+
+  // Section II: Penugasan & Checklist Pemeriksaan Investigasi Keluhan
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.5);
+  doc.setTextColor(15, 23, 42);
+  doc.text('II. PENUGASAN INVESTIGATOR & CHECKLIST PEMERIKSAAN CPKB', margin, y);
+  y += 2;
+
+  const invNameDisplay = meta.investigatorName?.trim()
+    ? `${meta.investigatorName.trim()}${meta.investigatorNik?.trim() ? ` (${meta.investigatorNik.trim()})` : ''}`
+    : '....................................................';
+  const locDisplay = meta.inspectionLocation?.trim() || '....................................................';
+  const inspDateDisplay = meta.inspectionDate?.trim()
+    ? `${formatDateDDMMMYYYY(meta.inspectionDate)}${meta.inspectionTime?.trim() ? ` · Pukul ${meta.inspectionTime.trim()}` : ' · Pukul ........ WIB'}`
+    : '........ / ........ / 20.... · Pukul ........ WIB';
+
+  autoTable(doc, {
+    startY: y,
+    margin: { left: margin, right: margin },
+    theme: 'grid',
+    styles: {
+      fontSize: 7.4,
+      cellPadding: 1.8,
+      textColor: [15, 23, 42],
+      lineColor: [148, 163, 184],
+      lineWidth: 0.2,
+    },
+    columnStyles: {
+      0: { fillColor: [248, 250, 252], fontStyle: 'bold', cellWidth: 34 },
+      1: { cellWidth: 59 },
+      2: { fillColor: [248, 250, 252], fontStyle: 'bold', cellWidth: 34 },
+      3: { cellWidth: contentWidth - 127 },
+    },
+    body: [
+      ['Investigator Lapangan', invNameDisplay, 'Waktu Pemeriksaan', inspDateDisplay],
+      ['Area / Lokasi Cek', { content: locDisplay, colSpan: 3 }],
+    ],
+  });
+
+  y = (doc as any).lastAutoTable.finalY + 2.5;
+
+  const complaintChecklist = [
+    'Pemeriksaan kondisi fisik sampel keluhan pelanggan (warna, aroma, tekstur, pH, kemasan, segel)',
+    'Perbandingan dengan sampel pertinggal (Retained Sample) dari batch dan nomor lot yang sama',
+    'Penelusuran Catatan Pengolahan & Pengemasan Bets (CPB / BMR) serta catatan IPC terkait',
+    'Verifikasi penandaan kode batch, expired date, serta kelayakan bahan kemas primer/sekunder',
+    'Pemeriksaan status stok sisa batch di gudang serta evaluasi histori pengiriman / distribusi',
+    'Peninjauan kemungkinan keluhan serupa pada batch yang sama atau batch berdekatan',
+    'Kesesuaian kondisi penyimpanan, suhu, dan higienitas area produksi / pengemasan terkait',
+  ];
+
+  autoTable(doc, {
+    startY: y,
+    margin: { left: margin, right: margin },
+    theme: 'grid',
+    headStyles: {
+      fillColor: [15, 23, 42],
+      textColor: [255, 255, 255],
+      fontStyle: 'bold',
+      fontSize: 7.2,
+      cellPadding: 1.8,
+    },
+    styles: {
+      fontSize: 7.2,
+      cellPadding: 2,
+      textColor: [15, 23, 42],
+      lineColor: [148, 163, 184],
+      lineWidth: 0.2,
+      minCellHeight: 11,
+      valign: 'middle',
+    },
+    columnStyles: {
+      0: { cellWidth: 8, halign: 'center', fontStyle: 'bold' },
+      1: { cellWidth: 74 },
+      2: { cellWidth: 32, halign: 'center', fontSize: 6.8 },
+      3: { cellWidth: contentWidth - 114 },
+    },
+    head: [['No', 'Aspek Pemeriksaan Investigasi Keluhan', 'Temuan', 'Catatan Observasi & Hasil Uji (Tulis Tangan)']],
+    body: complaintChecklist.map((item, idx) => [
+      String(idx + 1),
+      item,
+      '[ ] Sesuai\n[ ] Menyimpang  [ ] N/A',
+      '',
+    ]),
+  });
+
+  y = (doc as any).lastAutoTable.finalY + 3;
+
+  if (y + 34 > 282) {
+    doc.addPage();
+    y = 14;
+  }
+  doc.setDrawColor(148, 163, 184);
+  doc.setFillColor(248, 250, 252);
+  doc.rect(margin, y, contentWidth, 6, 'FD');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.4);
+  doc.setTextColor(15, 23, 42);
+  doc.text('Catatan Tambahan Uji Banding Sampel Retur vs Retained Sample (Tulis Tangan):', margin + 2.5, y + 4.1);
+  doc.setFillColor(255, 255, 255);
+  doc.rect(margin, y + 6, contentWidth, 26, 'FD');
+  doc.setDrawColor(203, 213, 225);
+  for (let lineY = y + 12.5; lineY < y + 31; lineY += 6) {
+    doc.line(margin + 2.5, lineY, margin + contentWidth - 2.5, lineY);
+  }
+
+  // Page 2: Catatan Lintas Departemen, Ringkasan & Tanda Tangan
+  doc.addPage();
+  let y2 = 12;
+
+  doc.setFillColor(248, 250, 252);
+  doc.setDrawColor(148, 163, 184);
+  doc.rect(margin, y2, contentWidth, 13, 'FD');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.5);
+  doc.setTextColor(15, 23, 42);
+  doc.text('PT. LARASSANTI MAKMUR SEJAHTERA • FORMULIR INVESTIGASI KELUHAN PELANGGAN CPKB', margin + 3, y2 + 5);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7.4);
+  doc.setTextColor(51, 65, 85);
+  doc.text(
+    `No. Komplain: ${complaint.complaintNumber}   |   No. Formulir: F-DQA-005-01   |   Batch: ${
+      complaint.batchNumber || '-'
+    }   |   Halaman 2 dari 2`,
+    margin + 3,
+    y2 + 10
+  );
+  if (qrDataUrl) {
+    try {
+      doc.addImage(qrDataUrl, 'PNG', margin + contentWidth - 11.5, y2 + 1.2, 10.5, 10.5, undefined, 'FAST');
+    } catch {}
+  }
+
+  y2 += 18;
+
+  const assignedTaskDepts = Array.from(
+    new Set(
+      (complaint.investigation?.investigationTasks || [])
+        .map((t) => t.departmentLabel || INVESTIGATION_DEPARTMENT_LABELS[t.department] || t.department)
+        .filter(Boolean)
+    )
+  );
+  const interviewRowCount = Math.max(4, assignedTaskDepts.length);
+  const interviewRows = Array.from({ length: interviewRowCount }, (_, idx) => {
+    const deptLabel = assignedTaskDepts[idx];
+    return [
+      String(idx + 1),
+      deptLabel ? `Dept: ${deptLabel}\nNama:\nNIK:` : 'Dept:\nNama:\nNIK:',
+      '',
+      '',
+    ];
+  });
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.5);
+  doc.setTextColor(15, 23, 42);
+  doc.text('III. CATATAN KLARIFIKASI & INVESTIGASI LINTAS DEPARTEMEN', margin, y2);
+  y2 += 2;
+
+  autoTable(doc, {
+    startY: y2,
+    margin: { left: margin, right: margin },
+    theme: 'grid',
+    headStyles: {
+      fillColor: [15, 23, 42],
+      textColor: [255, 255, 255],
+      fontStyle: 'bold',
+      fontSize: 7.2,
+      cellPadding: 1.8,
+    },
+    styles: {
+      fontSize: 7.2,
+      cellPadding: 2,
+      textColor: [15, 23, 42],
+      lineColor: [148, 163, 184],
+      lineWidth: 0.2,
+      minCellHeight: interviewRowCount > 5 ? 16 : 20,
+      valign: 'top',
+    },
+    columnStyles: {
+      0: { cellWidth: 8, halign: 'center', fontStyle: 'bold' },
+      1: { cellWidth: 46 },
+      2: { cellWidth: 16, halign: 'center' },
+      3: { cellWidth: contentWidth - 70 },
+    },
+    head: [['No', 'Departemen / Nama Lengkap / NIK', 'Jam', 'Ringkasan Temuan & Keterangan Departemen (Tulis Tangan)']],
+    body: interviewRows,
+  });
+
+  y2 = (doc as any).lastAutoTable.finalY + 6;
+
+  doc.setDrawColor(148, 163, 184);
+  doc.setFillColor(248, 250, 252);
+  doc.rect(margin, y2, contentWidth, 6, 'FD');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.4);
+  doc.setTextColor(15, 23, 42);
+  doc.text('IV. KESIMPULAN SEMENTARA INVESTIGATOR & USULAN TINDAK LANJUT (TULIS TANGAN)', margin + 2.5, y2 + 4.1);
+  doc.setFillColor(255, 255, 255);
+  doc.rect(margin, y2 + 6, contentWidth, 42, 'FD');
+  doc.setDrawColor(203, 213, 225);
+  for (let lineY = y2 + 13; lineY < y2 + 46; lineY += 6.5) {
+    doc.line(margin + 2.5, lineY, margin + contentWidth - 2.5, lineY);
+  }
+
+  y2 += 54;
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.5);
+  doc.setTextColor(15, 23, 42);
+  doc.text('V. PENGESAHAN & TANDA TANGAN INVESTIGASI KELUHAN', margin, y2);
+  y2 += 2.5;
+
+  const boxGap = 4;
+  const sigBoxW = (contentWidth - boxGap * 2) / 3;
+  const sigBoxH = 38;
+  const sigRoles = [
+    {
+      title: 'Dilaksanakan Oleh (Investigator)',
+      nameVal: meta.investigatorName?.trim() || '............................................',
+      nikVal: meta.investigatorNik?.trim() || '....................',
+    },
+    {
+      title: 'Perwakilan Departemen Terkait',
+      nameVal: '............................................',
+      nikVal: '....................',
+    },
+    {
+      title: 'Diterima & Diverifikasi (QA / QM)',
+      nameVal: '............................................',
+      nikVal: '....................',
+    },
+  ];
+
+  sigRoles.forEach((role, idx) => {
+    const bx = margin + idx * (sigBoxW + boxGap);
+    doc.setDrawColor(148, 163, 184);
+    doc.setFillColor(248, 250, 252);
+    doc.rect(bx, y2, sigBoxW, 7, 'FD');
+    doc.setFillColor(255, 255, 255);
+    doc.rect(bx, y2 + 7, sigBoxW, sigBoxH - 7, 'FD');
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.2);
+    doc.setTextColor(15, 23, 42);
+    doc.text(role.title, bx + sigBoxW / 2, y2 + 4.7, { align: 'center' });
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(6.8);
+    doc.setTextColor(71, 85, 105);
+    doc.text('(Tanda Tangan)', bx + sigBoxW / 2, y2 + 21, { align: 'center' });
+
+    doc.setTextColor(15, 23, 42);
+    doc.text(`Nama : ${role.nameVal}`, bx + 2.5, y2 + 28.5);
+    doc.text(`NIK  : ${role.nikVal}`, bx + 2.5, y2 + 32.5);
+    doc.text('Tgl / Jam : ........ / ........ / 20....', bx + 2.5, y2 + 36.3);
+  });
+
+  drawFooter(
+    doc,
+    `FORM INVESTIGASI KELUHAN PELANGGAN CPKB #${complaint.complaintNumber} • PT. Larassanti Makmur Sejahtera`,
+    'Form: F-DQA-005-01 • Audit Mutu CPKB'
+  );
+
+  const fileName = `Form_Investigasi_Keluhan_${sanitizeFilePart(complaint.complaintNumber)}.pdf`;
+
+  return {
+    blob: doc.output('blob'),
+    fileName,
+    folderCategory: 'regulatory',
+    description: `Formulir Investigasi Keluhan Pelanggan CPKB (${complaint.complaintNumber}) - ${complaint.productName}`,
+    documentLabel: `Form Investigasi ${complaint.complaintNumber}`,
   };
 }
 

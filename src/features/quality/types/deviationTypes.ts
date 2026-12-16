@@ -22,12 +22,18 @@ export interface FishboneHypothesisItem {
   updatedAt?: string;
 }
 
+export interface WhyStepDetail {
+  why: string;
+  because: string;
+}
+
 export interface WhyChainBranch {
   id: string;
   hypothesisId: string;
   category: FishboneFactorCategory;
   causeTitle: string;
   steps: string[];
+  stepDetails?: WhyStepDetail[];
   branchRootCause?: string;
 }
 
@@ -188,7 +194,7 @@ export const SIX_STEP_DEVIATION_DEFINITIONS: Array<{
     step: 3,
     key: 'PRODUCT_RECOVERY',
     title: 'Product Recovery',
-    subtitle: 'Tindakan penyelamatan bulk, uji ulang QC, & verifikasi agar bulk tetap dapat dirilis',
+    subtitle: 'Penanganan product recovery, uji ulang QC, & verifikasi kelayakan rilis',
   },
   {
     step: 4,
@@ -220,7 +226,7 @@ export const PRODUCT_RECOVERY_STATUS_LABELS: Record<DeviationProductRecoveryStat
   PENDING: 'Menunggu Rencana Recovery',
   NOT_REQUIRED: 'Tidak Perlu Recovery',
   IN_PROGRESS: 'Proses Recovery Berjalan',
-  RELEASED: 'Bulk Terselamatkan & Layak Rilis',
+  RELEASED: 'Product Recovery Selesai & Layak Rilis',
   REJECTED: 'Recovery Gagal / Ditolak',
 };
 
@@ -267,6 +273,12 @@ export const DEVIATION_EDIT_ALLOWED_ROLES = new Set(['supervisor', 'manager', 'a
 
 export function isSupervisorOrAboveRole(role?: string): boolean {
   return DEVIATION_EDIT_ALLOWED_ROLES.has((role || '').trim().toLowerCase());
+}
+
+export const DEVIATION_DELETE_ALLOWED_ROLES = new Set(['manager', 'admin']);
+
+export function isAdminOrManagerRole(role?: string): boolean {
+  return DEVIATION_DELETE_ALLOWED_ROLES.has((role || '').trim().toLowerCase());
 }
 
 export function isDeviationV2(deviation: Pick<DeviationReport, 'schemaVersion' | 'workflowData'>): boolean {

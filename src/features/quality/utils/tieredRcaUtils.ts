@@ -4,6 +4,7 @@ import {
   FishboneHypothesisStatus,
   RootCauseAnalysis,
   WhyChainBranch,
+  WhyStepDetail,
 } from '../types/deviationTypes';
 import { Fishbone5MData } from '../types/complaintTypes';
 
@@ -61,6 +62,76 @@ export const FISHBONE_STATUS_LABELS: Record<FishboneHypothesisStatus, string> = 
 
 export function generateRcaId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+export function parseWhyStepString(raw: string): WhyStepDetail {
+  const clean = String(raw || '').trim();
+  if (!clean) return { why: '', because: '' };
+
+  const structuredMatch = clean.match(/^Why:\s*(.*?)\s*\|\s*Because:\s*(.*)$/i);
+  if (structuredMatch) {
+    return {
+      why: structuredMatch[1].trim(),
+      because: structuredMatch[2].trim(),
+    };
+  }
+
+  const whyOnlyMatch = clean.match(/^Why:\s*(.*)$/i);
+  if (whyOnlyMatch) {
+    return { why: whyOnlyMatch[1].trim(), because: '' };
+  }
+
+  const becauseOnlyMatch = clean.match(/^Because:\s*(.*)$/i);
+  if (becauseOnlyMatch) {
+    return { why: '', because: becauseOnlyMatch[1].trim() };
+  }
+
+  const withoutPrefix = clean.replace(/^Why\s*\d+\s*:\s*/i, '').trim();
+  const qAndBecause = withoutPrefix.match(/^(.*?\?)\s*(?:—|-|\|)?\s*((?:Karena|Because|Sebab)\b.*)$/i);
+  if (qAndBecause) {
+    return {
+      why: qAndBecause[1].trim(),
+      because: qAndBecause[2].trim(),
+    };
+  }
+
+  const qAndRest = withoutPrefix.match(/^(.*?\?)\s+(.+)$/);
+  if (qAndRest) {
+    return {
+      why: qAndRest[1].trim(),
+      because: qAndRest[2].trim(),
+    };
+  }
+
+  if (withoutPrefix.endsWith('?')) {
+    return { why: withoutPrefix, because: '' };
+  }
+
+  return { why: '', because: withoutPrefix };
+}
+
+export function formatWhyStepString(pair: WhyStepDetail): string {
+  const w = String(pair?.why || '').trim();
+  const b = String(pair?.because || '').trim();
+  if (w && b) return `Why: ${w} | Because: ${b}`;
+  if (w) return `Why: ${w}`;
+  if (b) return `Because: ${b}`;
+  return '';
+}
+
+export function getWhyBranchStepDetails(
+  branch?: { steps?: string[]; stepDetails?: WhyStepDetail[] } | null
+): WhyStepDetail[] {
+  if (Array.isArray(branch?.stepDetails) && branch.stepDetails.length > 0) {
+    return branch.stepDetails.map((d) => ({
+      why: String(d?.why ?? ''),
+      because: String(d?.because ?? ''),
+    }));
+  }
+  if (Array.isArray(branch?.steps) && branch.steps.length > 0) {
+    return branch.steps.map((s) => parseWhyStepString(String(s ?? '')));
+  }
+  return [{ why: '', because: '' }];
 }
 
 export interface NormalizedTieredRcaState {
@@ -149,15 +220,15 @@ export function normalizeTieredRcaState(params: {
   if (Array.isArray(rc?.whyChains)) {
     whyChains = rc.whyChains.map((branch) => {
       const linkedHyp = hypotheses.find((h) => h.id === branch.hypothesisId);
-      const cleanSteps = Array.isArray(branch.steps)
-        ? branch.steps.map((s) => String(s ?? ''))
-        : [];
+      const stepDetails = getWhyBranchStepDetails(branch);
+      const steps = stepDetails.map((d) => formatWhyStepString(d));
       return {
         id: branch.id || generateRcaId('why'),
         hypothesisId: branch.hypothesisId,
         category: linkedHyp?.category || branch.category || 'METHOD',
         causeTitle: linkedHyp?.factorTitle || branch.causeTitle || '',
-        steps: cleanSteps.length > 0 ? cleanSteps : [''],
+        steps: steps.some(Boolean) ? steps : [''],
+        stepDetails,
         branchRootCause: String(branch.branchRootCause || ''),
       };
     });
@@ -168,13 +239,15 @@ export function normalizeTieredRcaState(params: {
       if (firstSelected.status !== 'SELECTED') {
         firstSelected.status = 'SELECTED';
       }
+      const stepDetails = legacyWhys.map((w) => parseWhyStepString(w));
       whyChains = [
         {
           id: generateRcaId('why'),
           hypothesisId: firstSelected.id,
           category: firstSelected.category,
           causeTitle: firstSelected.factorTitle,
-          steps: legacyWhys,
+          steps: stepDetails.map((d) => formatWhyStepString(d)),
+          stepDetails,
           branchRootCause: legacyWhys[legacyWhys.length - 1] || '',
         },
       ];
@@ -199,11 +272,18 @@ export function ensureWhyBranchesForSelected(
 ): WhyChainBranch[] {
   const nextBranches = currentBranches.map((b) => {
     const hyp = hypotheses.find((h) => h.id === b.hypothesisId);
-    if (!hyp) return b;
+    const stepDetails = getWhyBranchStepDetails(b);
+    if (!hyp) {
+      return {
+        ...b,
+        stepDetails,
+      };
+    }
     return {
       ...b,
       category: hyp.category,
       causeTitle: hyp.factorTitle,
+      stepDetails,
     };
   });
 
@@ -211,12 +291,17 @@ export function ensureWhyBranchesForSelected(
     if (hyp.status === 'SELECTED') {
       const exists = nextBranches.some((b) => b.hypothesisId === hyp.id);
       if (!exists) {
+        const defaultDetails: WhyStepDetail[] = [
+          { why: '', because: '' },
+          { why: '', because: '' },
+        ];
         nextBranches.push({
           id: generateRcaId('why'),
           hypothesisId: hyp.id,
           category: hyp.category,
           causeTitle: hyp.factorTitle,
           steps: ['', ''],
+          stepDetails: defaultDetails,
           branchRootCause: '',
         });
       }
@@ -236,6 +321,7 @@ export function mergeAiWhyChainsWithSelectedHypotheses(
     category: FishboneFactorCategory;
     causeTitle: string;
     steps: string[];
+    stepDetails?: WhyStepDetail[];
     branchRootCause: string;
   }>
 ): WhyChainBranch[] {
@@ -266,9 +352,12 @@ export function mergeAiWhyChainsWithSelectedHypotheses(
     usedHypIds.add(matched.id);
 
     const prevBranch = currentBranches.find((b) => b.hypothesisId === matched.id);
-    const steps = Array.isArray(chain.steps)
-      ? chain.steps.map((s) => String(s || '').trim()).filter(Boolean)
-      : [];
+    const rawDetails = getWhyBranchStepDetails(chain).filter(
+      (d) => d.why.trim() || d.because.trim()
+    );
+    const finalDetails = rawDetails.length > 0 ? rawDetails : [{ why: '', because: '' }];
+    const steps = finalDetails.map((d) => formatWhyStepString(d)).filter(Boolean);
+    const lastDetail = finalDetails[finalDetails.length - 1];
 
     replacedBranchByHypId.set(matched.id, {
       id: prevBranch?.id || generateRcaId('why'),
@@ -276,7 +365,10 @@ export function mergeAiWhyChainsWithSelectedHypotheses(
       category: matched.category,
       causeTitle: matched.factorTitle,
       steps: steps.length > 0 ? steps : [''],
-      branchRootCause: String(chain.branchRootCause || steps[steps.length - 1] || '').trim(),
+      stepDetails: finalDetails,
+      branchRootCause: String(
+        chain.branchRootCause || lastDetail?.because || steps[steps.length - 1] || ''
+      ).trim(),
     });
   }
 
@@ -315,19 +407,23 @@ export function getActiveWhyBranches(
     .map((hyp) => {
       const branch = whyChains.find((b) => b.hypothesisId === hyp.id);
       if (!branch) {
+        const defaultDetails: WhyStepDetail[] = [{ why: '', because: '' }];
         return {
           id: generateRcaId('why'),
           hypothesisId: hyp.id,
           category: hyp.category,
           causeTitle: hyp.factorTitle || FISHBONE_CATEGORY_LABEL_MAP[hyp.category],
           steps: [''],
+          stepDetails: defaultDetails,
           branchRootCause: '',
         };
       }
+      const stepDetails = getWhyBranchStepDetails(branch);
       return {
         ...branch,
         category: hyp.category,
         causeTitle: hyp.factorTitle || FISHBONE_CATEGORY_LABEL_MAP[hyp.category],
+        stepDetails,
       };
     });
 }
@@ -351,11 +447,23 @@ export function buildSyncedRootCausePayload(params: {
     }));
 
   const activeBranches = getActiveWhyBranches(cleanHypotheses, params.whyChains).map(
-    (b) => ({
-      ...b,
-      steps: b.steps.map((s) => s.trim()).filter(Boolean),
-      branchRootCause: b.branchRootCause?.trim() || undefined,
-    })
+    (b) => {
+      const cleanedDetails = getWhyBranchStepDetails(b)
+        .map((d) => ({
+          why: d.why.trim(),
+          because: d.because.trim(),
+        }))
+        .filter((d) => Boolean(d.why || d.because));
+      const formattedSteps = cleanedDetails
+        .map((d) => formatWhyStepString(d))
+        .filter(Boolean);
+      return {
+        ...b,
+        stepDetails: cleanedDetails,
+        steps: formattedSteps,
+        branchRootCause: b.branchRootCause?.trim() || undefined,
+      };
+    }
   );
 
   // Preserve draft branches for hypotheses still in INVESTIGATING in case user toggles back
@@ -363,11 +471,19 @@ export function buildSyncedRootCausePayload(params: {
     ...activeBranches.map((b) => ({
       ...b,
       steps: b.steps.length > 0 ? b.steps : [''],
+      stepDetails:
+        b.stepDetails && b.stepDetails.length > 0
+          ? b.stepDetails
+          : [{ why: '', because: '' }],
     })),
     ...params.whyChains.filter((b) => {
       const hyp = cleanHypotheses.find((h) => h.id === b.hypothesisId);
       if (!hyp || hyp.status === 'SELECTED') return false;
-      return b.steps.some((s) => s.trim().length > 0) || Boolean(b.branchRootCause?.trim());
+      const details = getWhyBranchStepDetails(b);
+      return (
+        details.some((d) => d.why.trim().length > 0 || d.because.trim().length > 0) ||
+        Boolean(b.branchRootCause?.trim())
+      );
     }),
   ];
 
@@ -398,20 +514,30 @@ export function buildSyncedRootCausePayload(params: {
     environment: summarizeCategory('ENVIRONMENT'),
   };
 
-  const leadSteps = activeBranches[0]?.steps || [];
+  const leadDetails = activeBranches[0]?.stepDetails || [];
+  const formatLegacyWhy = (idx: number) => {
+    const d = leadDetails[idx];
+    if (!d) return undefined;
+    const text = d.why && d.because ? `${d.why} ${d.because}` : d.why || d.because;
+    return text || undefined;
+  };
   const why5Overflow =
-    leadSteps.length > 5
-      ? leadSteps.slice(4).join(' -> ')
-      : leadSteps[4] || undefined;
+    leadDetails.length > 5
+      ? leadDetails
+          .slice(4)
+          .map((d) => (d.why && d.because ? `${d.why} ${d.because}` : d.why || d.because))
+          .filter(Boolean)
+          .join(' -> ')
+      : formatLegacyWhy(4);
 
   const rootCause: RootCauseAnalysis = {
     method: 'TIERED_FISHBONE_WHY',
     category: params.primaryFactor,
     problemStatement: params.problemStatement.trim(),
-    why1: leadSteps[0] || undefined,
-    why2: leadSteps[1] || undefined,
-    why3: leadSteps[2] || undefined,
-    why4: leadSteps[3] || undefined,
+    why1: formatLegacyWhy(0),
+    why2: formatLegacyWhy(1),
+    why3: formatLegacyWhy(2),
+    why4: formatLegacyWhy(3),
     why5: why5Overflow,
     fishbone5M,
     fishboneHypotheses: cleanHypotheses,

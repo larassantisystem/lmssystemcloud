@@ -5165,14 +5165,14 @@ app.post('/api/ai/analyze-rca-capa', async (req: Request, res: Response) => {
 
   const stagePromptTask =
     analysisStage === 'FISHBONE'
-      ? `\nTugas Anda (TAHAP 1 - PEMETAAN FISHBONE 5M):\n1) Rumuskan problemStatement yang ringkas, objektif, dan terukur;\n2) Tentukan primaryFactor (kategori 5M paling dominan sebagai fokus awal investigasi);\n3) Petakan daftar kemungkinan penyebab pada Fishbone 5M (fishboneHypotheses) yang mencakup kategori relevan (MAN, MACHINE, MATERIAL, METHOD, ENVIRONMENT). Untuk setiap faktor, sertakan investigationNotes berupa poin verifikasi konkret yang harus dicek tim QA/departemen di lapangan, dan set status = 'INVESTIGATING' agar tim QA meneliti dan memilih sendiri faktor yang terbukti.\nJangan membuat cabang Why maupun rekomendasi CAPA dulu pada tahap ini.`
+      ? `\nTugas Anda (TAHAP 1 - PEMETAAN & PENYARINGAN FISHBONE 5M):\n1) Rumuskan problemStatement yang ringkas, objektif, dan terukur;\n2) Tentukan primaryFactor (kategori 5M yang paling dominan);\n3) Evaluasi kejelasan bukti pada Uraian Kasus, Catatan QA Assessment, Tindakan Pengamanan, dan Hasil Investigasi / Kajian Lintas Departemen untuk menyusun fishboneHypotheses:\n   - JIKA penyebab masalah SUDAH JELAS dan terkonfirmasi dari deskripsi kasus atau hasil kajian departemen: langsung tetapkan faktor penyebab tersebut dengan status = 'SELECTED' (Terpilih) pada kategori 5M yang sesuai, dan rangkum bukti faktanya pada investigationNotes. Untuk faktor kategori lain yang sudah jelas terbukti normal / tidak bermasalah pada kajian departemen, tetapkan status = 'ELIMINATED' (Gugur) beserta alasan pembuktiannya.\n   - JIKA deskripsi dan kajian baru menjelaskan gejala atau masih berupa kemungkinan / kecurigaan tanpa bukti pasti: tetapkan status = 'INVESTIGATING' (Investigasi) pada kategori 5M yang relevan, dan isi investigationNotes dengan saran langkah verifikasi/pengecekan konkret di lapangan, dokumen (BMR/SOP), kalibrasi mesin, atau uji lab QC. Faktor yang jelas tidak relevan menurut data tetap boleh diberi status = 'ELIMINATED'.\nJangan membuat cabang Why maupun rekomendasi CAPA dulu pada tahap ini.`
       : analysisStage === 'WHY_CAPA'
       ? `\nFAKTOR PENYEBAB TERPILIH DARI FISHBONE 5M (WAJIB MENJADI DASAR CABANG WHY):\n${selectedCausesText}\n${
           eliminatedCausesText
             ? `\nFAKTOR YANG SUDAH GUGUR (JANGAN DIANALISA ULANG):\n${eliminatedCausesText}`
             : ''
-        }\n\nTugas Anda (TAHAP 3 - PENELUSURAN WHY DINAMIS & CAPA):\n1) Untuk SETIAP faktor pada daftar FAKTOR PENYEBAB TERPILIH di atas (pertahankan hypothesisId dan kategorinya), susun cabang pertanyaan Why berantai (whyChains) dengan kedalaman alami hingga akar masalah sistemik (boleh 3 sampai 8+ langkah sesuai kebutuhan, tidak wajib berhenti di 5);\n2) Integrasikan fakta dari Hasil Investigasi QA pada tiap faktor terpilih serta kajian departemen;\n3) Susun rootCauseSummary yang merangkum akar masalah lintas cabang terpilih, analyticalNotes, suggestedEffectivenessCriteria, dan 3-4 rekomendasi CAPA SMART yang menutup akar masalah tersebut.${capaFocusNote ? `\n4) ${capaFocusNote}` : ''}`
-      : `\nTugas Anda: Susun analisa Root Cause BERTINGKAT:\n1) Pemetaan kemungkinan penyebab di Fishbone 5M (fishboneHypotheses) beserta catatan investigasi dan status penyaringan (SELECTED untuk 1-2 penyebab utama yang mengerucut, ELIMINATED untuk yang gugur, atau INVESTIGATING bila perlu verifikasi tambahan);\n2) Untuk SETIAP penyebab berstatus SELECTED, buat cabang pertanyaan Why berantai (whyChains) dengan kedalaman alami hingga akar masalah sistemik (tidak wajib berhenti di 5 pertanyaan—boleh 3 sampai 8 langkah sesuai kebutuhan kedalaman);\n3) Kesimpulan akar masalah serta 3-4 rekomendasi CAPA SMART beserta kriteria verifikasi efektivitas.${capaFocusNote ? `\n4) ${capaFocusNote}` : ''}`;
+        }\n\nTugas Anda (TAHAP 3 - PENELUSURAN WHY DINAMIS & CAPA):\n1) Untuk SETIAP faktor pada daftar FAKTOR PENYEBAB TERPILIH di atas (pertahankan hypothesisId dan kategorinya), susun cabang Why berantai (whyChains) dengan kedalaman alami hingga akar masalah sistemik (boleh 3 sampai 8+ langkah sesuai kebutuhan, tidak wajib berhenti di 5). Pada stepDetails, SETIAP langkah WAJIB berpasangan { why: pertanyaan ("Mengapa ...?"), because: jawaban penyebab ("Karena ...") }. Dilarang memisahkan pertanyaan di satu langkah dan jawaban di langkah lain;\n2) Integrasikan fakta dari Hasil Investigasi QA pada tiap faktor terpilih serta kajian departemen ke dalam kolom because;\n3) Susun rootCauseSummary yang merangkum akar masalah lintas cabang terpilih, analyticalNotes, suggestedEffectivenessCriteria, dan 3-4 rekomendasi CAPA SMART yang menutup akar masalah tersebut.${capaFocusNote ? `\n4) ${capaFocusNote}` : ''}`
+      : `\nTugas Anda: Susun analisa Root Cause BERTINGKAT:\n1) Pemetaan kemungkinan penyebab di Fishbone 5M (fishboneHypotheses) beserta catatan investigasi dan status penyaringan (SELECTED untuk 1-2 penyebab utama yang mengerucut, ELIMINATED untuk yang gugur, atau INVESTIGATING bila perlu verifikasi tambahan);\n2) Untuk SETIAP penyebab berstatus SELECTED, buat cabang Why berantai (whyChains) dengan kedalaman alami hingga akar masalah sistemik (boleh 3 sampai 8 langkah). Pada stepDetails, SETIAP langkah WAJIB berpasangan { why: pertanyaan ("Mengapa ...?"), because: jawaban ("Karena ...") };\n3) Kesimpulan akar masalah serta 3-4 rekomendasi CAPA SMART beserta kriteria verifikasi efektivitas.${capaFocusNote ? `\n4) ${capaFocusNote}` : ''}`;
 
   const prompt = [
     `Konteks Kasus Mutu (${moduleType === 'DEVIATION' ? 'Laporan Deviasi CPKB' : 'Keluhan Pelanggan Kosmetik'}):`,
@@ -5204,24 +5204,41 @@ app.post('/api/ai/analyze-rca-capa', async (req: Request, res: Response) => {
       },
       factorTitle: {
         type: Type.STRING,
-        description: 'Kemungkinan faktor penyebab yang diidentifikasi pada Fishbone.',
+        description: 'Faktor penyebab yang teridentifikasi pada kategori Fishbone 5M.',
       },
       investigationNotes: {
         type: Type.STRING,
         description:
           analysisStage === 'FISHBONE'
-            ? 'Poin verifikasi lapangan/dokumen/lab atau temuan awal yang perlu dibuktikan atas faktor ini.'
+            ? 'Jika status SELECTED/ELIMINATED: ringkas bukti fakta dari deskripsi/kajian. Jika status INVESTIGATING: tulis saran verifikasi konkret (lapangan/BMR/lab) yang harus dicek QA.'
             : 'Hasil verifikasi/investigasi lapangan atau catatan pembuktian atas faktor ini.',
       },
       status: {
         type: Type.STRING,
         description:
           analysisStage === 'FISHBONE'
-            ? 'Gunakan INVESTIGATING sebagai default agar QA melakukan verifikasi dan memilih faktor terpilih.'
+            ? 'SELECTED (jika penyebab sudah jelas dari deskripsi/kajian), ELIMINATED (jika kajian membuktikan normal/tidak terkait), atau INVESTIGATING (jika masih berupa kemungkinan/kecurigaan yang perlu dicek).'
             : 'SELECTED (lolos/terpilih untuk di-Why), ELIMINATED (gugur), atau INVESTIGATING (perlu cek lanjut)',
       },
     },
     required: ['category', 'factorTitle', 'investigationNotes', 'status'],
+  };
+
+  const whyStepSchema = {
+    type: Type.OBJECT,
+    properties: {
+      why: {
+        type: Type.STRING,
+        description:
+          'Pertanyaan investigatif pada langkah ini (mis. "Mengapa penyimpangan ini bisa terjadi?"). Wajib berupa kalimat tanya.',
+      },
+      because: {
+        type: Type.STRING,
+        description:
+          'Jawaban penyebab spesifik pada langkah ini (awalan "Karena ..."). Wajib menjawab pertanyaan pada field why secara faktual/sistemik.',
+      },
+    },
+    required: ['why', 'because'],
   };
 
   const whyChainSchema = {
@@ -5239,11 +5256,11 @@ app.post('/api/ai/analyze-rca-capa', async (req: Request, res: Response) => {
         type: Type.STRING,
         description: 'Judul penyebab terpilih dari Fishbone yang didalami.',
       },
-      steps: {
+      stepDetails: {
         type: Type.ARRAY,
-        items: { type: Type.STRING },
+        items: whyStepSchema,
         description:
-          'Urutan pertanyaan & jawaban Why 1, Why 2, ..., Why N sampai akar masalah sistemik (boleh lebih dari 5 langkah).',
+          'Urutan langkah Why 1..N sampai akar sistemik. SETIAP langkah WAJIB berisi pasangan { why (pertanyaan), because (jawaban "Karena ...") }.',
       },
       branchRootCause: {
         type: Type.STRING,
@@ -5252,8 +5269,8 @@ app.post('/api/ai/analyze-rca-capa', async (req: Request, res: Response) => {
     },
     required:
       analysisStage === 'WHY_CAPA'
-        ? ['hypothesisId', 'category', 'causeTitle', 'steps', 'branchRootCause']
-        : ['category', 'causeTitle', 'steps', 'branchRootCause'],
+        ? ['hypothesisId', 'category', 'causeTitle', 'stepDetails', 'branchRootCause']
+        : ['category', 'causeTitle', 'stepDetails', 'branchRootCause'],
   };
 
   const capaRecommendationSchema = {
@@ -5300,8 +5317,9 @@ app.post('/api/ai/analyze-rca-capa', async (req: Request, res: Response) => {
   const stageSystemInstruction =
     analysisStage === 'FISHBONE'
       ? 'Anda adalah QA Lead & Auditor Senior CPKB (Cara Pembuatan Kosmetika yang Baik / BPOM GMP) di pabrik manufaktur kosmetik. ' +
-        'Pada tahap ini Anda bertugas memetakan kemungkinan faktor penyebab melalui kerangka Fishbone 5M (Man, Machine, Material, Method, Environment) secara komprehensif dan objektif dalam Bahasa Indonesia baku. ' +
-        'Set status hipotesis sebagai INVESTIGATING (kecuali benar-benar kontradiktif dengan temuan departemen yang sudah tercatat) dan berikan panduan pengecekan lapangan yang praktis pada investigationNotes. Jangan mengarang fakta laboratorium.'
+        'Tugas Anda pada tahap Fishbone 5M adalah mengevaluasi Uraian Kasus, QA Assessment, dan Kajian Lintas Departemen dalam Bahasa Indonesia baku: ' +
+        '(1) Apabila masalah dan penyebabnya SUDAH JELAS tercantum di deskripsi atau kajian, langsung tentukan status SELECTED (Terpilih) pada faktor penyebab tersebut beserta bukti nyatanya, dan tandai ELIMINATED (Gugur) untuk faktor yang terbukti normal/tidak terkait di kajian. ' +
+        '(2) Apabila deskripsi dan kajian baru berupa gejala, kemungkinan, atau kecurigaan yang belum terkonfirmasi, gunakan status INVESTIGATING dan berikan saran langkah investigasi lapangan/dokumen/lab yang praktis pada investigationNotes. Jangan mengarang fakta laboratorium yang tidak ada di input.'
       : analysisStage === 'WHY_CAPA'
       ? 'Anda adalah QA Lead & Auditor Senior CPKB (Cara Pembuatan Kosmetika yang Baik / BPOM GMP) di pabrik manufaktur kosmetik. ' +
         'Tim QA sudah melakukan investigasi Fishbone 5M dan memilih faktor penyebab utama (status Terpilih). ' +
@@ -5436,191 +5454,280 @@ app.post('/api/ai/analyze-rca-capa', async (req: Request, res: Response) => {
     },
   });
 
-  const maxAttempts = 3;
+  const maxAttempts = 2;
   let lastErr: any = null;
 
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    try {
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: prompt,
-        config: {
-          systemInstruction: stageSystemInstruction,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
-          responseMimeType: 'application/json',
-          responseSchema: stageResponseSchema,
-        },
-      });
+  const candidateModels: Array<{ model: string; thinkingLevel?: ThinkingLevel }> = [
+    { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW },
+    { model: 'gemini-3.5-flash-lite' },
+  ];
 
-      const rawText = (response.text || '').trim();
-      if (!rawText) {
-        throw new Error('Model AI mengembalikan respons kosong.');
+  let rawText = '';
+  let modelUsed = '';
+  let parsed: any = null;
+  let fatalKeyError = false;
+
+  for (const target of candidateModels) {
+    let attempt = 0;
+    while (attempt < maxAttempts) {
+      try {
+        console.info(`[AI Assistant] Attempting request with model: ${target.model} (attempt ${attempt + 1})`);
+        const response = await ai.models.generateContent({
+          model: target.model,
+          contents: prompt,
+          config: {
+            systemInstruction: stageSystemInstruction,
+            ...(target.thinkingLevel ? { thinkingConfig: { thinkingLevel: target.thinkingLevel } } : {}),
+            responseMimeType: 'application/json',
+            responseSchema: stageResponseSchema,
+          },
+        });
+
+        rawText = (response.text || '').trim();
+        if (!rawText) {
+          throw new Error(`Model ${target.model} mengembalikan respons kosong.`);
+        }
+        parsed = JSON.parse(rawText);
+        modelUsed = target.model;
+        console.info(`[AI Assistant] Successfully generated content using model: ${target.model}`);
+        break;
+      } catch (modelErr: any) {
+        console.warn(`[AI Assistant] Model ${target.model} failed on attempt ${attempt + 1}:`, modelErr?.message || modelErr);
+        lastErr = modelErr;
+        rawText = '';
+        parsed = null;
+        const status = Number(modelErr?.status || modelErr?.statusCode || 0);
+        const msg = String(modelErr?.message || '');
+
+        if ((status === 400 || status === 401 || status === 403) && /PERMISSION_DENIED|API_KEY_INVALID|API key not valid/i.test(msg)) {
+          fatalKeyError = true;
+          break;
+        }
+
+        const isTransient =
+          status === 429 ||
+          status >= 500 ||
+          /RESOURCE_EXHAUSTED|UNAVAILABLE|fetch failed|ETIMEDOUT|ECONNRESET|DEADLINE_EXCEEDED/i.test(msg);
+        if (isTransient && attempt < maxAttempts - 1) {
+          attempt++;
+          await new Promise((r) => setTimeout(r, 500 * Math.pow(2, attempt)));
+          continue;
+        }
+        break;
       }
+    }
 
-      const parsed = JSON.parse(rawText);
-      const validFactors = new Set(['MAN', 'MACHINE', 'MATERIAL', 'METHOD', 'ENVIRONMENT']);
-      const validStatuses = new Set(['INVESTIGATING', 'ELIMINATED', 'SELECTED']);
-      const validDepts = new Set(['production', 'quality', 'warehouse', 'rnd', 'ppic', 'procurement', 'sales']);
-
-      const fallbackPrimary =
-        selectedCauses[0]?.category && validFactors.has(selectedCauses[0].category)
-          ? selectedCauses[0].category
-          : 'METHOD';
-      const primaryFactorRaw = String(
-        parsed?.primaryFactor || parsed?.fishbone5M?.primaryFactor || fallbackPrimary
-      ).toUpperCase();
-      const primaryFactor = (validFactors.has(primaryFactorRaw) ? primaryFactorRaw : fallbackPrimary) as
-        | 'MAN'
-        | 'MACHINE'
-        | 'MATERIAL'
-        | 'METHOD'
-        | 'ENVIRONMENT';
-
-      const fishboneHypotheses =
-        analysisStage === 'WHY_CAPA'
-          ? []
-          : Array.isArray(parsed?.fishboneHypotheses)
-          ? parsed.fishboneHypotheses
-              .slice(0, 15)
-              .map((h: any) => {
-                const catRaw = String(h?.category || 'METHOD').toUpperCase();
-                const statusRaw = String(h?.status || 'INVESTIGATING').toUpperCase();
-                return {
-                  category: (validFactors.has(catRaw) ? catRaw : 'METHOD') as
-                    | 'MAN'
-                    | 'MACHINE'
-                    | 'MATERIAL'
-                    | 'METHOD'
-                    | 'ENVIRONMENT',
-                  factorTitle: String(h?.factorTitle || '').trim(),
-                  investigationNotes: String(h?.investigationNotes || '').trim(),
-                  status: (
-                    analysisStage === 'FISHBONE' && !validStatuses.has(statusRaw)
-                      ? 'INVESTIGATING'
-                      : validStatuses.has(statusRaw)
-                      ? statusRaw
-                      : 'INVESTIGATING'
-                  ) as 'INVESTIGATING' | 'ELIMINATED' | 'SELECTED',
-                };
-              })
-              .filter((h: any) => Boolean(h.factorTitle))
-          : [];
-
-      const whyChains =
-        analysisStage === 'FISHBONE'
-          ? []
-          : Array.isArray(parsed?.whyChains)
-          ? parsed.whyChains
-              .slice(0, 10)
-              .map((c: any) => {
-                const catRaw = String(c?.category || primaryFactor).toUpperCase();
-                const steps = Array.isArray(c?.steps)
-                  ? c.steps.map((s: any) => String(s || '').trim()).filter(Boolean).slice(0, 12)
-                  : [];
-                return {
-                  hypothesisId: String(c?.hypothesisId || '').trim() || undefined,
-                  category: (validFactors.has(catRaw) ? catRaw : primaryFactor) as
-                    | 'MAN'
-                    | 'MACHINE'
-                    | 'MATERIAL'
-                    | 'METHOD'
-                    | 'ENVIRONMENT',
-                  causeTitle: String(c?.causeTitle || '').trim(),
-                  steps,
-                  branchRootCause: String(c?.branchRootCause || steps[steps.length - 1] || '').trim(),
-                };
-              })
-              .filter((c: any) => Boolean(c.causeTitle) && c.steps.length > 0)
-          : [];
-
-      const sumCat = (cat: string) =>
-        (fishboneHypotheses.length > 0 ? fishboneHypotheses : selectedCauses)
-          .filter((h: any) => h.category === cat)
-          .map((h: any) => (h.investigationNotes ? `${h.factorTitle} (${h.investigationNotes})` : h.factorTitle))
-          .join('; ');
-
-      const leadSteps = whyChains[0]?.steps || [];
-      const normalized = {
-        problemStatement: String(
-          parsed?.problemStatement || existingRootCause?.problemStatement || ''
-        ).trim(),
-        fiveWhys: {
-          why1: leadSteps[0] || '',
-          why2: leadSteps[1] || '',
-          why3: leadSteps[2] || '',
-          why4: leadSteps[3] || '',
-          why5: leadSteps.length > 5 ? leadSteps.slice(4).join(' -> ') : leadSteps[4] || '',
-        },
-        fishbone5M: {
-          primaryFactor,
-          man: sumCat('MAN'),
-          machine: sumCat('MACHINE'),
-          material: sumCat('MATERIAL'),
-          method: sumCat('METHOD'),
-          environment: sumCat('ENVIRONMENT'),
-        },
-        fishboneHypotheses,
-        whyChains,
-        rootCauseSummary:
-          analysisStage === 'FISHBONE' ? '' : String(parsed?.rootCauseSummary || '').trim(),
-        analyticalNotes: String(parsed?.analyticalNotes || '').trim(),
-        suggestedEffectivenessCriteria:
-          analysisStage === 'FISHBONE'
-            ? ''
-            : String(parsed?.suggestedEffectivenessCriteria || '').trim(),
-        capaRecommendations:
-          analysisStage === 'FISHBONE'
-            ? []
-            : Array.isArray(parsed?.capaRecommendations)
-            ? parsed.capaRecommendations.slice(0, 6).map((c: any) => {
-                const dept = String(c?.recommendedDepartment || 'quality').toLowerCase();
-                const actionType =
-                  String(c?.actionType || 'CORRECTIVE').toUpperCase() === 'PREVENTIVE'
-                    ? 'PREVENTIVE'
-                    : 'CORRECTIVE';
-                const dueDays = Math.min(60, Math.max(1, Number(c?.suggestedDueDays) || 7));
-                return {
-                  actionType,
-                  title: String(c?.title || '').trim(),
-                  description: String(c?.description || '').trim(),
-                  recommendedDepartment: validDepts.has(dept) ? dept : 'quality',
-                  suggestedDueDays: dueDays,
-                  rationale: String(c?.rationale || '').trim(),
-                };
-              })
-            : [],
-      };
-
-      return res.json({ success: true, analysis: normalized });
-    } catch (err: any) {
-      lastErr = err;
-      const status = Number(err?.status || err?.statusCode || 0);
-      const msg = String(err?.message || '');
-      const isTransient =
-        status === 429 ||
-        status >= 500 ||
-        /RESOURCE_EXHAUSTED|UNAVAILABLE|fetch failed|ETIMEDOUT|ECONNRESET/i.test(msg);
-      if (attempt < maxAttempts - 1 && isTransient) {
-        await new Promise((r) => setTimeout(r, 800 * Math.pow(2, attempt)));
-        continue;
-      }
+    if (fatalKeyError || (rawText && parsed)) {
       break;
     }
   }
 
-  const errStatus = Number(lastErr?.status || lastErr?.statusCode || 500);
-  const rawMessage = String(lastErr?.message || 'Gagal menjalankan analisa AI Root Cause & CAPA.');
-  let userMessage = rawMessage;
-  if (errStatus === 403 || /PERMISSION_DENIED|API_KEY_INVALID/i.test(rawMessage)) {
-    userMessage = 'Akses Gemini API ditolak atau kunci API tidak valid. Silakan periksa GEMINI_API_KEY di panel Settings > Secrets.';
-  } else if (errStatus === 429 || /RESOURCE_EXHAUSTED/i.test(rawMessage)) {
-    userMessage = 'Kuota permintaan Gemini API sedang penuh (429). Silakan coba beberapa saat lagi atau periksa kuota API key di Settings > Secrets.';
+  if (!rawText || !parsed) {
+    const errStatus = Number(lastErr?.status || lastErr?.statusCode || 500);
+    const rawMessage = String(lastErr?.message || 'Gagal menjalankan analisa AI Root Cause & CAPA.');
+    let userMessage = rawMessage;
+    let errorCode = 'GEMINI_UPSTREAM_ERROR';
+    let httpStatus = errStatus >= 400 && errStatus < 600 ? errStatus : 500;
+
+    if (errStatus === 403 || errStatus === 400 && /API_KEY_INVALID|API key not valid/i.test(rawMessage) || /PERMISSION_DENIED|API_KEY_INVALID|API key not valid/i.test(rawMessage)) {
+      errorCode = 'GEMINI_INVALID_API_KEY';
+      httpStatus = errStatus === 400 ? 400 : 403;
+      userMessage = 'Akses Gemini API ditolak atau kunci API tidak valid. Silakan periksa GEMINI_API_KEY di panel Settings > Secrets.';
+    } else if (errStatus === 429 || /RESOURCE_EXHAUSTED/i.test(rawMessage)) {
+      errorCode = 'GEMINI_QUOTA_EXHAUSTED';
+      httpStatus = 429;
+      userMessage = 'Kuota permintaan Gemini API sedang penuh (429). Silakan coba beberapa saat lagi atau periksa kuota API key di Settings > Secrets.';
+    } else if (errStatus === 404 || /NOT_FOUND|no longer available/i.test(rawMessage)) {
+      errorCode = 'GEMINI_MODEL_NOT_FOUND';
+      httpStatus = 404;
+      userMessage = `Model AI tidak tersedia atau tidak didukung (404): ${rawMessage}`;
+    } else if (errStatus === 503 || /UNAVAILABLE|high demand/i.test(rawMessage)) {
+      errorCode = 'GEMINI_SERVICE_UNAVAILABLE';
+      httpStatus = 503;
+      userMessage = 'Server model Gemini API sedang sibuk atau mengalami lonjakan permintaan (503). Silakan coba beberapa saat lagi.';
+    } else if (errStatus === 504 || /ETIMEDOUT|DEADLINE_EXCEEDED|timeout/i.test(rawMessage)) {
+      errorCode = 'GEMINI_TIMEOUT';
+      httpStatus = 504;
+      userMessage = 'Permintaan ke Gemini API melebihi batas waktu (timeout). Silakan coba lagi atau ringkas fokus analisa.';
+    }
+
+    return res.status(httpStatus).json({
+      success: false,
+      code: errorCode,
+      error: userMessage,
+    });
   }
 
-  return res.status(errStatus >= 400 && errStatus < 600 ? errStatus : 500).json({
-    success: false,
-    error: userMessage,
-  });
+  const validFactors = new Set(['MAN', 'MACHINE', 'MATERIAL', 'METHOD', 'ENVIRONMENT']);
+  const validStatuses = new Set(['INVESTIGATING', 'ELIMINATED', 'SELECTED']);
+  const validDepts = new Set(['production', 'quality', 'warehouse', 'rnd', 'ppic', 'procurement', 'sales']);
+
+  const fallbackPrimary =
+    selectedCauses[0]?.category && validFactors.has(selectedCauses[0].category)
+      ? selectedCauses[0].category
+      : 'METHOD';
+  const primaryFactorRaw = String(
+    parsed?.primaryFactor || parsed?.fishbone5M?.primaryFactor || fallbackPrimary
+  ).toUpperCase();
+  const primaryFactor = (validFactors.has(primaryFactorRaw) ? primaryFactorRaw : fallbackPrimary) as
+    | 'MAN'
+    | 'MACHINE'
+    | 'MATERIAL'
+    | 'METHOD'
+    | 'ENVIRONMENT';
+
+  const fishboneHypotheses =
+    analysisStage === 'WHY_CAPA'
+      ? []
+      : Array.isArray(parsed?.fishboneHypotheses)
+      ? parsed.fishboneHypotheses
+          .slice(0, 15)
+          .map((h: any) => {
+            const catRaw = String(h?.category || 'METHOD').toUpperCase();
+            const statusRaw = String(h?.status || 'INVESTIGATING').toUpperCase();
+            return {
+              category: (validFactors.has(catRaw) ? catRaw : 'METHOD') as
+                | 'MAN'
+                | 'MACHINE'
+                | 'MATERIAL'
+                | 'METHOD'
+                | 'ENVIRONMENT',
+              factorTitle: String(h?.factorTitle || '').trim(),
+              investigationNotes: String(h?.investigationNotes || '').trim(),
+              status: (
+                analysisStage === 'FISHBONE' && !validStatuses.has(statusRaw)
+                  ? 'INVESTIGATING'
+                  : validStatuses.has(statusRaw)
+                  ? statusRaw
+                  : 'INVESTIGATING'
+              ) as 'INVESTIGATING' | 'ELIMINATED' | 'SELECTED',
+            };
+          })
+          .filter((h: any) => Boolean(h.factorTitle))
+      : [];
+
+  const whyChains =
+    analysisStage === 'FISHBONE'
+      ? []
+      : Array.isArray(parsed?.whyChains)
+      ? parsed.whyChains
+          .slice(0, 10)
+          .map((c: any) => {
+            const catRaw = String(c?.category || primaryFactor).toUpperCase();
+            const rawStepDetails = Array.isArray(c?.stepDetails)
+              ? c.stepDetails
+                  .slice(0, 12)
+                  .map((sd: any) => ({
+                    why: String(sd?.why || '').trim(),
+                    because: String(sd?.because || '').trim(),
+                  }))
+                  .filter((sd: any) => Boolean(sd.why || sd.because))
+              : Array.isArray(c?.steps)
+              ? c.steps
+                  .slice(0, 12)
+                  .map((s: any) => {
+                    const txt = String(s || '').trim();
+                    return { why: txt.endsWith('?') ? txt : '', because: txt.endsWith('?') ? '' : txt };
+                  })
+                  .filter((sd: any) => Boolean(sd.why || sd.because))
+              : [];
+            const steps = rawStepDetails.map((sd: { why: string; because: string }) =>
+              sd.why && sd.because
+                ? `Why: ${sd.why} | Because: ${sd.because}`
+                : sd.why
+                ? `Why: ${sd.why}`
+                : `Because: ${sd.because}`
+            );
+            const lastDetail = rawStepDetails[rawStepDetails.length - 1];
+            return {
+              hypothesisId: String(c?.hypothesisId || '').trim() || undefined,
+              category: (validFactors.has(catRaw) ? catRaw : primaryFactor) as
+                | 'MAN'
+                | 'MACHINE'
+                | 'MATERIAL'
+                | 'METHOD'
+                | 'ENVIRONMENT',
+              causeTitle: String(c?.causeTitle || '').trim(),
+              steps,
+              stepDetails: rawStepDetails,
+              branchRootCause: String(
+                c?.branchRootCause || lastDetail?.because || steps[steps.length - 1] || ''
+              ).trim(),
+            };
+          })
+          .filter((c: any) => Boolean(c.causeTitle) && c.stepDetails.length > 0)
+      : [];
+
+  const sumCat = (cat: string) =>
+    (fishboneHypotheses.length > 0 ? fishboneHypotheses : selectedCauses)
+      .filter((h: any) => h.category === cat)
+      .map((h: any) => (h.investigationNotes ? `${h.factorTitle} (${h.investigationNotes})` : h.factorTitle))
+      .join('; ');
+
+  const leadDetails = whyChains[0]?.stepDetails || [];
+  const formatLead = (idx: number) => {
+    const d = leadDetails[idx];
+    if (!d) return '';
+    return d.why && d.because ? `${d.why} ${d.because}` : d.why || d.because;
+  };
+  const normalized = {
+    problemStatement: String(
+      parsed?.problemStatement || existingRootCause?.problemStatement || ''
+    ).trim(),
+    fiveWhys: {
+      why1: formatLead(0),
+      why2: formatLead(1),
+      why3: formatLead(2),
+      why4: formatLead(3),
+      why5:
+        leadDetails.length > 5
+          ? leadDetails
+              .slice(4)
+              .map((d: any) => (d.why && d.because ? `${d.why} ${d.because}` : d.why || d.because))
+              .join(' -> ')
+          : formatLead(4),
+    },
+    fishbone5M: {
+      primaryFactor,
+      man: sumCat('MAN'),
+      machine: sumCat('MACHINE'),
+      material: sumCat('MATERIAL'),
+      method: sumCat('METHOD'),
+      environment: sumCat('ENVIRONMENT'),
+    },
+    fishboneHypotheses,
+    whyChains,
+    rootCauseSummary:
+      analysisStage === 'FISHBONE' ? '' : String(parsed?.rootCauseSummary || '').trim(),
+    analyticalNotes: String(parsed?.analyticalNotes || '').trim(),
+    suggestedEffectivenessCriteria:
+      analysisStage === 'FISHBONE'
+        ? ''
+        : String(parsed?.suggestedEffectivenessCriteria || '').trim(),
+    capaRecommendations:
+      analysisStage === 'FISHBONE'
+        ? []
+        : Array.isArray(parsed?.capaRecommendations)
+        ? parsed.capaRecommendations.slice(0, 6).map((c: any) => {
+            const dept = String(c?.recommendedDepartment || 'quality').toLowerCase();
+            const actionType =
+              String(c?.actionType || 'CORRECTIVE').toUpperCase() === 'PREVENTIVE'
+                ? 'PREVENTIVE'
+                : 'CORRECTIVE';
+            const dueDays = Math.min(60, Math.max(1, Number(c?.suggestedDueDays) || 7));
+            return {
+              actionType,
+              title: String(c?.title || '').trim(),
+              description: String(c?.description || '').trim(),
+              recommendedDepartment: validDepts.has(dept) ? dept : 'quality',
+              suggestedDueDays: dueDays,
+              rationale: String(c?.rationale || '').trim(),
+            };
+          })
+        : [],
+  };
+
+  return res.json({ success: true, modelUsed, analysis: normalized });
 });
 
 // Guard: Guarantee all unhandled /api/* routes return JSON 404, never index.html

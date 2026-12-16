@@ -17,6 +17,7 @@ import {
   qualityAiService,
 } from '../../services/qualityAiService';
 import { CAPA_DEPARTMENT_LABELS } from '../../types/capaTypes';
+import { getWhyBranchStepDetails } from '../../utils/tieredRcaUtils';
 
 interface RcaCapaAiAssistantPanelProps {
   actorNik: string;
@@ -54,8 +55,12 @@ export const RcaCapaAiAssistantPanel: React.FC<RcaCapaAiAssistantPanelProps> = (
   const [analyzing, setAnalyzing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [analysis, setAnalysis] = useState<RcaCapaAiAnalysisResult | null>(null);
+  const [isOfflineTemplate, setIsOfflineTemplate] = useState(false);
   const [rcaApplied, setRcaApplied] = useState(false);
-  const [usedCapaIdx, setUsedCapaIdx] = useState<Record<number, boolean>>({});
+  const [usedCapaIdx, setUsedCapaIdx] = useState<Record<string, boolean>>({});
+  const [recTab, setRecTab] = useState<'CORRECTIVE' | 'PREVENTIVE'>(
+    capaScope === 'PREVENTIVE_PRIMARY' ? 'PREVENTIVE' : 'CORRECTIVE'
+  );
 
   const isFishboneMode = mode === 'FISHBONE';
   const isWhyCapaMode = mode === 'WHY_CAPA';
@@ -71,7 +76,7 @@ export const RcaCapaAiAssistantPanel: React.FC<RcaCapaAiAssistantPanelProps> = (
     : 'Asisten Analisa AI — RCA Bertingkat (Fishbone 5M → Investigasi → Why Dinamis)';
 
   const panelSubtitle = isFishboneMode
-    ? 'Menyusun kandidat kemungkinan penyebab di 5M beserta poin investigasi awal sebelum Anda menyaring faktor yang Terpilih.'
+    ? 'Mengevaluasi deskripsi & kajian: penyebab yang sudah jelas langsung ditetapkan sebagai Terpilih (atau Gugur jika terbukti normal), sedangkan yang masih berupa dugaan diberi status Investigasi beserta saran pengecekan.'
     : isPreventivePrimary
     ? 'Mendalami cabang Why berantai (>5 langkah bila perlu), kesimpulan akar masalah, dan rekomendasi Preventive Action (PA) sistemik berdasarkan faktor Terpilih.'
     : isWhyCapaMode
@@ -119,6 +124,7 @@ export const RcaCapaAiAssistantPanel: React.FC<RcaCapaAiAssistantPanelProps> = (
     }
     setAnalyzing(true);
     setErrorMsg(null);
+    setIsOfflineTemplate(false);
     setRcaApplied(false);
     setUsedCapaIdx({});
     try {
@@ -127,11 +133,43 @@ export const RcaCapaAiAssistantPanel: React.FC<RcaCapaAiAssistantPanelProps> = (
       payload.capaScope = payload.capaScope || capaScope;
       const result = await qualityAiService.analyzeRootCauseAndCapa(payload, actorNik);
       setAnalysis(result);
+      const recs = result.capaRecommendations || [];
+      const hasCa = recs.some((r) => r.actionType === 'CORRECTIVE');
+      const hasPa = recs.some((r) => r.actionType === 'PREVENTIVE');
+      if (isPreventivePrimary && hasPa) {
+        setRecTab('PREVENTIVE');
+      } else if (!hasCa && hasPa) {
+        setRecTab('PREVENTIVE');
+      } else {
+        setRecTab('CORRECTIVE');
+      }
     } catch (err: any) {
       setErrorMsg(err?.message || 'Gagal menjalankan analisa AI Root Cause & CAPA.');
     } finally {
       setAnalyzing(false);
     }
+  };
+
+  const handleUseCpkbTemplate = () => {
+    if (missingSelectedCauses) return;
+    const payload = buildRequestPayload(focusHint.trim());
+    payload.analysisStage = payload.analysisStage || mode;
+    payload.capaScope = payload.capaScope || capaScope;
+    const draft = qualityAiService.buildCpkbTemplateDraft(payload);
+    setAnalysis(draft);
+    const recs = draft.capaRecommendations || [];
+    const hasCa = recs.some((r) => r.actionType === 'CORRECTIVE');
+    const hasPa = recs.some((r) => r.actionType === 'PREVENTIVE');
+    if (isPreventivePrimary && hasPa) {
+      setRecTab('PREVENTIVE');
+    } else if (!hasCa && hasPa) {
+      setRecTab('PREVENTIVE');
+    } else {
+      setRecTab('CORRECTIVE');
+    }
+    setIsOfflineTemplate(true);
+    setRcaApplied(false);
+    setUsedCapaIdx({});
   };
 
   const handleApplyRca = () => {
@@ -140,16 +178,17 @@ export const RcaCapaAiAssistantPanel: React.FC<RcaCapaAiAssistantPanelProps> = (
     setRcaApplied(true);
   };
 
-  const handleUseCapa = (rec: RcaCapaAiRecommendation, idx: number) => {
+  const handleUseCapa = (rec: RcaCapaAiRecommendation, recKey: string) => {
     if (!analysis || !onSelectCapaRecommendation) return;
     onSelectCapaRecommendation(rec, analysis);
-    setUsedCapaIdx((prev) => ({ ...prev, [idx]: true }));
+    setUsedCapaIdx((prev) => ({ ...prev, [recKey]: true }));
   };
 
-  const totalWhySteps = (analysis?.whyChains || []).reduce(
-    (acc, chain) => acc + (chain.steps?.length || 0),
-    0
-  );
+  const totalWhySteps = (analysis?.whyChains || []).reduce((acc, chain) => {
+    const details = getWhyBranchStepDetails(chain);
+    const nonEmpty = details.filter((d) => d.why.trim() || d.because.trim()).length;
+    return acc + (nonEmpty || details.length);
+  }, 0);
 
   return (
     <div className="p-4 rounded-xl border border-slate-200 bg-slate-50 space-y-3 text-xs">
@@ -225,9 +264,22 @@ export const RcaCapaAiAssistantPanel: React.FC<RcaCapaAiAssistantPanelProps> = (
       )}
 
       {errorMsg && (
-        <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-red-800 flex items-start gap-2">
-          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
-          <span>{errorMsg}</span>
+        <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-red-800 space-y-2">
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+            <span className="flex-1">{errorMsg}</span>
+          </div>
+          {!disabled && !missingSelectedCauses && (
+            <div className="pl-6 flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleUseCpkbTemplate}
+                className="px-2.5 py-1 rounded-md text-[11px] font-semibold bg-white border border-red-200 text-red-700 hover:bg-red-100/70 transition-colors cursor-pointer"
+              >
+                Gunakan Draf Template Standar CPKB/BPOM (Offline)
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -253,7 +305,13 @@ export const RcaCapaAiAssistantPanel: React.FC<RcaCapaAiAssistantPanelProps> = (
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2.5 border-b border-slate-100">
               <div>
                 <div className="font-bold text-slate-900">
-                  {isFishboneMode
+                  {isOfflineTemplate
+                    ? isFishboneMode
+                      ? 'Draf Pemetaan Fishbone 5M (Template CPKB Offline)'
+                      : isWhyCapaMode
+                      ? 'Draf Penelusuran Why & CAPA (Template CPKB Offline)'
+                      : 'Draf Analisa RCA Bertingkat (Template CPKB Offline)'
+                    : isFishboneMode
                     ? 'Draf Pemetaan Fishbone 5M (AI)'
                     : isWhyCapaMode
                     ? 'Hasil Analisa Why Dinamis & Kesimpulan Akar Masalah (AI)'
@@ -269,7 +327,9 @@ export const RcaCapaAiAssistantPanel: React.FC<RcaCapaAiAssistantPanelProps> = (
                       </strong>
                       {' · '}
                       <span className="font-mono tabular-nums">
-                        {analysis.fishboneHypotheses?.length || 0} Kandidat Faktor
+                        {(analysis.fishboneHypotheses || []).filter((h) => h.status === 'SELECTED').length} Terpilih ·{' '}
+                        {(analysis.fishboneHypotheses || []).filter((h) => h.status === 'INVESTIGATING').length} Investigasi ·{' '}
+                        {(analysis.fishboneHypotheses || []).filter((h) => h.status === 'ELIMINATED').length} Gugur
                       </span>
                     </>
                   ) : isWhyCapaMode ? (
@@ -443,37 +503,66 @@ export const RcaCapaAiAssistantPanel: React.FC<RcaCapaAiAssistantPanelProps> = (
                     <div className="text-[11px] font-semibold text-slate-700">
                       Tahap 3 · Cabang Why Dinamis ({analysis.whyChains.length} Penyebab Terpilih)
                     </div>
-                    <div className="space-y-2">
-                      {analysis.whyChains.map((chain, cIdx) => (
-                        <div
-                          key={`${chain.causeTitle}-${cIdx}`}
-                          className="p-2.5 rounded-lg border border-slate-200 bg-slate-50/50 space-y-1.5 text-[11px]"
-                        >
-                          <div className="font-semibold text-slate-900">
-                            Cabang {cIdx + 1} ({chain.category}) · {chain.causeTitle}
-                          </div>
-                          <ol className="list-decimal list-inside space-y-1 text-slate-600">
-                            {chain.steps.map((stepText, sIdx) => (
-                              <li
-                                key={sIdx}
-                                className={
-                                  sIdx === chain.steps.length - 1
-                                    ? 'font-semibold text-slate-900'
-                                    : ''
-                                }
-                              >
-                                {stepText}
-                              </li>
-                            ))}
-                          </ol>
-                          {chain.branchRootCause && (
-                            <div className="text-slate-700 pt-1 border-t border-slate-200/70">
-                              <strong className="text-slate-900">Akar Masalah Cabang:</strong>{' '}
-                              {chain.branchRootCause}
+                    <div className="space-y-2.5">
+                      {analysis.whyChains.map((chain, cIdx) => {
+                        const stepDetails = getWhyBranchStepDetails(chain).filter(
+                          (d) => d.why.trim() || d.because.trim()
+                        );
+                        return (
+                          <div
+                            key={`${chain.causeTitle}-${cIdx}`}
+                            className="p-3 rounded-lg border border-slate-200 bg-slate-50/50 space-y-2 text-[11px]"
+                          >
+                            <div className="font-semibold text-slate-900">
+                              Cabang {cIdx + 1} ({chain.category}) · {chain.causeTitle}
                             </div>
-                          )}
-                        </div>
-                      ))}
+
+                            <div className="rounded-lg border border-slate-200 bg-white overflow-hidden divide-y divide-slate-200">
+                              <div className="hidden md:grid md:grid-cols-[68px_1fr_1fr] gap-3 px-3 py-1.5 bg-slate-100/80 text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                                <span>Langkah</span>
+                                <span>Pertanyaan (Why)</span>
+                                <span>Jawaban (Because)</span>
+                              </div>
+                              {stepDetails.map((detail, sIdx) => {
+                                const isLast = sIdx === stepDetails.length - 1;
+                                return (
+                                  <div
+                                    key={sIdx}
+                                    className="grid grid-cols-1 md:grid-cols-[68px_1fr_1fr] gap-2 md:gap-3 px-3 py-2 text-slate-700"
+                                  >
+                                    <div className="font-mono font-semibold text-slate-500 tabular-nums">
+                                      Why {sIdx + 1}
+                                    </div>
+                                    <div>
+                                      <span className="md:hidden font-semibold text-slate-500">
+                                        Why:{' '}
+                                      </span>
+                                      {detail.why || '-'}
+                                    </div>
+                                    <div
+                                      className={
+                                        isLast ? 'font-semibold text-slate-900' : 'text-slate-800'
+                                      }
+                                    >
+                                      <span className="md:hidden font-semibold text-slate-500">
+                                        Because:{' '}
+                                      </span>
+                                      {detail.because || '-'}
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+
+                            {chain.branchRootCause && (
+                              <div className="text-slate-700 pt-1">
+                                <strong className="text-slate-900">Akar Masalah Cabang:</strong>{' '}
+                                {chain.branchRootCause}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
                   </div>
                 ) : (
@@ -501,91 +590,140 @@ export const RcaCapaAiAssistantPanel: React.FC<RcaCapaAiAssistantPanelProps> = (
             )}
           </div>
 
-          {/* CAPA Recommendations List (only in WHY_CAPA and FULL modes) */}
-          {!isFishboneMode && analysis.capaRecommendations.length > 0 && (
-            <div className="space-y-2">
-              <div className="font-bold text-slate-900">
-                {isPreventivePrimary
-                  ? `Rekomendasi Preventive Action & Tindak Lanjut (${analysis.capaRecommendations.length})`
-                  : `Rekomendasi Tindakan CAPA (${analysis.capaRecommendations.length})`}
-              </div>
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                {analysis.capaRecommendations.map((rec, idx) => {
-                  const deptLabel =
-                    CAPA_DEPARTMENT_LABELS[rec.recommendedDepartment] ||
-                    rec.recommendedDepartment;
-                  const alreadyUsed = Boolean(usedCapaIdx[idx]);
-                  const actionCtaLabel = isPreventivePrimary
-                    ? rec.actionType === 'CORRECTIVE'
-                      ? 'Buat CA Susulan'
-                      : 'Buat Preventive Action'
-                    : 'Gunakan untuk Buat CAPA';
-                  return (
-                    <div
-                      key={`${rec.title}-${idx}`}
-                      className="p-3.5 rounded-xl bg-white border border-slate-200 flex flex-col justify-between gap-2.5"
+          {/* CAPA Recommendations List (only in WHY_CAPA and FULL modes, separated into CA & PA tabs) */}
+          {!isFishboneMode && analysis.capaRecommendations.length > 0 && (() => {
+            const caRecs = analysis.capaRecommendations.filter((r) => r.actionType === 'CORRECTIVE');
+            const paRecs = analysis.capaRecommendations.filter((r) => r.actionType === 'PREVENTIVE');
+            const activeRecs = recTab === 'CORRECTIVE' ? caRecs : paRecs;
+            return (
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-bold text-slate-900">
+                    {isPreventivePrimary
+                      ? `Rekomendasi Preventive & Corrective Action (${analysis.capaRecommendations.length})`
+                      : `Rekomendasi Tindakan CAPA (${analysis.capaRecommendations.length})`}
+                  </div>
+                  <div
+                    className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg border border-slate-200"
+                    role="tablist"
+                    aria-label="Tab Rekomendasi CA dan PA"
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={recTab === 'CORRECTIVE'}
+                      onClick={() => setRecTab('CORRECTIVE')}
+                      className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 tabular-nums ${
+                        recTab === 'CORRECTIVE'
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
                     >
-                      <div className="space-y-1.5">
-                        <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
-                          <span
-                            className={`font-semibold ${
-                              rec.actionType === 'CORRECTIVE'
-                                ? 'text-blue-700'
-                                : 'text-indigo-700'
-                            }`}
-                          >
-                            {rec.actionType === 'CORRECTIVE'
-                              ? isPreventivePrimary
-                                ? 'Corrective Action (Susulan)'
-                                : 'Corrective Action'
-                              : 'Preventive Action'}
-                          </span>
-                          <span className="font-mono text-slate-500 tabular-nums">
-                            {deptLabel} · Target +{rec.suggestedDueDays} hari
-                          </span>
-                        </div>
-                        <div className="font-bold text-slate-900 text-xs">{rec.title}</div>
-                        <p className="text-[11px] text-slate-600 leading-relaxed">
-                          {rec.description}
-                        </p>
-                        {rec.rationale && (
-                          <p className="text-[11px] text-slate-500">
-                            <strong className="text-slate-700">Tujuan:</strong> {rec.rationale}
-                          </p>
-                        )}
-                      </div>
+                      Corrective (CA) · {caRecs.length}
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={recTab === 'PREVENTIVE'}
+                      onClick={() => setRecTab('PREVENTIVE')}
+                      className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 tabular-nums ${
+                        recTab === 'PREVENTIVE'
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      Preventive (PA) · {paRecs.length}
+                    </button>
+                  </div>
+                </div>
 
-                      {!disabled && onSelectCapaRecommendation && (
-                        <div className="pt-2 border-t border-slate-100 flex justify-end">
-                          <button
-                            type="button"
-                            onClick={() => handleUseCapa(rec, idx)}
-                            className={`px-3 py-1.5 rounded-lg text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap ${
-                              alreadyUsed
-                                ? 'border border-emerald-200 bg-emerald-50 text-emerald-700'
-                                : 'border border-slate-300 bg-white hover:bg-slate-50 text-slate-800'
-                            }`}
-                          >
-                            {alreadyUsed ? (
-                              <>
-                                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                                <span>Dipilih untuk CAPA</span>
-                              </>
-                            ) : (
-                              <>
-                                <span>{actionCtaLabel}</span>
-                                <ArrowUpRight className="w-3.5 h-3.5 shrink-0" />
-                              </>
+                {activeRecs.length === 0 ? (
+                  <div className="p-4 rounded-xl bg-white border border-dashed border-slate-200 text-center text-[11px] text-slate-500">
+                    {recTab === 'CORRECTIVE'
+                      ? 'Tidak ada rekomendasi Corrective Action (CA) pada hasil analisa ini.'
+                      : 'Tidak ada rekomendasi Preventive Action (PA) pada hasil analisa ini.'}
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                    {activeRecs.map((rec, idx) => {
+                      const recKey = `${recTab}-${idx}-${rec.title}`;
+                      const deptLabel =
+                        CAPA_DEPARTMENT_LABELS[rec.recommendedDepartment] ||
+                        rec.recommendedDepartment;
+                      const alreadyUsed = Boolean(usedCapaIdx[recKey]);
+                      const actionCtaLabel = isPreventivePrimary
+                        ? rec.actionType === 'CORRECTIVE'
+                          ? 'Buat Corrective Action'
+                          : 'Buat Preventive Action'
+                        : rec.actionType === 'CORRECTIVE'
+                        ? 'Buat CA dari Rekomendasi'
+                        : 'Buat PA dari Rekomendasi';
+                      return (
+                        <div
+                          key={recKey}
+                          className="p-3.5 rounded-xl bg-white border border-slate-200 flex flex-col justify-between gap-2.5"
+                        >
+                          <div className="space-y-1.5">
+                            <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
+                              <span
+                                className={`font-semibold ${
+                                  rec.actionType === 'CORRECTIVE'
+                                    ? 'text-blue-700'
+                                    : 'text-indigo-700'
+                                }`}
+                              >
+                                {rec.actionType === 'CORRECTIVE'
+                                  ? 'Corrective Action (CA)'
+                                  : 'Preventive Action (PA)'}
+                              </span>
+                              <span className="font-mono text-slate-500 tabular-nums">
+                                {deptLabel} · Target +{rec.suggestedDueDays} hari
+                              </span>
+                            </div>
+                            <div className="font-bold text-slate-900 text-xs">{rec.title}</div>
+                            <p className="text-[11px] text-slate-600 leading-relaxed">
+                              {rec.description}
+                            </p>
+                            {rec.rationale && (
+                              <p className="text-[11px] text-slate-500">
+                                <strong className="text-slate-700">Tujuan:</strong> {rec.rationale}
+                              </p>
                             )}
-                          </button>
+                          </div>
+
+                          {!disabled && onSelectCapaRecommendation && (
+                            <div className="pt-2 border-t border-slate-100 flex justify-end">
+                              <button
+                                type="button"
+                                onClick={() => handleUseCapa(rec, recKey)}
+                                className={`px-3 py-1.5 rounded-lg text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap ${
+                                  alreadyUsed
+                                    ? 'border border-emerald-200 bg-emerald-50 text-emerald-700'
+                                    : 'border border-slate-300 bg-white hover:bg-slate-50 text-slate-800'
+                                }`}
+                              >
+                                {alreadyUsed ? (
+                                  <>
+                                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                                    <span>Dipilih untuk {rec.actionType === 'CORRECTIVE' ? 'CA' : 'PA'}</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <span>{actionCtaLabel}</span>
+                                    <ArrowUpRight className="w-3.5 h-3.5 shrink-0" />
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                          )}
                         </div>
-                      )}
-                    </div>
-                  );
-                })}
+                      );
+                    })}
+                  </div>
+                )}
               </div>
-            </div>
-          )}
+            );
+          })()}
         </div>
       )}
     </div>

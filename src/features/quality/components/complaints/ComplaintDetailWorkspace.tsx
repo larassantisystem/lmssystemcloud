@@ -11,9 +11,12 @@ import {
   History,
   Loader2,
   Lock,
+  Pencil,
   Plus,
+  Printer,
   RotateCcw,
   ShieldAlert,
+  Trash2,
   Upload,
   AlertTriangle,
 } from 'lucide-react';
@@ -67,12 +70,17 @@ import {
   getCapaOverdueDays,
 } from '../../types/capaTypes';
 import { CapaCreateModal } from '../capa/CapaCreateModal';
+import { ComplaintEditModal } from './ComplaintEditModal';
+import { ComplaintInvestigationFormModal } from './ComplaintInvestigationFormModal';
+import { ComplaintDeleteConfirmModal } from './ComplaintDeleteConfirmModal';
 import { RcaCapaAiAssistantPanel } from '../shared/RcaCapaAiAssistantPanel';
 import { TieredRcaWorkspace } from '../shared/TieredRcaWorkspace';
 import {
   FishboneFactorCategory,
   FishboneHypothesisItem,
   WhyChainBranch,
+  isAdminOrManagerRole,
+  isSupervisorOrAboveRole,
 } from '../../types/deviationTypes';
 import {
   buildSyncedRootCausePayload,
@@ -123,6 +131,7 @@ interface ComplaintDetailWorkspaceProps {
   currentUser: UserProfile;
   onBack: () => void;
   onUpdated: (updated: QualityComplaintRecord) => void;
+  onDeleted?: (deletedId: string, complaintNumber: string) => void;
 }
 
 function getDefaultOpenStepForStatus(status: ComplaintStatus): number {
@@ -156,7 +165,11 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
   currentUser,
   onBack,
   onUpdated,
+  onDeleted,
 }) => {
+  const [showEditModal, setShowEditModal] = useState(false);
+  const [showInvestigationForm, setShowInvestigationForm] = useState(false);
+  const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [expandedStep, setExpandedStep] = useState<number>(() =>
     getDefaultOpenStepForStatus(complaint.status)
   );
@@ -215,6 +228,7 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
   const [linkedCapas, setLinkedCapas] = useState<CapaActionRecord[]>([]);
   const [loadingCapas, setLoadingCapas] = useState(false);
   const [showCreateCapaModal, setShowCreateCapaModal] = useState(false);
+  const [capaActionTab, setCapaActionTab] = useState<CapaActionType>('CORRECTIVE');
   const [capaDraftPreset, setCapaDraftPreset] = useState<{
     actionType?: CapaActionType;
     title?: string;
@@ -265,6 +279,8 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
   }, [complaint.id, complaint.linkedDeviationId]);
 
   const isClosed = complaint.status === 'CLOSED' || complaint.status === 'REJECTED';
+  const canSupervisorEdit = isSupervisorOrAboveRole(currentUser.role);
+  const canAdminOrManagerDelete = isAdminOrManagerRole(currentUser.role);
   const userDept = currentUser.department;
   const userIsAdminOrQa = currentUser.role === 'admin' || userDept === 'quality';
   const userIsQm = isQualityManager(currentUser);
@@ -1212,105 +1228,139 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
 
   return (
     <div className="space-y-4">
-      {/* Top Bar */}
+      {/* Top Breadcrumb & Action Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <button
+            type="button"
+            onClick={onBack}
+            className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" />
+            <span>Daftar Keluhan</span>
+          </button>
+          <span className="text-slate-300">/</span>
+          <span className="text-xs font-mono font-bold text-slate-900 truncate">
+            {complaint.complaintNumber}
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {/* Independent Main Status Selector for QA/Admin */}
+          {userIsAdminOrQa && (
+            <select
+              value={complaint.status}
+              disabled={saving}
+              onChange={(e) => handleChangeMainStatus(e.target.value as ComplaintStatus)}
+              title="Status Kasus Utama (Independen dari status tugas & CAPA)"
+              className="px-2.5 py-1.5 text-xs font-medium bg-white border border-slate-200 rounded-lg text-slate-800 cursor-pointer"
+            >
+              {(Object.keys(COMPLAINT_STATUS_LABELS) as ComplaintStatus[]).map((st) => (
+                <option key={st} value={st}>
+                  Status: {COMPLAINT_STATUS_LABELS[st]}
+                </option>
+              ))}
+            </select>
+          )}
+
+          <button
+            type="button"
+            onClick={() => {
+              if (canSupervisorEdit && !isClosed) setShowEditModal(true);
+            }}
+            disabled={!canSupervisorEdit || isClosed}
+            title={
+              !canSupervisorEdit
+                ? 'Edit keluhan hanya aktif untuk akun Supervisor ke atas'
+                : isClosed
+                ? 'Keluhan berstatus Closed / Rejected tidak dapat diedit'
+                : 'Edit Data Keluhan'
+            }
+            className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 transition-colors disabled:opacity-45 disabled:cursor-not-allowed disabled:hover:bg-white"
+          >
+            <Pencil className="w-3.5 h-3.5 shrink-0" />
+            <span>Edit Keluhan</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowInvestigationForm(true)}
+            className="px-3 py-1.5 rounded-lg border border-orange-300 bg-orange-50 hover:bg-orange-100 text-orange-800 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 transition-colors"
+          >
+            <Printer className="w-3.5 h-3.5 shrink-0" />
+            <span>Form Investigasi</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleExportInvestigationPdf(false)}
+            disabled={pdfBusy}
+            className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-60 disabled:cursor-not-allowed"
+          >
+            {pdfBusyKey === 'pdf-cpkb' ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+            ) : (
+              <FileText className="w-3.5 h-3.5 shrink-0" />
+            )}
+            <span>{pdfBusyKey === 'pdf-cpkb' ? 'Menyiapkan PDF...' : 'Laporan CPKB PDF'}</span>
+          </button>
+
+          {canAdminOrManagerDelete && (
+            <button
+              type="button"
+              onClick={() => setShowDeleteConfirm(true)}
+              title="Hapus Permanen Laporan Keluhan (Khusus Admin / Manager)"
+              className="px-3 py-1.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 transition-colors"
+            >
+              <Trash2 className="w-3.5 h-3.5 shrink-0" />
+              <span>Hapus</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Case Summary Card */}
       <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-4">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-          <div className="space-y-1">
-            <div className="flex items-center gap-2.5 flex-wrap">
-              <button
-                type="button"
-                onClick={onBack}
-                className="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-medium text-slate-700 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
-              >
-                <ArrowLeft className="w-3.5 h-3.5" />
-                <span>Daftar Keluhan</span>
-              </button>
-              <span className="font-mono font-bold text-base text-slate-900 tabular-nums">
-                {complaint.complaintNumber}
-              </span>
-              <span className="text-xs text-slate-400">·</span>
-              <span
-                className={`text-xs font-semibold ${
-                  complaint.status === 'CLOSED'
-                    ? 'text-emerald-700'
-                    : overdue || complaint.severity === 'CRITICAL'
-                    ? 'text-red-700'
-                    : 'text-slate-800'
-                }`}
-              >
-                {COMPLAINT_STATUS_LABELS[complaint.status]}
-              </span>
-            </div>
-
-            <div className="text-sm font-bold text-slate-900">
-              {complaint.customerName} · {complaint.productName}{' '}
-              {complaint.productCode ? `(${complaint.productCode})` : ''}
-            </div>
-
-            <div className="text-xs text-slate-500 flex flex-wrap items-center gap-x-2 gap-y-1 font-mono tabular-nums">
-              <span>{COMPLAINT_CUSTOMER_TYPE_LABELS[complaint.customerType]}</span>
-              <span>·</span>
-              <span>{COMPLAINT_CHANNEL_LABELS[complaint.complaintChannel]}</span>
-              <span>·</span>
-              <span>
-                {complaint.affectedBatches.length > 0
-                  ? `${complaint.affectedBatches.length} Batch (${complaint.batchNumber || '-'})`
-                  : 'Batch: -'}
-              </span>
-              <span>·</span>
-              <span>Risiko: {complaint.severity}</span>
-              <span>·</span>
-              <span className={overdue ? 'text-red-700 font-semibold' : ''}>
-                {overdue ? 'Lewat SLA' : `SLA ${formatDateDDMMMYYYY(complaint.slaDueAt)}`}
-              </span>
-            </div>
+        <div className="space-y-1.5">
+          <div className="flex items-center gap-2 flex-wrap text-xs">
+            <span className="font-mono font-bold text-sm text-slate-900 tabular-nums">
+              {complaint.complaintNumber}
+            </span>
+            <span className="text-slate-300">·</span>
+            <span
+              className={`font-semibold ${
+                complaint.status === 'CLOSED'
+                  ? 'text-emerald-700'
+                  : overdue || complaint.severity === 'CRITICAL'
+                  ? 'text-red-700'
+                  : 'text-slate-800'
+              }`}
+            >
+              {COMPLAINT_STATUS_LABELS[complaint.status]}
+            </span>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {/* Independent Main Status Selector for QA/Admin */}
-            {userIsAdminOrQa && (
-              <select
-                value={complaint.status}
-                disabled={saving}
-                onChange={(e) => handleChangeMainStatus(e.target.value as ComplaintStatus)}
-                title="Status Kasus Utama (Independen dari status tugas & CAPA)"
-                className="px-3 py-2 text-xs font-medium bg-slate-50 border border-slate-200 rounded-lg text-slate-800 cursor-pointer"
-              >
-                {(Object.keys(COMPLAINT_STATUS_LABELS) as ComplaintStatus[]).map((st) => (
-                  <option key={st} value={st}>
-                    Status Kasus: {COMPLAINT_STATUS_LABELS[st]}
-                  </option>
-                ))}
-              </select>
-            )}
+          <div className="text-sm font-bold text-slate-900">
+            {complaint.customerName} · {complaint.productName}{' '}
+            {complaint.productCode ? `(${complaint.productCode})` : ''}
+          </div>
 
-            <button
-              type="button"
-              onClick={() => handleExportCustomerResponsePdf(false)}
-              disabled={pdfBusy}
-              className="px-3 py-2 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-medium text-slate-700 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-60 disabled:cursor-not-allowed"
-            >
-              {pdfBusyKey === 'pdf-resp' ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-              ) : (
-                <Download className="w-3.5 h-3.5 shrink-0" />
-              )}
-              <span>{pdfBusyKey === 'pdf-resp' ? 'Menyiapkan PDF...' : 'Surat Tanggapan PDF'}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => handleExportInvestigationPdf(false)}
-              disabled={pdfBusy}
-              className="px-3 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-60 disabled:cursor-not-allowed"
-            >
-              {pdfBusyKey === 'pdf-cpkb' ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-              ) : (
-                <FileText className="w-3.5 h-3.5 shrink-0" />
-              )}
-              <span>{pdfBusyKey === 'pdf-cpkb' ? 'Menyiapkan PDF...' : 'Laporan CPKB PDF'}</span>
-            </button>
+          <div className="text-xs text-slate-500 flex flex-wrap items-center gap-x-2 gap-y-1 font-mono tabular-nums">
+            <span>{COMPLAINT_CUSTOMER_TYPE_LABELS[complaint.customerType]}</span>
+            <span>·</span>
+            <span>{COMPLAINT_CHANNEL_LABELS[complaint.complaintChannel]}</span>
+            <span>·</span>
+            <span>
+              {complaint.affectedBatches.length > 0
+                ? `${complaint.affectedBatches.length} Batch (${complaint.batchNumber || '-'})`
+                : 'Batch: -'}
+            </span>
+            <span>·</span>
+            <span>Risiko: {complaint.severity}</span>
+            <span>·</span>
+            <span className={overdue ? 'text-red-700 font-semibold' : ''}>
+              {overdue ? 'Lewat SLA' : `SLA ${formatDateDDMMMYYYY(complaint.slaDueAt)}`}
+            </span>
           </div>
         </div>
 
@@ -2779,26 +2829,46 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
                       );
                     })()}
 
-                  {/* STEP 9: CAPA IMPLEMENTATION */}
-                  {def.step === 9 && (
+                  {/* STEP 9: CAPA IMPLEMENTATION (TAB CA & PA TERPISAH) */}
+                  {def.step === 9 && (() => {
+                    const caList = linkedCapas.filter((c) => c.actionType === 'CORRECTIVE');
+                    const paList = linkedCapas.filter((c) => c.actionType === 'PREVENTIVE');
+                    const activeStep9List = capaActionTab === 'CORRECTIVE' ? caList : paList;
+                    const verifiedInTab = activeStep9List.filter(
+                      (c) => c.status === 'VERIFIED'
+                    ).length;
+                    return (
                     <div className="space-y-4 text-xs">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="text-slate-600">
-                          Klik nomor atau tautan di setiap poin CAPA untuk langsung membuka item tersebut di Kontrol CAPA.
+                          Klik nomor atau tautan di setiap poin CA/PA untuk langsung membuka item tersebut di Kontrol CAPA.
                         </div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           {userIsAdminOrQa && !isClosed && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setCapaDraftPreset(null);
-                                setShowCreateCapaModal(true);
-                              }}
-                              className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                            >
-                              <Plus className="w-3.5 h-3.5" />
-                              <span>Tambah CAPA</span>
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setCapaDraftPreset({ actionType: 'CORRECTIVE' });
+                                  setShowCreateCapaModal(true);
+                                }}
+                                className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                              >
+                                <Plus className="w-3.5 h-3.5" />
+                                <span>Tambah CA</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setCapaDraftPreset({ actionType: 'PREVENTIVE' });
+                                  setShowCreateCapaModal(true);
+                                }}
+                                className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                              >
+                                <Plus className="w-3.5 h-3.5" />
+                                <span>Tambah PA</span>
+                              </button>
+                            </>
                           )}
                           <button
                             type="button"
@@ -2811,15 +2881,55 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
                         </div>
                       </div>
 
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div
+                          className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg border border-slate-200"
+                          role="tablist"
+                          aria-label="Tab CA dan PA Keluhan"
+                        >
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={capaActionTab === 'CORRECTIVE'}
+                            onClick={() => setCapaActionTab('CORRECTIVE')}
+                            className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 tabular-nums ${
+                              capaActionTab === 'CORRECTIVE'
+                                ? 'bg-white text-slate-900 shadow-xs'
+                                : 'text-slate-600 hover:text-slate-900'
+                            }`}
+                          >
+                            Corrective Action (CA) · {caList.length}
+                          </button>
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={capaActionTab === 'PREVENTIVE'}
+                            onClick={() => setCapaActionTab('PREVENTIVE')}
+                            className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 tabular-nums ${
+                              capaActionTab === 'PREVENTIVE'
+                                ? 'bg-white text-slate-900 shadow-xs'
+                                : 'text-slate-600 hover:text-slate-900'
+                            }`}
+                          >
+                            Preventive Action (PA) · {paList.length}
+                          </button>
+                        </div>
+                        <span className="text-[11px] font-mono tabular-nums text-slate-500">
+                          {verifiedInTab}/{activeStep9List.length} Terverifikasi
+                        </span>
+                      </div>
+
                       {loadingCapas ? (
                         <div className="p-4 text-center text-slate-500">Memuat tindakan CAPA...</div>
-                      ) : linkedCapas.length === 0 ? (
+                      ) : activeStep9List.length === 0 ? (
                         <div className="p-4 rounded-xl border border-dashed border-slate-200 text-center text-slate-500">
-                          Belum ada tindakan CAPA terdaftar untuk keluhan ini. Buat CAPA baru di Step 8 atau klik Tambah CAPA.
+                          {capaActionTab === 'CORRECTIVE'
+                            ? 'Belum ada Corrective Action (CA) terdaftar untuk keluhan ini.'
+                            : 'Belum ada Preventive Action (PA) terdaftar untuk keluhan ini.'}
                         </div>
                       ) : (
                         <div className="space-y-2.5">
-                          {linkedCapas.map((capa) => {
+                          {activeStep9List.map((capa) => {
                             const overdueDays = getCapaOverdueDays(capa);
                             return (
                               <div
@@ -2880,7 +2990,8 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
                         </div>
                       )}
                     </div>
-                  )}
+                    );
+                  })()}
 
                   {/* STEP 10: EFFECTIVENESS VERIFICATION */}
                   {def.step === 10 && (
@@ -3264,10 +3375,48 @@ export const ComplaintDetailWorkspace: React.FC<ComplaintDetailWorkspaceProps> =
         defaultDepartment={capaDraftPreset?.department}
         defaultDueDate={capaDraftPreset?.dueDate}
         lockSource={true}
-        onCreated={() => {
+        onCreated={(created) => {
           setCapaDraftPreset(null);
+          setCapaActionTab(created.actionType === 'PREVENTIVE' ? 'PREVENTIVE' : 'CORRECTIVE');
           loadLinkedCapas(true);
           showToast('success', 'Tindakan CAPA baru ditambahkan ke Modul CAPA Terpusat.');
+        }}
+      />
+
+      {/* Edit Complaint Modal (Supervisor and above) */}
+      <ComplaintEditModal
+        isOpen={showEditModal}
+        complaint={complaint}
+        onClose={() => setShowEditModal(false)}
+        currentUser={currentUser}
+        onSaved={(updated) => {
+          onUpdated(updated);
+          showToast('success', 'Perubahan data laporan keluhan berhasil disimpan.', 1);
+        }}
+      />
+
+      {/* Printable Complaint Investigation Form Modal */}
+      <ComplaintInvestigationFormModal
+        isOpen={showInvestigationForm}
+        onClose={() => setShowInvestigationForm(false)}
+        complaint={complaint}
+        defaultInvestigator={{ name: currentUser.name, nik: currentUser.nik }}
+      />
+
+      {/* Permanent Delete Confirmation Modal (Admin & Manager only) */}
+      <ComplaintDeleteConfirmModal
+        isOpen={showDeleteConfirm}
+        complaint={complaint}
+        linkedCapaCount={linkedCapas.length}
+        currentUser={currentUser}
+        onClose={() => setShowDeleteConfirm(false)}
+        onDeleted={(deletedId, deletedNumber) => {
+          setShowDeleteConfirm(false);
+          if (onDeleted) {
+            onDeleted(deletedId, deletedNumber);
+          } else {
+            onBack();
+          }
         }}
       />
     </div>

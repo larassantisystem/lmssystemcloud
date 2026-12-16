@@ -10,8 +10,10 @@ import {
   FISHBONE_CATEGORY_LABEL_MAP,
   FISHBONE_CATEGORY_META,
   ensureWhyBranchesForSelected,
+  formatWhyStepString,
   generateRcaId,
   getActiveWhyBranches,
+  getWhyBranchStepDetails,
 } from '../../utils/tieredRcaUtils';
 
 interface TieredRcaWorkspaceProps {
@@ -94,14 +96,24 @@ export const TieredRcaWorkspace: React.FC<TieredRcaWorkspaceProps> = ({
     onChangeHypotheses(nextHyps, nextBranches);
   };
 
-  const handleChangeWhyStep = (hypothesisId: string, stepIdx: number, value: string) => {
+  const handleChangeWhyStep = (
+    hypothesisId: string,
+    stepIdx: number,
+    field: 'why' | 'because',
+    value: string
+  ) => {
     if (disabled) return;
     const ensured = ensureWhyBranchesForSelected(hypotheses, whyChains);
     const nextBranches = ensured.map((b) => {
       if (b.hypothesisId !== hypothesisId) return b;
-      const nextSteps = [...b.steps];
-      nextSteps[stepIdx] = value;
-      return { ...b, steps: nextSteps };
+      const nextDetails = [...getWhyBranchStepDetails(b)];
+      const existing = nextDetails[stepIdx] || { why: '', because: '' };
+      nextDetails[stepIdx] = { ...existing, [field]: value };
+      return {
+        ...b,
+        stepDetails: nextDetails,
+        steps: nextDetails.map((d) => formatWhyStepString(d)),
+      };
     });
     onChangeWhyChains(nextBranches);
   };
@@ -111,7 +123,12 @@ export const TieredRcaWorkspace: React.FC<TieredRcaWorkspaceProps> = ({
     const ensured = ensureWhyBranchesForSelected(hypotheses, whyChains);
     const nextBranches = ensured.map((b) => {
       if (b.hypothesisId !== hypothesisId) return b;
-      return { ...b, steps: [...b.steps, ''] };
+      const nextDetails = [...getWhyBranchStepDetails(b), { why: '', because: '' }];
+      return {
+        ...b,
+        stepDetails: nextDetails,
+        steps: nextDetails.map((d) => formatWhyStepString(d)),
+      };
     });
     onChangeWhyChains(nextBranches);
   };
@@ -120,10 +137,14 @@ export const TieredRcaWorkspace: React.FC<TieredRcaWorkspaceProps> = ({
     if (disabled) return;
     const ensured = ensureWhyBranchesForSelected(hypotheses, whyChains);
     const nextBranches = ensured.map((b) => {
-      if (b.hypothesisId !== hypothesisId || b.steps.length <= 1) return b;
+      if (b.hypothesisId !== hypothesisId) return b;
+      const currentDetails = getWhyBranchStepDetails(b);
+      if (currentDetails.length <= 1) return b;
+      const nextDetails = currentDetails.filter((_, idx) => idx !== stepIdx);
       return {
         ...b,
-        steps: b.steps.filter((_, idx) => idx !== stepIdx),
+        stepDetails: nextDetails,
+        steps: nextDetails.map((d) => formatWhyStepString(d)),
       };
     });
     onChangeWhyChains(nextBranches);
@@ -432,6 +453,7 @@ export const TieredRcaWorkspace: React.FC<TieredRcaWorkspaceProps> = ({
           <div className="space-y-4">
             {activeBranches.map((branch, branchIdx) => {
               const linkedHyp = hypotheses.find((h) => h.id === branch.hypothesisId);
+              const stepDetails = getWhyBranchStepDetails(branch);
               return (
                 <div
                   key={branch.id}
@@ -461,23 +483,26 @@ export const TieredRcaWorkspace: React.FC<TieredRcaWorkspaceProps> = ({
 
                     <div className="text-[11px] font-mono text-slate-600 tabular-nums inline-flex items-center gap-1 shrink-0">
                       <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
-                      <span>{branch.steps.length} Langkah Why</span>
+                      <span>{stepDetails.length} Langkah Why</span>
                     </div>
                   </div>
 
                   <div className="p-4 space-y-3">
-                    {branch.steps.map((stepVal, stepIdx) => {
-                      const isLast = stepIdx === branch.steps.length - 1;
+                    {stepDetails.map((detail, stepIdx) => {
+                      const isLast = stepIdx === stepDetails.length - 1;
                       return (
-                        <div key={`${branch.id}-step-${stepIdx}`} className="space-y-1">
+                        <div
+                          key={`${branch.id}-step-${stepIdx}`}
+                          className="p-3 rounded-lg border border-slate-200 bg-slate-50/40 space-y-2.5"
+                        >
                           <div className="flex items-center justify-between gap-2">
-                            <label className="text-[11px] font-semibold text-slate-700 font-mono tabular-nums">
+                            <span className="text-[11px] font-semibold text-slate-700 font-mono tabular-nums">
                               Why {stepIdx + 1}
-                              {isLast && branch.steps.length > 1
+                              {isLast && stepDetails.length > 1
                                 ? ' · Langkah Terdalam Saat Ini'
                                 : ''}
-                            </label>
-                            {!disabled && branch.steps.length > 1 && (
+                            </span>
+                            {!disabled && stepDetails.length > 1 && (
                               <button
                                 type="button"
                                 onClick={() =>
@@ -491,24 +516,58 @@ export const TieredRcaWorkspace: React.FC<TieredRcaWorkspaceProps> = ({
                               </button>
                             )}
                           </div>
-                          <textarea
-                            rows={2}
-                            disabled={disabled}
-                            value={stepVal}
-                            onChange={(e) =>
-                              handleChangeWhyStep(
-                                branch.hypothesisId,
-                                stepIdx,
-                                e.target.value
-                              )
-                            }
-                            placeholder={
-                              stepIdx === 0
-                                ? `Mengapa "${branch.causeTitle || 'faktor ini'}" dapat terjadi?`
-                                : `Mengapa kondisi pada Why ${stepIdx} bisa terjadi?`
-                            }
-                            className="w-full px-3 py-2 text-xs leading-relaxed bg-white border border-slate-200 rounded-lg resize-y min-h-[68px] disabled:bg-slate-50"
-                          />
+
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                            <div className="space-y-1">
+                              <label className="text-[11px] font-medium text-slate-600 block">
+                                Pertanyaan (Why)
+                              </label>
+                              <textarea
+                                rows={2}
+                                disabled={disabled}
+                                value={detail.why}
+                                onChange={(e) =>
+                                  handleChangeWhyStep(
+                                    branch.hypothesisId,
+                                    stepIdx,
+                                    'why',
+                                    e.target.value
+                                  )
+                                }
+                                placeholder={
+                                  stepIdx === 0
+                                    ? `Mengapa "${branch.causeTitle || 'faktor ini'}" dapat terjadi?`
+                                    : `Mengapa kondisi pada Why ${stepIdx} bisa terjadi?`
+                                }
+                                className="w-full px-3 py-2 text-xs leading-relaxed bg-white border border-slate-200 rounded-lg resize-y min-h-[68px] disabled:bg-slate-50"
+                              />
+                            </div>
+
+                            <div className="space-y-1">
+                              <label className="text-[11px] font-medium text-slate-600 block">
+                                Jawaban / Penyebab (Because)
+                              </label>
+                              <textarea
+                                rows={2}
+                                disabled={disabled}
+                                value={detail.because}
+                                onChange={(e) =>
+                                  handleChangeWhyStep(
+                                    branch.hypothesisId,
+                                    stepIdx,
+                                    'because',
+                                    e.target.value
+                                  )
+                                }
+                                placeholder={
+                                  stepIdx === 0
+                                    ? 'Karena ... (isi penyebab faktual yang ditemukan)'
+                                    : `Karena ... (jawaban faktual untuk Why ${stepIdx + 1})`
+                                }
+                                className="w-full px-3 py-2 text-xs leading-relaxed bg-white border border-slate-200 rounded-lg resize-y min-h-[68px] disabled:bg-slate-50"
+                              />
+                            </div>
+                          </div>
                         </div>
                       );
                     })}
@@ -522,7 +581,7 @@ export const TieredRcaWorkspace: React.FC<TieredRcaWorkspaceProps> = ({
                         >
                           <Plus className="w-3.5 h-3.5 shrink-0" />
                           <span>
-                            Tambah Pertanyaan Why (Why {branch.steps.length + 1})
+                            Tambah Langkah Why (Why {stepDetails.length + 1})
                           </span>
                         </button>
                       </div>

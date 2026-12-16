@@ -26,7 +26,7 @@ import { productService } from '../../rnd/products/productService';
 import { stockService } from '../../warehouse/stockService';
 import { initialRetainedSamples } from '../utils/qcExtData';
 import { departmentNotificationService } from '../../../core/notifications/departmentNotificationService';
-import { DeviationCategory } from '../types/deviationTypes';
+import { DeviationCategory, isAdminOrManagerRole } from '../types/deviationTypes';
 
 let inMemoryComplaints: QualityComplaintRecord[] = [];
 let lastComplaintsFetchTime = 0;
@@ -575,6 +575,7 @@ export const complaintService = {
       reporter_contact: merged.phoneOrEmail || merged.reporterContact || '',
       customer_company: merged.customerName || merged.customerCompany || '',
       sales_channel: merged.complaintChannel || merged.salesChannel || '',
+      product_id: merged.productId || null,
       product_code: merged.productCode || null,
       product_name: merged.productName,
       batch_number: merged.batchNumber,
@@ -869,5 +870,52 @@ export const complaintService = {
     );
 
     return { complaint: updated, deviationNumber: createdDev.deviationNumber };
+  },
+
+  deleteComplaint: async (
+    id: string,
+    options?: { complaintNumber?: string; actorRole?: string }
+  ): Promise<boolean> => {
+    if (options?.actorRole !== undefined && !isAdminOrManagerRole(options.actorRole)) {
+      throw new Error('Akses ditolak: Hanya akun Admin atau Manager yang dapat menghapus laporan keluhan secara permanen.');
+    }
+    if (!isSupabaseConfigured || !supabase) {
+      throw new Error('Database belum dikonfigurasi.');
+    }
+
+    let deletedLinkedCapas = false;
+    try {
+      const { error: capaByIdErr } = await supabase
+        .from('capa_actions')
+        .delete()
+        .eq('source_type', 'COMPLAINT')
+        .eq('source_id', id);
+      if (!capaByIdErr) deletedLinkedCapas = true;
+
+      if (options?.complaintNumber) {
+        const { error: capaByNumErr } = await supabase
+          .from('capa_actions')
+          .delete()
+          .eq('source_type', 'COMPLAINT')
+          .eq('source_number', options.complaintNumber);
+        if (!capaByNumErr) deletedLinkedCapas = true;
+      }
+    } catch (e) {
+      console.warn('[complaintService] Cleanup linked CAPAs warning:', e);
+    }
+
+    const { error } = await supabase.from('quality_complaints').delete().eq('id', id);
+    if (error) {
+      console.error('[complaintService] Delete error:', error.message);
+      throw new Error(`Gagal menghapus keluhan dari database: ${error.message}`);
+    }
+
+    inMemoryComplaints = inMemoryComplaints.filter((c) => c.id !== id);
+    lastComplaintsFetchTime = 0;
+    departmentNotificationService.invalidateCache();
+    if (deletedLinkedCapas && typeof window !== 'undefined') {
+      window.dispatchEvent(new Event('capa_actions_updated'));
+    }
+    return true;
   },
 };

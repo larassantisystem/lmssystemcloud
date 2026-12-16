@@ -25,12 +25,12 @@ import {
 import { CapaCreateModal } from './CapaCreateModal';
 import { CapaDetailModal } from './CapaDetailModal';
 
+type CapaActionTab = 'CORRECTIVE' | 'PREVENTIVE';
+
 type CapaFilterTab =
   | 'ALL'
   | 'MINE'
   | 'OVERDUE'
-  | 'CORRECTIVE'
-  | 'PREVENTIVE'
   | 'WAITING_QA'
   | 'VERIFIED';
 
@@ -66,6 +66,7 @@ export const CapaControlModule: React.FC<CapaControlModuleProps> = ({
   const [capas, setCapas] = useState<CapaActionRecord[]>(() => capaService.getLocalCapas());
   const [loading, setLoading] = useState<boolean>(capaService.getLocalCapas().length === 0);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [actionTypeTab, setActionTypeTab] = useState<CapaActionTab>('CORRECTIVE');
   const [filterTab, setFilterTab] = useState<CapaFilterTab>('ALL');
   const [deptFilter, setDeptFilter] = useState<string>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
@@ -163,6 +164,7 @@ export const CapaControlModule: React.FC<CapaControlModuleProps> = ({
     );
 
     if (match) {
+      setActionTypeTab(match.actionType === 'PREVENTIVE' ? 'PREVENTIVE' : 'CORRECTIVE');
       setSelectedCapa(match);
       setPendingFocus(null);
       onFocusCapaHandled?.();
@@ -188,30 +190,44 @@ export const CapaControlModule: React.FC<CapaControlModuleProps> = ({
     return false;
   };
 
+  const tabCounts = useMemo(() => {
+    const caItems = capas.filter((c) => c.actionType === 'CORRECTIVE');
+    const paItems = capas.filter((c) => c.actionType === 'PREVENTIVE');
+    return {
+      caTotal: caItems.length,
+      caActive: caItems.filter((c) => c.status !== 'VERIFIED').length,
+      paTotal: paItems.length,
+      paActive: paItems.filter((c) => c.status !== 'VERIFIED').length,
+    };
+  }, [capas]);
+
+  const scopedCapas = useMemo(
+    () => capas.filter((c) => c.actionType === actionTypeTab),
+    [capas, actionTypeTab]
+  );
+
   const stats = useMemo(() => {
-    const active = capas.filter((c) => c.status !== 'VERIFIED');
+    const active = scopedCapas.filter((c) => c.status !== 'VERIFIED');
     const mine = active.filter((c) => isMyTask(c));
     const overdue = active.filter((c) => isCapaOverdue(c));
-    const waitingQa = capas.filter((c) => c.status === 'COMPLETED');
-    const verified = capas.filter((c) => c.status === 'VERIFIED');
+    const waitingQa = scopedCapas.filter((c) => c.status === 'COMPLETED');
+    const verified = scopedCapas.filter((c) => c.status === 'VERIFIED');
     return {
       totalActive: active.length,
       mine: mine.length,
       overdue: overdue.length,
       waitingQa: waitingQa.length,
       verified: verified.length,
-      all: capas.length,
+      all: scopedCapas.length,
     };
-  }, [capas, activeUser.nik, activeUser.department]);
+  }, [scopedCapas, activeUser.nik, activeUser.department]);
 
   const filteredCapas = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return capas
+    return scopedCapas
       .filter((c) => {
         if (filterTab === 'MINE' && (!isMyTask(c) || c.status === 'VERIFIED')) return false;
         if (filterTab === 'OVERDUE' && !isCapaOverdue(c)) return false;
-        if (filterTab === 'CORRECTIVE' && c.actionType !== 'CORRECTIVE') return false;
-        if (filterTab === 'PREVENTIVE' && c.actionType !== 'PREVENTIVE') return false;
         if (filterTab === 'WAITING_QA' && c.status !== 'COMPLETED') return false;
         if (filterTab === 'VERIFIED' && c.status !== 'VERIFIED') return false;
 
@@ -244,7 +260,7 @@ export const CapaControlModule: React.FC<CapaControlModuleProps> = ({
         if (aOver !== bOver) return bOver - aOver;
         return (a.dueDate || '').localeCompare(b.dueDate || '');
       });
-  }, [capas, filterTab, deptFilter, searchQuery]);
+  }, [scopedCapas, filterTab, deptFilter, searchQuery]);
 
   const handleNavigateOrigin = (sourceType: 'DEVIATION' | 'COMPLAINT') => {
     if (onNavigateSource) {
@@ -290,23 +306,72 @@ export const CapaControlModule: React.FC<CapaControlModuleProps> = ({
               <button
                 type="button"
                 onClick={() => setIsCreateOpen(true)}
-                className="px-3.5 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                className="px-3.5 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
               >
-                <Plus className="w-4 h-4" />
-                <span>Tambah CAPA</span>
+                <Plus className="w-4 h-4 shrink-0" />
+                <span>{actionTypeTab === 'CORRECTIVE' ? 'Tambah CA' : 'Tambah PA'}</span>
               </button>
             )}
           </div>
         </div>
 
+        {/* Primary Split Tabs: Corrective Action (CA) vs Preventive Action (PA) */}
+        <div className="mt-4 pt-4 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
+          <div
+            className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-xl border border-slate-200"
+            role="tablist"
+            aria-label="Pemisahan Tab CA dan PA"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={actionTypeTab === 'CORRECTIVE'}
+              onClick={() => {
+                setActionTypeTab('CORRECTIVE');
+                setFilterTab('ALL');
+              }}
+              className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 tabular-nums ${
+                actionTypeTab === 'CORRECTIVE'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Corrective Action (CA) · {tabCounts.caTotal}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={actionTypeTab === 'PREVENTIVE'}
+              onClick={() => {
+                setActionTypeTab('PREVENTIVE');
+                setFilterTab('ALL');
+              }}
+              className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 tabular-nums ${
+                actionTypeTab === 'PREVENTIVE'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Preventive Action (PA) · {tabCounts.paTotal}
+            </button>
+          </div>
+          <div className="text-[11px] text-slate-500 font-mono tabular-nums">
+            {actionTypeTab === 'CORRECTIVE'
+              ? `${tabCounts.caActive} CA aktif berjalan`
+              : `${tabCounts.paActive} PA aktif berjalan`}
+          </div>
+        </div>
+
         {/* 4 Concise KPI Counters */}
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 mt-5 pt-5 border-t border-slate-100">
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 mt-4">
           <button
             type="button"
             onClick={() => setFilterTab('ALL')}
             className="text-left p-3.5 rounded-xl border border-slate-200 hover:border-slate-300 bg-slate-50/60 transition-colors cursor-pointer"
           >
-            <div className="text-[11px] font-medium text-slate-500">CAPA Aktif Berjalan</div>
+            <div className="text-[11px] font-medium text-slate-500">
+              {actionTypeTab === 'CORRECTIVE' ? 'CA Aktif Berjalan' : 'PA Aktif Berjalan'}
+            </div>
             <div className="text-2xl font-bold text-slate-900 mt-1 tabular-nums">{stats.totalActive}</div>
             <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
               {stats.verified} sudah terverifikasi
@@ -366,11 +431,9 @@ export const CapaControlModule: React.FC<CapaControlModuleProps> = ({
           <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
             {(
               [
-                { id: 'ALL', label: `Semua (${stats.all})` },
+                { id: 'ALL', label: `Semua ${actionTypeTab === 'CORRECTIVE' ? 'CA' : 'PA'} (${stats.all})` },
                 { id: 'MINE', label: `Tugas Saya (${stats.mine})` },
                 { id: 'OVERDUE', label: `Terlambat (${stats.overdue})` },
-                { id: 'CORRECTIVE', label: 'Corrective' },
-                { id: 'PREVENTIVE', label: 'Preventive' },
                 { id: 'WAITING_QA', label: `Verifikasi QA (${stats.waitingQa})` },
                 { id: 'VERIFIED', label: `Selesai (${stats.verified})` },
               ] as { id: CapaFilterTab; label: string }[]
@@ -444,9 +507,14 @@ export const CapaControlModule: React.FC<CapaControlModuleProps> = ({
         ) : filteredCapas.length === 0 ? (
           <div className="p-12 text-center space-y-2 text-xs text-slate-500">
             <CheckCircle2 className="w-7 h-7 mx-auto text-slate-300" />
-            <p className="font-semibold text-slate-700">Tidak ada item CAPA pada filter ini</p>
+            <p className="font-semibold text-slate-700">
+              Tidak ada item{' '}
+              {actionTypeTab === 'CORRECTIVE' ? 'Corrective Action (CA)' : 'Preventive Action (PA)'}{' '}
+              pada filter ini
+            </p>
             <p className="text-slate-400">
-              Item CAPA otomatis muncul saat ditambahkan dari Pelaporan Deviasi, Investigasi Keluhan, atau tombol Tambah CAPA.
+              Item {actionTypeTab === 'CORRECTIVE' ? 'CA' : 'PA'} otomatis muncul saat ditambahkan dari Pelaporan Deviasi, Investigasi Keluhan, atau tombol{' '}
+              {actionTypeTab === 'CORRECTIVE' ? 'Tambah CA' : 'Tambah PA'}.
             </p>
           </div>
         ) : (
@@ -593,8 +661,12 @@ export const CapaControlModule: React.FC<CapaControlModuleProps> = ({
       <CapaCreateModal
         isOpen={isCreateOpen}
         onClose={() => setIsCreateOpen(false)}
-        onCreated={() => loadData(true)}
+        onCreated={(created) => {
+          setActionTypeTab(created.actionType === 'PREVENTIVE' ? 'PREVENTIVE' : 'CORRECTIVE');
+          loadData(true);
+        }}
         currentUser={activeUser}
+        defaultActionType={actionTypeTab}
       />
 
       <CapaDetailModal

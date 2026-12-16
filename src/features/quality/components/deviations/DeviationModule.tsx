@@ -15,7 +15,9 @@ import {
   RotateCcw,
   Search,
   ShieldAlert,
+  Trash2,
   Wrench,
+  X,
 } from 'lucide-react';
 import {
   DEVIATION_CATEGORY_LABELS,
@@ -28,6 +30,7 @@ import {
   getDeviationReviewProgress,
   getDeviationSlaDays,
   getDeviationSlaOverdueDays,
+  isAdminOrManagerRole,
   isDeviationV2,
   isSupervisorOrAboveRole,
 } from '../../types/deviationTypes';
@@ -38,6 +41,7 @@ import { DeviationCreateModal } from './DeviationCreateModal';
 import { DeviationDetailWorkspace } from './DeviationDetailWorkspace';
 import { DeviationInvestigationFormModal } from './DeviationInvestigationFormModal';
 import { DeviationEditModal } from './DeviationEditModal';
+import { DeviationDeleteConfirmModal } from './DeviationDeleteConfirmModal';
 import { formatDateDDMMMYYYY } from '../../../../utils/dateUtils';
 import {
   downloadPdfBlob,
@@ -97,9 +101,14 @@ export const DeviationModule: React.FC<DeviationModuleProps> = ({ currentUser })
   const [isCreateOpen, setIsCreateOpen] = useState(false);
   const [selectedDeviation, setSelectedDeviation] = useState<DeviationReport | null>(null);
   const [editingDeviation, setEditingDeviation] = useState<DeviationReport | null>(null);
+  const [deletingTarget, setDeletingTarget] = useState<{
+    deviation: DeviationReport;
+    linkedCapaCount: number;
+  } | null>(null);
   const [investigationFormDeviation, setInvestigationFormDeviation] = useState<DeviationReport | null>(null);
   const [pdfExportingId, setPdfExportingId] = useState<string | null>(null);
   const [bannerError, setBannerError] = useState<string | null>(null);
+  const [deleteNotice, setDeleteNotice] = useState<string | null>(null);
 
   const loadData = useCallback(async (forceRefresh = false) => {
     if (forceRefresh) {
@@ -174,6 +183,7 @@ export const DeviationModule: React.FC<DeviationModuleProps> = ({ currentUser })
   }, [loadData]);
 
   const canSupervisorEdit = isSupervisorOrAboveRole(currentUser.role);
+  const canAdminOrManagerDelete = isAdminOrManagerRole(currentUser.role);
   const userDeptKey = (currentUser.department || '').trim().toLowerCase();
   const userNameLower = (currentUser.name || '').trim().toLowerCase();
   const userNikLower = (currentUser.nik || '').trim().toLowerCase();
@@ -405,6 +415,12 @@ export const DeviationModule: React.FC<DeviationModuleProps> = ({ currentUser })
           setDeviations((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
           loadData(true);
         }}
+        onDeleted={(deletedId, deletedNumber) => {
+          setSelectedDeviation(null);
+          setDeviations((prev) => prev.filter((d) => d.id !== deletedId));
+          setDeleteNotice(`Laporan deviasi ${deletedNumber} berhasil dihapus secara permanen.`);
+          loadData(true);
+        }}
       />
     );
   }
@@ -624,6 +640,23 @@ export const DeviationModule: React.FC<DeviationModuleProps> = ({ currentUser })
             className="text-rose-700 hover:text-rose-900 font-semibold cursor-pointer whitespace-nowrap"
           >
             Tutup
+          </button>
+        </div>
+      )}
+
+      {deleteNotice && (
+        <div className="bg-emerald-50 border border-emerald-200 text-emerald-900 px-4 py-3 rounded-xl text-xs font-medium flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
+            <span>{deleteNotice}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setDeleteNotice(null)}
+            className="p-1 rounded hover:bg-emerald-100 text-emerald-700 cursor-pointer shrink-0"
+            title="Tutup pemberitahuan"
+          >
+            <X className="w-3.5 h-3.5" />
           </button>
         </div>
       )}
@@ -1048,6 +1081,23 @@ export const DeviationModule: React.FC<DeviationModuleProps> = ({ currentUser })
                               <Download className="w-3.5 h-3.5" />
                             )}
                           </button>
+                          {canAdminOrManagerDelete && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setDeletingTarget({
+                                  deviation,
+                                  linkedCapaCount: linkedCapas.length,
+                                });
+                              }}
+                              title="Hapus Permanen Laporan Deviasi (Khusus Admin / Manager)"
+                              className="p-1.5 rounded-lg border border-rose-200 bg-white hover:bg-rose-50 hover:border-rose-300 text-rose-600 hover:text-rose-700 transition-colors cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          <span className="w-px h-4 bg-slate-200 mx-0.5 shrink-0" aria-hidden="true" />
                           <button
                             type="button"
                             onClick={(e) => {
@@ -1156,6 +1206,21 @@ export const DeviationModule: React.FC<DeviationModuleProps> = ({ currentUser })
         onSaved={(updated) => {
           setDeviations((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
           setEditingDeviation(null);
+          loadData(true);
+        }}
+      />
+
+      {/* Permanent Delete Confirmation Modal (Admin & Manager only) */}
+      <DeviationDeleteConfirmModal
+        isOpen={Boolean(deletingTarget)}
+        deviation={deletingTarget?.deviation || null}
+        linkedCapaCount={deletingTarget?.linkedCapaCount || 0}
+        currentUser={currentUser}
+        onClose={() => setDeletingTarget(null)}
+        onDeleted={(deletedId, deletedNumber) => {
+          setDeviations((prev) => prev.filter((d) => d.id !== deletedId));
+          setDeletingTarget(null);
+          setDeleteNotice(`Laporan deviasi ${deletedNumber} berhasil dihapus secara permanen.`);
           loadData(true);
         }}
       />

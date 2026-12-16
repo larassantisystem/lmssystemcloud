@@ -9,6 +9,7 @@ import {
   DeviationTimelineEvent,
   DeviationWorkflowData,
   createDefaultDeviationWorkflow,
+  isAdminOrManagerRole,
 } from '../types/deviationTypes';
 import { productService } from '../../rnd/products/productService';
 import { ipcBulkService } from './ipcBulkService';
@@ -603,9 +604,47 @@ export const deviationService = {
     );
   },
 
-  deleteDeviation: async (id: string): Promise<boolean> => {
+  deleteDeviation: async (
+    id: string,
+    options?: { deviationNumber?: string; actorRole?: string }
+  ): Promise<boolean> => {
+    if (options?.actorRole !== undefined && !isAdminOrManagerRole(options.actorRole)) {
+      throw new Error('Akses ditolak: Hanya akun Admin atau Manager yang dapat menghapus laporan deviasi secara permanen.');
+    }
     if (!isSupabaseConfigured || !supabase) {
       throw new Error('Database belum dikonfigurasi.');
+    }
+
+    // Best-effort cleanup of linked CAPA tickets created from this deviation
+    let deletedLinkedCapas = false;
+    try {
+      const { error: capaByIdErr } = await supabase
+        .from('capa_actions')
+        .delete()
+        .eq('source_type', 'DEVIATION')
+        .eq('source_id', id);
+      if (!capaByIdErr) deletedLinkedCapas = true;
+
+      if (options?.deviationNumber) {
+        const { error: capaByNumErr } = await supabase
+          .from('capa_actions')
+          .delete()
+          .eq('source_type', 'DEVIATION')
+          .eq('source_number', options.deviationNumber);
+        if (!capaByNumErr) deletedLinkedCapas = true;
+      }
+    } catch (e) {
+      console.warn('[deviationService] Cleanup linked CAPAs warning:', e);
+    }
+
+    // Best-effort unlink any complaint that escalated to this deviation
+    try {
+      await supabase
+        .from('quality_complaints')
+        .update({ linked_deviation_id: null })
+        .eq('linked_deviation_id', id);
+    } catch (e) {
+      console.warn('[deviationService] Unlink complaint warning:', e);
     }
 
     const { error } = await supabase.from('deviations').delete().eq('id', id);
@@ -615,7 +654,11 @@ export const deviationService = {
     }
     inMemoryDeviations = inMemoryDeviations.filter((d) => d.id !== id);
     lastDeviationFetchTime = 0;
+    departmentNotificationService.invalidateCache();
     emitDeviationsUpdated();
+    if (deletedLinkedCapas && typeof window !== 'undefined') {
+      window.dispatchEvent(new Event('capa_actions_updated'));
+    }
     return true;
   },
 };

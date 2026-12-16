@@ -16,6 +16,7 @@ import {
   Plus,
   Printer,
   RotateCcw,
+  Trash2,
   Upload,
   Users,
 } from 'lucide-react';
@@ -44,6 +45,7 @@ import {
   getDeviationDepartmentLabel,
   getDeviationSlaDays,
   getDeviationSlaOverdueDays,
+  isAdminOrManagerRole,
   isSupervisorOrAboveRole,
 } from '../../types/deviationTypes';
 import { deviationService } from '../../services/deviationService';
@@ -68,6 +70,7 @@ import { TieredRcaWorkspace } from '../shared/TieredRcaWorkspace';
 import { CapaCreateModal } from '../capa/CapaCreateModal';
 import { DeviationInvestigationFormModal } from './DeviationInvestigationFormModal';
 import { DeviationEditModal } from './DeviationEditModal';
+import { DeviationDeleteConfirmModal } from './DeviationDeleteConfirmModal';
 import {
   RcaAiAnalysisStage,
   RcaCapaAiAnalysisResult,
@@ -88,6 +91,7 @@ interface DeviationSixStepWorkspaceProps {
   currentUser: { name: string; nik: string; role: string; department?: string };
   onBack: () => void;
   onUpdated: (updated: DeviationReport) => void;
+  onDeleted?: (deletedId: string, deviationNumber: string) => void;
 }
 
 function getNormalizedWorkflow(dev: DeviationReport): DeviationWorkflowData {
@@ -120,7 +124,9 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
   currentUser,
   onBack,
   onUpdated,
+  onDeleted,
 }) => {
+  const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [wf, setWf] = useState<DeviationWorkflowData>(() => getNormalizedWorkflow(deviation));
   const [linkedCapas, setLinkedCapas] = useState<CapaActionRecord[]>([]);
   const [loadingCapas, setLoadingCapas] = useState(false);
@@ -151,7 +157,7 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
     () => getNormalizedWorkflow(deviation).qaTriage.triageNotes || ''
   );
 
-  // Step 3: Product Recovery (Penyelamatan Bulk untuk Rilis)
+  // Step 3: Product Recovery
   const [recoveryStatus, setRecoveryStatus] = useState<DeviationProductRecoveryStatus>(
     () => getNormalizedWorkflow(deviation).productRecovery?.status || 'PENDING'
   );
@@ -217,6 +223,7 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
   const [rcaSummary, setRcaSummary] = useState(deviation.rootCause?.summary || '');
 
   const [showCreateCapaModal, setShowCreateCapaModal] = useState(false);
+  const [capaActionTab, setCapaActionTab] = useState<CapaActionType>('CORRECTIVE');
   const [capaDraftPreset, setCapaDraftPreset] = useState<{
     actionType?: CapaActionType;
     title?: string;
@@ -307,6 +314,7 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
 
   const isClosed = deviation.status === 'CLOSED';
   const canSupervisorEdit = isSupervisorOrAboveRole(currentUser.role);
+  const canAdminOrManagerDelete = isAdminOrManagerRole(currentUser.role);
   const userDept = (currentUser.department || '').trim().toLowerCase();
   const userIsAdminOrQa = currentUser.role === 'admin' || userDept === 'quality';
   const userIsQm =
@@ -643,7 +651,7 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
     }
   };
 
-  // Step 3: Product Recovery (Penyelamatan Bulk agar Tetap Bisa Dirilis)
+  // Step 3: Product Recovery
   const handleSaveProductRecovery = async () => {
     if (
       recoveryStatus !== 'NOT_REQUIRED' &&
@@ -652,7 +660,7 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
     ) {
       showToast(
         'error',
-        'Isi metode atau uraian tindakan penyelamatan bulk terlebih dahulu, atau pilih "Tidak Perlu Recovery".'
+        'Isi metode atau uraian tindakan product recovery terlebih dahulu, atau pilih "Tidak Perlu Recovery".'
       );
       return;
     }
@@ -698,7 +706,7 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
         }
       );
       onUpdated(updated);
-      showToast('success', 'Data Product Recovery & status penyelamatan bulk tersimpan ke Cloudflare D1.', 3);
+      showToast('success', 'Data & status Product Recovery tersimpan ke Cloudflare D1.', 3);
     } catch (err: any) {
       showToast('error', err?.message || 'Gagal menyimpan data Product Recovery.');
     } finally {
@@ -1363,6 +1371,18 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
             )}
             <span>{pdfBusyKey === 'pdf-download' ? 'Menyiapkan PDF...' : 'Ekspor PDF CPKB'}</span>
           </button>
+
+          {canAdminOrManagerDelete && (
+            <button
+              type="button"
+              onClick={() => setShowDeleteConfirm(true)}
+              title="Hapus Permanen Laporan Deviasi (Khusus Admin / Manager)"
+              className="px-3 py-1.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 transition-colors"
+            >
+              <Trash2 className="w-3.5 h-3.5 shrink-0" />
+              <span>Hapus</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -1464,7 +1484,7 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
             </div>
           </div>
           <div>
-            <div className="text-[11px] text-slate-500">Product Recovery (Bulk)</div>
+            <div className="text-[11px] text-slate-500">Product Recovery</div>
             <div className="font-semibold text-slate-900 mt-0.5">
               {PRODUCT_RECOVERY_STATUS_LABELS[wf.productRecovery?.status || 'PENDING']}
             </div>
@@ -1921,17 +1941,17 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
                     </div>
                   )}
 
-                  {/* STEP 3: PRODUCT RECOVERY (PENYELAMATAN BULK AGAR TETAP BISA DIRILIS) */}
+                  {/* STEP 3: PRODUCT RECOVERY */}
                   {def.step === 3 && (
                     <div className="space-y-4">
                       <div className="p-4 rounded-xl border border-slate-200 bg-slate-50/70 space-y-4">
                         <div className="flex flex-wrap items-start justify-between gap-3">
                           <div className="space-y-0.5">
                             <div className="font-bold text-slate-900 text-xs">
-                              Product Recovery — Tindakan Penyelamatan Bulk untuk Rilis
+                              Product Recovery
                             </div>
                             <p className="text-[11px] text-slate-500">
-                              Catat protokol rework/reprocess/penyesuaian bulk beserta hasil uji ulang QC agar bulk yang menyimpang tetap memenuhi spesifikasi dan dapat dirilis.
+                              Catat protokol rework/reprocess/penyesuaian produk beserta hasil uji ulang QC agar produk yang menyimpang memenuhi spesifikasi dan dapat dirilis.
                             </p>
                           </div>
                           {wf.productRecovery?.updatedAt && (
@@ -1942,10 +1962,10 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
                           )}
                         </div>
 
-                        {/* Status Penyelamatan Bulk */}
+                        {/* Status Product Recovery */}
                         <div className="space-y-1.5">
                           <label className="font-medium text-slate-700 block">
-                            Status Product Recovery &amp; Kelayakan Rilis Bulk
+                            Status Product Recovery &amp; Kelayakan Rilis
                           </label>
                           <div className="flex flex-wrap gap-2">
                             {(
@@ -1989,7 +2009,7 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
                         <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                           <div className="md:col-span-2 space-y-1.5">
                             <label className="font-medium text-slate-700 block">
-                              Metode / Jenis Tindakan Penyelamatan Bulk
+                              Metode / Jenis Tindakan Product Recovery
                             </label>
                             <div className="flex flex-wrap gap-1.5 pb-1">
                               {[
@@ -2069,14 +2089,14 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
 
                         <div className="space-y-1">
                           <label className="font-medium text-slate-700 block">
-                            Uraian Tindakan Penyelamatan Bulk (Protokol &amp; Langkah Teknis)
+                            Uraian Tindakan Product Recovery (Protokol &amp; Langkah Teknis)
                           </label>
                           <textarea
                             rows={3}
                             disabled={!canEditProductRecovery}
                             value={recoveryActionPlan}
                             onChange={(e) => setRecoveryActionPlan(e.target.value)}
-                            placeholder="Jelaskan langkah penyelamatan bulk (mis. penambahan bahan adjust terukur sesuai perhitungan RnD, re-homogenisasi kecepatan tinggi 20 menit, atau penyaringan ulang) agar memenuhi standar..."
+                            placeholder="Jelaskan langkah product recovery (mis. penambahan bahan adjust terukur sesuai perhitungan RnD, re-homogenisasi kecepatan tinggi 20 menit, atau penyaringan ulang) agar memenuhi standar..."
                             className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg text-slate-800"
                           />
                         </div>
@@ -2588,65 +2608,103 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
                       />
 
                       {/* CAPA (CA & PA) Summary Strip inside Step 5 */}
-                      <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2.5">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div>
-                            <div className="font-bold text-slate-900 text-xs">
-                              Corrective &amp; Preventive Action (CAPA) dari Analisa Akar Masalah
-                            </div>
-                            <p className="text-[11px] text-slate-500">
-                              Tetapkan tindakan perbaikan korektif (CA) dan pencegahan sistemik (PA) berdasarkan hasil RCA agar penyimpangan tertangani tuntas dan tidak terulang.
-                            </p>
-                          </div>
-                          <span className="font-mono text-[11px] font-semibold text-slate-700 tabular-nums">
-                            {verifiedCorrectiveCount}/{correctiveCapas.length} CA · {verifiedPreventiveCount}/{preventiveCapas.length} PA Terverifikasi
-                          </span>
-                        </div>
-
-                        {linkedCapas.length > 0 ? (
-                          <div className="space-y-1.5">
-                            {linkedCapas.map((capa) => (
-                              <div
-                                key={capa.id}
-                                className="px-3 py-2 rounded-lg border border-slate-200 bg-white flex flex-wrap items-center justify-between gap-2"
-                              >
-                                <div className="min-w-0 flex flex-wrap items-center gap-2">
-                                  <button
-                                    type="button"
-                                    onClick={() => openCapaByNumber(capa)}
-                                    className="font-mono font-bold text-indigo-700 hover:text-indigo-900 hover:underline inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                                  >
-                                    <span>{capa.capaNumber}</span>
-                                    <ArrowUpRight className="w-3 h-3 shrink-0" />
-                                  </button>
-                                  <span className="text-[11px] font-semibold text-slate-600">
-                                    [{CAPA_ACTION_TYPE_LABELS[capa.actionType] || capa.actionType}]
-                                  </span>
-                                  <span className="font-semibold text-slate-900">{capa.title}</span>
-                                  <span className="text-[11px] font-mono text-slate-500 tabular-nums">
-                                    ({CAPA_DEPARTMENT_LABELS[capa.department] || capa.department} · Target {capa.dueDate})
-                                  </span>
+                      {(() => {
+                        const activeStep5Items =
+                          capaActionTab === 'CORRECTIVE' ? correctiveCapas : preventiveCapas;
+                        return (
+                          <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 space-y-3">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div>
+                                <div className="font-bold text-slate-900 text-xs">
+                                  Corrective &amp; Preventive Action (CAPA) dari Analisa Akar Masalah
                                 </div>
-                                <span
-                                  className={`text-[11px] font-semibold whitespace-nowrap ${
-                                    capa.status === 'VERIFIED'
-                                      ? 'text-emerald-700'
-                                      : capa.status === 'COMPLETED'
-                                      ? 'text-amber-700'
-                                      : 'text-slate-700'
-                                  }`}
-                                >
-                                  {CAPA_STATUS_LABELS[capa.status]}
-                                </span>
+                                <p className="text-[11px] text-slate-500">
+                                  Tetapkan tindakan perbaikan korektif (CA) dan pencegahan sistemik (PA) berdasarkan hasil RCA agar penyimpangan tertangani tuntas dan tidak terulang.
+                                </p>
                               </div>
-                            ))}
+                              <span className="font-mono text-[11px] font-semibold text-slate-700 tabular-nums">
+                                {verifiedCorrectiveCount}/{correctiveCapas.length} CA · {verifiedPreventiveCount}/{preventiveCapas.length} PA Terverifikasi
+                              </span>
+                            </div>
+
+                            <div
+                              className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg border border-slate-200"
+                              role="tablist"
+                              aria-label="Tab CA dan PA Tahap 5"
+                            >
+                              <button
+                                type="button"
+                                role="tab"
+                                aria-selected={capaActionTab === 'CORRECTIVE'}
+                                onClick={() => setCapaActionTab('CORRECTIVE')}
+                                className={`px-3 py-1.5 rounded-md text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 tabular-nums ${
+                                  capaActionTab === 'CORRECTIVE'
+                                    ? 'bg-white text-slate-900 shadow-xs'
+                                    : 'text-slate-600 hover:text-slate-900'
+                                }`}
+                              >
+                                Corrective Action (CA) · {correctiveCapas.length}
+                              </button>
+                              <button
+                                type="button"
+                                role="tab"
+                                aria-selected={capaActionTab === 'PREVENTIVE'}
+                                onClick={() => setCapaActionTab('PREVENTIVE')}
+                                className={`px-3 py-1.5 rounded-md text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 tabular-nums ${
+                                  capaActionTab === 'PREVENTIVE'
+                                    ? 'bg-white text-slate-900 shadow-xs'
+                                    : 'text-slate-600 hover:text-slate-900'
+                                }`}
+                              >
+                                Preventive Action (PA) · {preventiveCapas.length}
+                              </button>
+                            </div>
+
+                            {activeStep5Items.length > 0 ? (
+                              <div className="space-y-1.5">
+                                {activeStep5Items.map((capa) => (
+                                  <div
+                                    key={capa.id}
+                                    className="px-3 py-2 rounded-lg border border-slate-200 bg-white flex flex-wrap items-center justify-between gap-2"
+                                  >
+                                    <div className="min-w-0 flex flex-wrap items-center gap-2">
+                                      <button
+                                        type="button"
+                                        onClick={() => openCapaByNumber(capa)}
+                                        className="font-mono font-bold text-indigo-700 hover:text-indigo-900 hover:underline inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                                      >
+                                        <span>{capa.capaNumber}</span>
+                                        <ArrowUpRight className="w-3 h-3 shrink-0" />
+                                      </button>
+                                      <span className="font-semibold text-slate-900">{capa.title}</span>
+                                      <span className="text-[11px] font-mono text-slate-500 tabular-nums">
+                                        ({CAPA_DEPARTMENT_LABELS[capa.department] || capa.department} · Target {capa.dueDate})
+                                      </span>
+                                    </div>
+                                    <span
+                                      className={`text-[11px] font-semibold whitespace-nowrap ${
+                                        capa.status === 'VERIFIED'
+                                          ? 'text-emerald-700'
+                                          : capa.status === 'COMPLETED'
+                                          ? 'text-amber-700'
+                                          : 'text-slate-700'
+                                      }`}
+                                    >
+                                      {CAPA_STATUS_LABELS[capa.status]}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            ) : (
+                              <div className="text-[11px] text-slate-500">
+                                {capaActionTab === 'CORRECTIVE'
+                                  ? 'Belum ada Corrective Action (CA) terdaftar. Gunakan rekomendasi AI di atas atau klik Buat Corrective Action (CA).'
+                                  : 'Belum ada Preventive Action (PA) terdaftar. Gunakan rekomendasi AI di atas atau klik Buat Preventive Action (PA).'}
+                              </div>
+                            )}
                           </div>
-                        ) : (
-                          <div className="text-[11px] text-slate-500">
-                            Belum ada Corrective Action (CA) atau Preventive Action (PA) terdaftar. Gunakan rekomendasi AI di atas atau tombol pembuatan CAPA di bawah.
-                          </div>
-                        )}
-                      </div>
+                        );
+                      })()}
 
                       <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200">
                         <div className="flex flex-wrap items-center gap-2">
@@ -2709,8 +2767,14 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
                     </div>
                   )}
 
-                  {/* STEP 6: PELAKSANAAN CAPA (DIKELOMPOKKAN CA & PA) */}
-                  {def.step === 6 && (
+                  {/* STEP 6: PELAKSANAAN CAPA (TAB CA & PA TERPISAH) */}
+                  {def.step === 6 && (() => {
+                    const activeStep6Items =
+                      capaActionTab === 'CORRECTIVE' ? correctiveCapas : preventiveCapas;
+                    const verifiedInTab = activeStep6Items.filter(
+                      (i) => i.status === 'VERIFIED'
+                    ).length;
+                    return (
                     <div className="space-y-4">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="text-slate-600">
@@ -2748,105 +2812,118 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
                         </div>
                       </div>
 
+                      {/* CA vs PA Tab Bar */}
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div
+                          className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg border border-slate-200"
+                          role="tablist"
+                          aria-label="Tab Pelaksanaan CA dan PA"
+                        >
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={capaActionTab === 'CORRECTIVE'}
+                            onClick={() => setCapaActionTab('CORRECTIVE')}
+                            className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 tabular-nums ${
+                              capaActionTab === 'CORRECTIVE'
+                                ? 'bg-white text-slate-900 shadow-xs'
+                                : 'text-slate-600 hover:text-slate-900'
+                            }`}
+                          >
+                            Corrective Action (CA) · {correctiveCapas.length}
+                          </button>
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={capaActionTab === 'PREVENTIVE'}
+                            onClick={() => setCapaActionTab('PREVENTIVE')}
+                            className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 tabular-nums ${
+                              capaActionTab === 'PREVENTIVE'
+                                ? 'bg-white text-slate-900 shadow-xs'
+                                : 'text-slate-600 hover:text-slate-900'
+                            }`}
+                          >
+                            Preventive Action (PA) · {preventiveCapas.length}
+                          </button>
+                        </div>
+                        <span className="text-[11px] font-mono tabular-nums text-slate-500">
+                          {verifiedInTab}/{activeStep6Items.length} Terverifikasi
+                        </span>
+                      </div>
+
                       {loadingCapas ? (
                         <div className="p-4 text-center text-slate-500">Memuat tindakan CAPA...</div>
-                      ) : linkedCapas.length === 0 ? (
+                      ) : activeStep6Items.length === 0 ? (
                         <div className="p-4 rounded-xl border border-dashed border-slate-200 text-center text-slate-500">
-                          Belum ada tindakan Corrective / Preventive terdaftar untuk deviasi ini. Buat CA atau PA di Tahap 5.
+                          {capaActionTab === 'CORRECTIVE'
+                            ? 'Belum ada tiket Corrective Action (CA) untuk deviasi ini.'
+                            : 'Belum ada tiket Preventive Action (PA) untuk deviasi ini.'}
                         </div>
                       ) : (
-                        <div className="space-y-4">
-                          {[
-                            {
-                              groupTitle: 'Corrective Action (CA) — Tindakan Perbaikan Langsung',
-                              items: correctiveCapas,
-                              emptyLabel: 'Belum ada tiket Corrective Action (CA).',
-                            },
-                            {
-                              groupTitle: 'Preventive Action (PA) — Tindakan Pencegahan Sistemik',
-                              items: preventiveCapas,
-                              emptyLabel: 'Belum ada tiket Preventive Action (PA).',
-                            },
-                          ].map((group) => (
-                            <div key={group.groupTitle} className="space-y-2">
-                              <div className="flex items-center justify-between text-[11px] font-bold text-slate-700">
-                                <span>{group.groupTitle}</span>
-                                <span className="font-mono tabular-nums text-slate-500">
-                                  {group.items.filter((i) => i.status === 'VERIFIED').length}/{group.items.length} Terverifikasi
-                                </span>
-                              </div>
-                              {group.items.length === 0 ? (
-                                <div className="p-3 rounded-lg border border-dashed border-slate-200 text-[11px] text-slate-500">
-                                  {group.emptyLabel}
+                        <div className="space-y-2">
+                          {activeStep6Items.map((capa) => {
+                            const overdue = getCapaOverdueDays(capa);
+                            return (
+                              <div
+                                key={capa.id}
+                                className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 hover:bg-slate-50 hover:border-slate-300 transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                              >
+                                <div className="min-w-0 space-y-1">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={() => openCapaByNumber(capa)}
+                                      className="font-mono font-bold text-blue-700 hover:text-blue-900 hover:underline inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                                    >
+                                      <span>{capa.capaNumber}</span>
+                                      <ArrowUpRight className="w-3 h-3 shrink-0" />
+                                    </button>
+                                    <span className="text-slate-300">·</span>
+                                    <span className="font-semibold text-slate-900">{capa.title}</span>
+                                  </div>
+                                  <div className="text-[11px] text-slate-600 font-mono tabular-nums">
+                                    {CAPA_ACTION_TYPE_LABELS[capa.actionType]} · PIC: {capa.assigneeName} (
+                                    {CAPA_DEPARTMENT_LABELS[capa.department] || capa.department}) · Target{' '}
+                                    {capa.dueDate}
+                                    {overdue > 0 && (
+                                      <span className="text-red-600 font-semibold">
+                                        {` · Terlambat ${overdue} hari`}
+                                      </span>
+                                    )}
+                                  </div>
                                 </div>
-                              ) : (
-                                <div className="space-y-2">
-                                  {group.items.map((capa) => {
-                                    const overdue = getCapaOverdueDays(capa);
-                                    return (
-                                      <div
-                                        key={capa.id}
-                                        className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 hover:bg-slate-50 hover:border-slate-300 transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                                      >
-                                        <div className="min-w-0 space-y-1">
-                                          <div className="flex flex-wrap items-center gap-2">
-                                            <button
-                                              type="button"
-                                              onClick={() => openCapaByNumber(capa)}
-                                              className="font-mono font-bold text-blue-700 hover:text-blue-900 hover:underline inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                                            >
-                                              <span>{capa.capaNumber}</span>
-                                              <ArrowUpRight className="w-3 h-3 shrink-0" />
-                                            </button>
-                                            <span className="text-slate-300">·</span>
-                                            <span className="font-semibold text-slate-900">{capa.title}</span>
-                                          </div>
-                                          <div className="text-[11px] text-slate-600 font-mono tabular-nums">
-                                            {CAPA_ACTION_TYPE_LABELS[capa.actionType]} · PIC: {capa.assigneeName} (
-                                            {CAPA_DEPARTMENT_LABELS[capa.department] || capa.department}) · Target{' '}
-                                            {capa.dueDate}
-                                            {overdue > 0 && (
-                                              <span className="text-red-600 font-semibold">
-                                                {` · Terlambat ${overdue} hari`}
-                                              </span>
-                                            )}
-                                          </div>
-                                        </div>
 
-                                        <div className="flex items-center gap-3 shrink-0">
-                                          <span
-                                            className={`text-xs font-semibold whitespace-nowrap ${
-                                              capa.status === 'VERIFIED'
-                                                ? 'text-emerald-700'
-                                                : capa.status === 'COMPLETED'
-                                                ? 'text-amber-700'
-                                                : overdue > 0
-                                                ? 'text-red-700'
-                                                : 'text-slate-700'
-                                            }`}
-                                          >
-                                            {CAPA_STATUS_LABELS[capa.status]}
-                                          </span>
-                                          <button
-                                            type="button"
-                                            onClick={() => openCapaByNumber(capa)}
-                                            className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-900 hover:text-white hover:border-slate-900 text-slate-800 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-                                          >
-                                            <span>Buka {capa.capaNumber}</span>
-                                            <ArrowUpRight className="w-3.5 h-3.5 shrink-0" />
-                                          </button>
-                                        </div>
-                                      </div>
-                                    );
-                                  })}
+                                <div className="flex items-center gap-3 shrink-0">
+                                  <span
+                                    className={`text-xs font-semibold whitespace-nowrap ${
+                                      capa.status === 'VERIFIED'
+                                        ? 'text-emerald-700'
+                                        : capa.status === 'COMPLETED'
+                                        ? 'text-amber-700'
+                                        : overdue > 0
+                                        ? 'text-red-700'
+                                        : 'text-slate-700'
+                                    }`}
+                                  >
+                                    {CAPA_STATUS_LABELS[capa.status]}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => openCapaByNumber(capa)}
+                                    className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-900 hover:text-white hover:border-slate-900 text-slate-800 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                                  >
+                                    <span>Buka {capa.capaNumber}</span>
+                                    <ArrowUpRight className="w-3.5 h-3.5 shrink-0" />
+                                  </button>
                                 </div>
-                              )}
-                            </div>
-                          ))}
+                              </div>
+                            );
+                          })}
                         </div>
                       )}
                     </div>
-                  )}
+                    );
+                  })()}
 
                   {/* STEP 7: VERIFIKASI EFEKTIVITAS & PENUTUPAN */}
                   {def.step === 7 && (
@@ -3037,8 +3114,9 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
         defaultDepartment={capaDraftPreset?.department}
         defaultDueDate={capaDraftPreset?.dueDate}
         lockSource={true}
-        onCreated={() => {
+        onCreated={(created) => {
           setCapaDraftPreset(null);
+          setCapaActionTab(created.actionType === 'PREVENTIVE' ? 'PREVENTIVE' : 'CORRECTIVE');
           loadLinkedCapas(true);
           showToast('success', 'Tindakan CAPA baru ditambahkan ke Kontrol CAPA Terpusat.');
         }}
@@ -3061,6 +3139,23 @@ export const DeviationSixStepWorkspace: React.FC<DeviationSixStepWorkspaceProps>
         onSaved={(updated) => {
           onUpdated(updated);
           showToast('success', 'Perubahan data laporan deviasi berhasil disimpan.', 1);
+        }}
+      />
+
+      {/* Permanent Delete Confirmation Modal (Admin & Manager only) */}
+      <DeviationDeleteConfirmModal
+        isOpen={showDeleteConfirm}
+        deviation={deviation}
+        linkedCapaCount={linkedCapas.length}
+        currentUser={currentUser}
+        onClose={() => setShowDeleteConfirm(false)}
+        onDeleted={(deletedId, deletedNumber) => {
+          setShowDeleteConfirm(false);
+          if (onDeleted) {
+            onDeleted(deletedId, deletedNumber);
+          } else {
+            onBack();
+          }
         }}
       />
     </div>

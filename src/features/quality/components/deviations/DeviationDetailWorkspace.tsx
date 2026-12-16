@@ -15,6 +15,7 @@ import {
   Printer,
   Save,
   ShieldAlert,
+  Trash2,
   Users,
   Wrench,
   X,
@@ -31,6 +32,7 @@ import {
   getDeviationReviewProgress,
   getDeviationSlaDays,
   getDeviationSlaOverdueDays,
+  isAdminOrManagerRole,
   isDepartmentImpactCompleted,
   isDeviationV2,
   isSupervisorOrAboveRole,
@@ -54,6 +56,7 @@ import { RcaCapaAiAssistantPanel } from '../shared/RcaCapaAiAssistantPanel';
 import { DeviationSixStepWorkspace } from './DeviationSixStepWorkspace';
 import { DeviationInvestigationFormModal } from './DeviationInvestigationFormModal';
 import { DeviationEditModal } from './DeviationEditModal';
+import { DeviationDeleteConfirmModal } from './DeviationDeleteConfirmModal';
 
 export type DeviationWorkspaceStep = 'detail' | 'review' | 'rca' | 'capa' | 'closure';
 
@@ -63,6 +66,7 @@ interface DeviationDetailWorkspaceProps {
   initialStep?: DeviationWorkspaceStep;
   onBack: () => void;
   onUpdated: (updated: DeviationReport) => void;
+  onDeleted?: (deletedId: string, deviationNumber: string) => void;
 }
 
 const DeviationLegacyDetailWorkspace: React.FC<DeviationDetailWorkspaceProps> = ({
@@ -71,6 +75,7 @@ const DeviationLegacyDetailWorkspace: React.FC<DeviationDetailWorkspaceProps> = 
   initialStep = 'review',
   onBack,
   onUpdated,
+  onDeleted,
 }) => {
   const [activeStep, setActiveStep] = useState<DeviationWorkspaceStep>(initialStep);
   const [showSop12Drawer, setShowSop12Drawer] = useState(false);
@@ -78,6 +83,7 @@ const DeviationLegacyDetailWorkspace: React.FC<DeviationDetailWorkspaceProps> = 
   const [pdfBusy, setPdfBusy] = useState(false);
   const [showInvestigationForm, setShowInvestigationForm] = useState(false);
   const [showEditModal, setShowEditModal] = useState(false);
+  const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   // Linked CAPAs from Centralized CAPA Control Center
@@ -180,6 +186,7 @@ const DeviationLegacyDetailWorkspace: React.FC<DeviationDetailWorkspaceProps> = 
   }, [deviation.id]);
 
   const canSupervisorEdit = isSupervisorOrAboveRole(currentUser.role);
+  const canAdminOrManagerDelete = isAdminOrManagerRole(currentUser.role);
   const isAdminOrQa =
     currentUser.role === 'admin' ||
     currentUser.role === 'manager' ||
@@ -613,6 +620,17 @@ const DeviationLegacyDetailWorkspace: React.FC<DeviationDetailWorkspaceProps> = 
             <Download className="w-3.5 h-3.5" />
             <span>{pdfBusy ? 'Menyiapkan PDF...' : 'Ekspor PDF CPKB'}</span>
           </button>
+          {canAdminOrManagerDelete && (
+            <button
+              type="button"
+              onClick={() => setShowDeleteConfirm(true)}
+              title="Hapus Permanen Laporan Deviasi (Khusus Admin / Manager)"
+              className="px-3 py-2 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 transition-colors"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>Hapus</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -1733,6 +1751,22 @@ const DeviationLegacyDetailWorkspace: React.FC<DeviationDetailWorkspaceProps> = 
           setFeedback({ type: 'success', text: 'Perubahan data laporan deviasi berhasil disimpan.' });
         }}
       />
+
+      <DeviationDeleteConfirmModal
+        isOpen={showDeleteConfirm}
+        deviation={deviation}
+        linkedCapaCount={linkedCapas.length}
+        currentUser={currentUser}
+        onClose={() => setShowDeleteConfirm(false)}
+        onDeleted={(deletedId, deletedNumber) => {
+          setShowDeleteConfirm(false);
+          if (onDeleted) {
+            onDeleted(deletedId, deletedNumber);
+          } else {
+            onBack();
+          }
+        }}
+      />
     </div>
   );
 };
@@ -1745,6 +1779,7 @@ export const DeviationDetailWorkspace: React.FC<DeviationDetailWorkspaceProps> =
         currentUser={props.currentUser}
         onBack={props.onBack}
         onUpdated={props.onUpdated}
+        onDeleted={props.onDeleted}
       />
     );
   }
