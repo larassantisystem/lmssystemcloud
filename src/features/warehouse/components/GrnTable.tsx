@@ -32,10 +32,13 @@ import { GrnEditModal } from './GrnEditModal';
 import { GrnDetailModal } from './GrnDetailModal';
 import { useAuth } from '../../../core/auth/AuthContext';
 import { authService } from '../../../core/auth/authService';
+import { sanitizeRevertReason } from '../../quality/utils/revertReasonUtils';
 
 interface GrnTableProps {
   records: GrnRecord[];
   refreshKey?: number;
+  requestedCategory?: 'raw' | 'packaging' | 'reverted';
+  categorySelectSignal?: number;
   onDeleteRecord: (id: string) => void;
   onUpdateRecord?: (id: string, updatedData: Partial<GrnRecord>) => Promise<void>;
   onPrintLabel?: (record: GrnRecord) => void;
@@ -45,6 +48,8 @@ interface GrnTableProps {
 export const GrnTable: React.FC<GrnTableProps> = ({
   records,
   refreshKey = 0,
+  requestedCategory,
+  categorySelectSignal,
   onDeleteRecord,
   onUpdateRecord,
   onPrintLabel,
@@ -53,9 +58,13 @@ export const GrnTable: React.FC<GrnTableProps> = ({
   const { user } = useAuth();
 
   // Category separation: 'raw' or 'packaging'
-  const [activeCategory, setActiveCategory] = useState<'raw' | 'packaging'>('raw');
-  // Release pipeline toggle tab: 'unreleased' (Belum Rilis - default) vs 'released' (Riwayat Rilis)
-  const [releaseGroupTab, setReleaseGroupTab] = useState<'unreleased' | 'released'>('unreleased');
+  const [activeCategory, setActiveCategory] = useState<'raw' | 'packaging'>(
+    requestedCategory === 'packaging' ? 'packaging' : 'raw'
+  );
+  // Release pipeline toggle tab: 'unreleased' (Belum Rilis - default), 'reverted' (Dikembalikan QC), vs 'released' (Riwayat Rilis)
+  const [releaseGroupTab, setReleaseGroupTab] = useState<'unreleased' | 'released' | 'reverted'>(
+    requestedCategory === 'reverted' ? 'reverted' : 'unreleased'
+  );
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'ALL' | GrnQcStatus>('ALL');
   const isCompactMode = true;
@@ -76,10 +85,30 @@ export const GrnTable: React.FC<GrnTableProps> = ({
   } | null>(null);
   const [isServerLoading, setIsServerLoading] = useState(false);
 
-  const [categoryCounts, setCategoryCounts] = useState<{ rawCount: number; packagingCount: number }>({
+  const [categoryCounts, setCategoryCounts] = useState<{
+    rawCount: number;
+    packagingCount: number;
+    revertedCount: number;
+  }>({
     rawCount: 0,
     packagingCount: 0,
+    revertedCount: 0,
   });
+  const [hasLoadedStats, setHasLoadedStats] = useState(false);
+
+  // Sync external category selection request (e.g. clicking KPI card "Dikembalikan QC")
+  useEffect(() => {
+    if (requestedCategory && categorySelectSignal) {
+      if (requestedCategory === 'reverted') {
+        setReleaseGroupTab('reverted');
+      } else {
+        setActiveCategory(requestedCategory === 'packaging' ? 'packaging' : 'raw');
+        setReleaseGroupTab('unreleased');
+      }
+      setStatusFilter('ALL');
+      setCurrentPage(1);
+    }
+  }, [requestedCategory, categorySelectSignal]);
 
   // Fetch lightweight aggregate group & category counts for the tabs
   useEffect(() => {
@@ -88,8 +117,14 @@ export const GrnTable: React.FC<GrnTableProps> = ({
         setCategoryCounts({
           rawCount: agg.counts.rawCount,
           packagingCount: agg.counts.packagingCount,
+          revertedCount: agg.counts.revertedCount ?? agg.stats?.revertedToWarehouse ?? 0,
         });
-        setGroupCounts(activeCategory === 'packaging' ? agg.counts.packaging : agg.counts.raw);
+        setHasLoadedStats(true);
+        if (activeCategory === 'packaging') {
+          setGroupCounts(agg.counts.packaging);
+        } else if (activeCategory === 'raw') {
+          setGroupCounts(agg.counts.raw);
+        }
       }
     });
   }, [activeCategory, refreshKey]);
@@ -113,7 +148,7 @@ export const GrnTable: React.FC<GrnTableProps> = ({
   // Selected records for batch operations
   const [selectedRecordIds, setSelectedRecordIds] = useState<string[]>([]);
 
-  // Server-Side Pagination Effect with releaseGroup filter
+  // Server-Side Pagination Effect with releaseGroup / reverted filter
   useEffect(() => {
     let isCancelled = false;
     setIsServerLoading(true);
@@ -124,8 +159,8 @@ export const GrnTable: React.FC<GrnTableProps> = ({
           page: currentPage,
           pageSize: itemsPerPage,
           materialType: activeCategory,
-          status: statusFilter,
-          releaseGroup: releaseGroupTab,
+          status: releaseGroupTab === 'reverted' ? 'REVERTED_TO_WAREHOUSE' : statusFilter,
+          releaseGroup: releaseGroupTab === 'reverted' ? 'all' : releaseGroupTab,
           search: searchQuery,
           forceRefresh: false,
         })
@@ -154,6 +189,9 @@ export const GrnTable: React.FC<GrnTableProps> = ({
   // Category counts from SQL aggregate (or fallback to prop records if available)
   const rawCount = categoryCounts.rawCount || records.filter((r) => r.materialType === 'raw').length;
   const packagingCount = categoryCounts.packagingCount || records.filter((r) => r.materialType === 'packaging').length;
+  const rawRevertedCount = records.filter((r) => r.materialType === 'raw' && r.qcStatus === 'REVERTED_TO_WAREHOUSE').length;
+  const pkgRevertedCount = records.filter((r) => r.materialType === 'packaging' && r.qcStatus === 'REVERTED_TO_WAREHOUSE').length;
+  const currentRevertedCount = activeCategory === 'raw' ? rawRevertedCount : pkgRevertedCount;
 
   // Fallback client filter
   const filteredRecords = useMemo(() => {
@@ -167,19 +205,25 @@ export const GrnTable: React.FC<GrnTableProps> = ({
         const isMatchCategory = activeCategory === 'packaging' ? isPackaging : !isPackaging;
         if (!isMatchCategory) return false;
 
-        if (statusFilter !== 'ALL') {
-          if (statusFilter === 'PASSED' || statusFilter === 'RELEASED') {
-            if (rec.qcStatus !== 'PASSED' && rec.qcStatus !== 'RELEASED' && rec.qcStatus !== 'PASSED_WITH_DEVIATION' && rec.qcStatus !== 'RELEASE_DEVIATION') {
+        if (releaseGroupTab === 'reverted') {
+          if ((rec.qcStatus as string) !== 'REVERTED_TO_WAREHOUSE') return false;
+        } else {
+          // Exclude reverted items from normal inbound queues since they have their own dedicated tab
+          if ((rec.qcStatus as string) === 'REVERTED_TO_WAREHOUSE') return false;
+
+          if (statusFilter !== 'ALL') {
+            if (statusFilter === 'PASSED' || statusFilter === 'RELEASED') {
+              if (rec.qcStatus !== 'PASSED' && rec.qcStatus !== 'RELEASED' && rec.qcStatus !== 'PASSED_WITH_DEVIATION' && rec.qcStatus !== 'RELEASE_DEVIATION') {
+                return false;
+              }
+            } else if (rec.qcStatus !== statusFilter) {
               return false;
             }
-            if ((rec.qcStatus as string) === 'REVERTED_TO_WAREHOUSE') return false;
-          } else if (rec.qcStatus !== statusFilter) {
-            return false;
+          } else if (releaseGroupTab === 'unreleased') {
+            if (!UNRELEASED_QC_STATUSES.includes(rec.qcStatus as string)) return false;
+          } else if (releaseGroupTab === 'released') {
+            if (!RELEASED_QC_STATUSES.includes(rec.qcStatus as string)) return false;
           }
-        } else if (releaseGroupTab === 'unreleased') {
-          if (!UNRELEASED_QC_STATUSES.includes(rec.qcStatus as string) && (rec.qcStatus as string) !== 'REVERTED_TO_WAREHOUSE') return false;
-        } else if (releaseGroupTab === 'released') {
-          if (!RELEASED_QC_STATUSES.includes(rec.qcStatus as string) || (rec.qcStatus as string) === 'REVERTED_TO_WAREHOUSE') return false;
         }
 
         if (!searchQuery.trim()) return true;
@@ -192,7 +236,8 @@ export const GrnTable: React.FC<GrnTableProps> = ({
           rec.manufacturer.toLowerCase().includes(q) ||
           rec.deliveryNoteNumber.toLowerCase().includes(q) ||
           (rec.poNumber && rec.poNumber.toLowerCase().includes(q)) ||
-          (rec.batchNumber && rec.batchNumber.toLowerCase().includes(q))
+          (rec.batchNumber && rec.batchNumber.toLowerCase().includes(q)) ||
+          (rec.revertReason && rec.revertReason.toLowerCase().includes(q))
         );
       })
       .sort((a, b) => {
@@ -209,11 +254,15 @@ export const GrnTable: React.FC<GrnTableProps> = ({
   const rawCurrentItems = serverPageData ? serverPageData.records : filteredRecords.slice(indexOfFirstItem, indexOfLastItem);
   const currentItems = useMemo(() => {
     return rawCurrentItems.filter((r) => {
+      if (releaseGroupTab === 'reverted') {
+        return (r.qcStatus as string) === 'REVERTED_TO_WAREHOUSE';
+      }
+      if ((r.qcStatus as string) === 'REVERTED_TO_WAREHOUSE') return false;
       if (releaseGroupTab === 'released') {
-        return (r.qcStatus as string) !== 'REVERTED_TO_WAREHOUSE' && RELEASED_QC_STATUSES.includes(r.qcStatus as string);
+        return RELEASED_QC_STATUSES.includes(r.qcStatus as string);
       }
       if (releaseGroupTab === 'unreleased') {
-        return UNRELEASED_QC_STATUSES.includes(r.qcStatus as string) || (r.qcStatus as string) === 'REVERTED_TO_WAREHOUSE';
+        return UNRELEASED_QC_STATUSES.includes(r.qcStatus as string);
       }
       return true;
     });
@@ -315,17 +364,17 @@ export const GrnTable: React.FC<GrnTableProps> = ({
 
   return (
     <div className="space-y-4">
-      {/* Category Tabs: Pisahkan Tabel Kedatangan Bahan Baku dan Bahan Kemas */}
+      {/* Category Tabs: Bahan Baku & Bahan Kemas */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
-        <div className="flex items-center gap-2">
-
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={() => {
               setActiveCategory('raw');
+              setStatusFilter('ALL');
               setCurrentPage(1);
             }}
-            className={`px-4 py-2.5 rounded-xl font-black text-xs transition-all flex items-center gap-2 cursor-pointer ${
+            className={`px-4 py-2.5 rounded-xl font-black text-xs transition-all flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer ${
               activeCategory === 'raw'
                 ? 'bg-emerald-600 text-white shadow-md shadow-emerald-600/20'
                 : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
@@ -333,7 +382,7 @@ export const GrnTable: React.FC<GrnTableProps> = ({
           >
             <span>🧪 Kedatangan Bahan Baku</span>
             <span
-              className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+              className={`px-2 py-0.5 rounded-full text-[10px] font-bold tabular-nums ${
                 activeCategory === 'raw'
                   ? 'bg-emerald-700 text-white'
                   : 'bg-slate-100 text-slate-700'
@@ -347,9 +396,10 @@ export const GrnTable: React.FC<GrnTableProps> = ({
             type="button"
             onClick={() => {
               setActiveCategory('packaging');
+              setStatusFilter('ALL');
               setCurrentPage(1);
             }}
-            className={`px-4 py-2.5 rounded-xl font-black text-xs transition-all flex items-center gap-2 cursor-pointer ${
+            className={`px-4 py-2.5 rounded-xl font-black text-xs transition-all flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer ${
               activeCategory === 'packaging'
                 ? 'bg-blue-600 text-white shadow-md shadow-blue-600/20'
                 : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
@@ -357,7 +407,7 @@ export const GrnTable: React.FC<GrnTableProps> = ({
           >
             <span>📦 Kedatangan Bahan Kemas</span>
             <span
-              className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+              className={`px-2 py-0.5 rounded-full text-[10px] font-bold tabular-nums ${
                 activeCategory === 'packaging'
                   ? 'bg-blue-700 text-white'
                   : 'bg-slate-100 text-slate-700'
@@ -369,13 +419,13 @@ export const GrnTable: React.FC<GrnTableProps> = ({
         </div>
 
         {/* Info Urutan */}
-        <div className="flex items-center gap-1.5 text-xs text-slate-500 bg-slate-50 border border-slate-200/80 px-3 py-1.5 rounded-xl">
+        <div className="flex items-center gap-1.5 text-xs text-slate-500 bg-slate-50 border border-slate-200/80 px-3 py-1.5 rounded-xl whitespace-nowrap shrink-0">
           <ArrowUpDown className="w-3.5 h-3.5 text-slate-400" />
           <span>Urutan: <strong>Terbaru (Descending)</strong></span>
         </div>
       </div>
 
-      {/* Release Pipeline Toggle Bar: Belum Rilis (Default) vs Riwayat Rilis */}
+      {/* Release Pipeline Toggle Bar with Dikembalikan QC placed right next to Belum Rilis */}
       <div className="flex flex-wrap items-center justify-between gap-3 bg-slate-100/90 p-1.5 rounded-2xl border border-slate-200 shadow-2xs">
         <div className="flex items-center gap-1.5 w-full sm:w-auto">
           <button
@@ -385,16 +435,16 @@ export const GrnTable: React.FC<GrnTableProps> = ({
               setStatusFilter('ALL');
               setCurrentPage(1);
             }}
-            className={`flex-1 sm:flex-initial px-4 py-2 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-2 cursor-pointer ${
+            className={`flex-1 sm:flex-initial px-4 py-2 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer ${
               releaseGroupTab === 'unreleased'
                 ? 'bg-amber-500 text-slate-950 shadow-sm shadow-amber-500/20'
                 : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/60'
             }`}
           >
-            <Clock className="w-3.5 h-3.5" />
+            <Clock className="w-3.5 h-3.5 shrink-0" />
             <span>⏳ Belum Rilis (Aktif)</span>
             <span
-              className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+              className={`px-2 py-0.5 rounded-full text-[10px] font-bold tabular-nums ${
                 releaseGroupTab === 'unreleased'
                   ? 'bg-slate-950 text-amber-300'
                   : 'bg-slate-200 text-slate-700'
@@ -407,20 +457,48 @@ export const GrnTable: React.FC<GrnTableProps> = ({
           <button
             type="button"
             onClick={() => {
+              setReleaseGroupTab('reverted');
+              setStatusFilter('ALL');
+              setCurrentPage(1);
+            }}
+            className={`flex-1 sm:flex-initial px-4 py-2 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer ${
+              releaseGroupTab === 'reverted'
+                ? 'bg-orange-600 text-white shadow-sm shadow-orange-600/20'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/60'
+            }`}
+          >
+            <RotateCcw className={`w-3.5 h-3.5 shrink-0 ${releaseGroupTab === 'reverted' ? 'text-white' : 'text-orange-600'}`} />
+            <span>🔄 Dikembalikan QC</span>
+            <span
+              className={`px-2 py-0.5 rounded-full text-[10px] font-bold tabular-nums ${
+                releaseGroupTab === 'reverted'
+                  ? 'bg-orange-800 text-white'
+                  : currentRevertedCount > 0
+                  ? 'bg-orange-100 text-orange-800'
+                  : 'bg-slate-200 text-slate-700'
+              }`}
+            >
+              {currentRevertedCount} Lot
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
               setReleaseGroupTab('released');
               setStatusFilter('ALL');
               setCurrentPage(1);
             }}
-            className={`flex-1 sm:flex-initial px-4 py-2 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-2 cursor-pointer ${
+            className={`flex-1 sm:flex-initial px-4 py-2 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer ${
               releaseGroupTab === 'released'
                 ? 'bg-emerald-600 text-white shadow-sm shadow-emerald-600/20'
                 : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/60'
             }`}
           >
-            <CheckCircle2 className="w-3.5 h-3.5" />
+            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
             <span>✅ Riwayat Rilis & Arsip</span>
             <span
-              className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+              className={`px-2 py-0.5 rounded-full text-[10px] font-bold tabular-nums ${
                 releaseGroupTab === 'released'
                   ? 'bg-emerald-800 text-white'
                   : 'bg-slate-200 text-slate-700'
@@ -435,12 +513,17 @@ export const GrnTable: React.FC<GrnTableProps> = ({
           {releaseGroupTab === 'unreleased' ? (
             <span className="flex items-center gap-1.5 text-amber-800 bg-amber-50/80 px-2.5 py-1 rounded-lg border border-amber-200/80">
               <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse"></span>
-              Menampilkan lot dalam proses (Karantina, Sedang Uji, Review QM, Dikembalikan)
+              Menampilkan lot dalam proses (Karantina, Sedang Uji, Review QM)
+            </span>
+          ) : releaseGroupTab === 'reverted' ? (
+            <span className="flex items-center gap-1.5 text-orange-800 bg-orange-50/80 px-2.5 py-1 rounded-lg border border-orange-200/80">
+              <RotateCcw className="w-3.5 h-3.5 text-orange-600" />
+              Menampilkan lot yang dikembalikan QC untuk verifikasi data &amp; perbaikan
             </span>
           ) : (
             <span className="flex items-center gap-1.5 text-emerald-800 bg-emerald-50/80 px-2.5 py-1 rounded-lg border border-emerald-200/80">
               <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-              Menampilkan arsip riwayat lot yang sudah selesai diproses QC & dirilis
+              Menampilkan arsip riwayat lot yang sudah selesai diproses QC &amp; dirilis
             </span>
           )}
         </div>
@@ -458,7 +541,9 @@ export const GrnTable: React.FC<GrnTableProps> = ({
               setCurrentPage(1);
             }}
             placeholder={
-              activeCategory === 'raw'
+              releaseGroupTab === 'reverted'
+                ? `Cari GRN Dikembalikan QC (${activeCategory === 'raw' ? 'Bahan Baku' : 'Bahan Kemas'})...`
+                : activeCategory === 'raw'
                 ? 'Cari Bahan Baku (No. GRN, Kode B..., Nama, Produsen)...'
                 : 'Cari Bahan Kemas (No. GRN, Kode K..., Nama, Produsen)...'
             }
@@ -466,33 +551,35 @@ export const GrnTable: React.FC<GrnTableProps> = ({
           />
         </div>
 
-        <div className="flex items-center gap-2">
-          {/* QC Status Filter tailored to current releaseGroupTab */}
-          <select
-            value={statusFilter}
-            onChange={(e) => {
-              setStatusFilter(e.target.value as any);
-              setCurrentPage(1);
-            }}
-            className="text-xs border border-slate-200 rounded-xl px-3 py-2 bg-white text-slate-700 font-semibold focus:outline-none focus:ring-2 focus:ring-slate-300 shadow-2xs cursor-pointer"
-          >
-            {releaseGroupTab === 'unreleased' ? (
-              <>
-                <option value="ALL">Semua Status Belum Rilis</option>
-                <option value="QUARANTINE">Karantina CPKB</option>
-                <option value="QUALITY_CONTROL_PROCESS">Sedang Uji (QC Analisa)</option>
-                <option value="AWAITING_QM_AUTHORIZATION">Menunggu Otorisasi QM</option>
-                <option value="REVERTED_TO_WAREHOUSE">Dikembalikan QC</option>
-              </>
-            ) : (
-              <>
-                <option value="ALL">Semua Riwayat Rilis</option>
-                <option value="PASSED">Rilis (Lolos QC)</option>
-                <option value="REJECTED">Ditolak (Rejected)</option>
-              </>
-            )}
-          </select>
-        </div>
+        {releaseGroupTab !== 'reverted' && (
+          <div className="flex items-center gap-2">
+            {/* QC Status Filter tailored to current releaseGroupTab */}
+            <select
+              value={statusFilter}
+              onChange={(e) => {
+                setStatusFilter(e.target.value as any);
+                setCurrentPage(1);
+              }}
+              className="text-xs border border-slate-200 rounded-xl px-3 py-2 bg-white text-slate-700 font-semibold focus:outline-none focus:ring-2 focus:ring-slate-300 shadow-2xs cursor-pointer"
+            >
+              {releaseGroupTab === 'unreleased' ? (
+                <>
+                  <option value="ALL">Semua Status Belum Rilis</option>
+                  <option value="QUARANTINE">Karantina CPKB</option>
+                  <option value="QUALITY_CONTROL_PROCESS">Sedang Uji (QC Analisa)</option>
+                  <option value="AWAITING_QM_AUTHORIZATION">Menunggu Otorisasi QM</option>
+                  <option value="REVERTED_TO_WAREHOUSE">Dikembalikan QC</option>
+                </>
+              ) : (
+                <>
+                  <option value="ALL">Semua Riwayat Rilis</option>
+                  <option value="PASSED">Rilis (Lolos QC)</option>
+                  <option value="REJECTED">Ditolak (Rejected)</option>
+                </>
+              )}
+            </select>
+          </div>
+        )}
       </div>
 
       {/* Batch Action Bar for Multiple Quarantine Labels Printing */}
@@ -644,14 +731,20 @@ export const GrnTable: React.FC<GrnTableProps> = ({
                             {rec.materialName}
                           </span>
                         </div>
-                        <div className={`${isCompactMode ? 'text-[9.5px]' : 'text-[11px]'} text-slate-400 mt-0.5 truncate max-w-[220px]`}>
+                        <div className={`${isCompactMode ? 'text-[9.5px]' : 'text-[11px]'} text-slate-400 mt-0.5 truncate max-w-[260px]`}>
+                          {releaseGroupTab === 'reverted' && (
+                            <span className="font-semibold text-slate-600 mr-1.5">
+                              {rec.materialType === 'packaging' ? 'Bahan Kemas ·' : 'Bahan Baku ·'}
+                            </span>
+                          )}
                           Produsen: <span className="text-slate-600 font-medium">{rec.manufacturer}</span>
                         </div>
                         {isReverted && (
                           <div className="mt-1 inline-flex items-center gap-1 text-[10px] font-bold text-orange-800 bg-orange-100 px-2 py-0.5 rounded border border-orange-300">
                             <RotateCcw className="w-3 h-3 text-orange-600 shrink-0" />
-                            <span className="truncate max-w-[240px]">
-                              Dikembalikan QC: {rec.notes || 'Periksa fisik dokumen'}
+                            <span className="truncate max-w-[260px]">
+                              {sanitizeRevertReason(rec.revertReason) || rec.notes || 'Periksa fisik dokumen'}
+                              {rec.revertedBy ? ` (${rec.revertedBy})` : ''}
                             </span>
                           </div>
                         )}
@@ -828,16 +921,20 @@ export const GrnTable: React.FC<GrnTableProps> = ({
                 })
               ) : (
                 <tr>
-                  <td colSpan={6} className="py-12 text-center text-slate-400">
+                  <td colSpan={7} className="py-12 text-center text-slate-400">
                     <div className="max-w-xs mx-auto space-y-2">
                       <Boxes className="w-8 h-8 text-slate-300 mx-auto" />
                       <p className="text-xs font-semibold text-slate-600">
-                        {activeCategory === 'raw'
+                        {releaseGroupTab === 'reverted'
+                          ? `Tidak ada ${activeCategory === 'raw' ? 'Bahan Baku' : 'Bahan Kemas'} yang dikembalikan QC`
+                          : activeCategory === 'raw'
                           ? 'Belum ada kedatangan Bahan Baku'
                           : 'Belum ada kedatangan Bahan Kemas'}
                       </p>
                       <p className="text-[11px] text-slate-400">
-                        Klik tombol "Penerimaan Barang Baru (GRN)" untuk mencatat kedatangan barang.
+                        {releaseGroupTab === 'reverted'
+                          ? 'Semua data penerimaan sudah tersinkron dengan QC.'
+                          : 'Klik tombol "Penerimaan Barang Baru (GRN)" untuk mencatat kedatangan barang.'}
                       </p>
                     </div>
                   </td>

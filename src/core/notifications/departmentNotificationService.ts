@@ -40,11 +40,31 @@ export interface DashboardNotificationSummaryStats {
   qcPendingLabCount: number;
   qcPendingQmCount: number;
   whQuarantineCount: number;
+  whUnderTestingCount: number;
+  whAwaitingAuthCount: number;
+  whRevertedCount: number;
   whReleasedCount: number;
   whRejectedCount: number;
   whShelvingCount: number;
   formulaActiveCount: number;
   formulaDraftCount: number;
+  activeComplaintCount: number;
+  criticalComplaintCount: number;
+  activeCapaCount: number;
+  overdueCapaCount: number;
+  waitingQaCapaCount: number;
+  activeDeviationCount: number;
+  overdueDeviationCount: number;
+}
+
+export interface DashboardTableCounts {
+  rawMaterialsCount: number;
+  packagingCount: number;
+  productsCount: number;
+  formulasCount: number;
+  grnCount: number;
+  qcCount: number;
+  stockMovementsCount: number;
 }
 
 let inMemoryReadNotificationIds: string[] = [];
@@ -53,15 +73,28 @@ let cachedSummaryStats: DashboardNotificationSummaryStats = {
   qcPendingLabCount: 0,
   qcPendingQmCount: 0,
   whQuarantineCount: 0,
+  whUnderTestingCount: 0,
+  whAwaitingAuthCount: 0,
+  whRevertedCount: 0,
   whReleasedCount: 0,
   whRejectedCount: 0,
   whShelvingCount: 0,
   formulaActiveCount: 0,
   formulaDraftCount: 0,
+  activeComplaintCount: 0,
+  criticalComplaintCount: 0,
+  activeCapaCount: 0,
+  overdueCapaCount: 0,
+  waitingQaCapaCount: 0,
+  activeDeviationCount: 0,
+  overdueDeviationCount: 0,
 };
 let lastNotificationsFetchTime = 0;
 let pendingNotificationsPromise: Promise<DepartmentNotificationItem[]> | null = null;
-const NOTIF_CACHE_TTL_MS = 5 * 60 * 1000; // 5 menit in-memory cache untuk Cloudflare D1
+let cachedTableCounts: DashboardTableCounts | null = null;
+let lastTableCountsFetchTime = 0;
+let pendingTableCountsPromise: Promise<DashboardTableCounts | null> | null = null;
+const NOTIF_CACHE_TTL_MS = 10 * 60 * 1000; // 10 menit in-memory cache untuk Cloudflare D1
 
 function safeJsonParse<T>(val: any, fallback: T): T {
   if (val && typeof val === 'object') return val as T;
@@ -78,10 +111,44 @@ function safeJsonParse<T>(val: any, fallback: T): T {
 export const departmentNotificationService = {
   invalidateCache: () => {
     lastNotificationsFetchTime = 0;
+    lastTableCountsFetchTime = 0;
   },
 
   getSummaryStatsSnapshot: (): DashboardNotificationSummaryStats => {
     return cachedSummaryStats;
+  },
+
+  getDashboardTableCounts: async (forceRefresh = false): Promise<DashboardTableCounts | null> => {
+    if (!forceRefresh && cachedTableCounts && (Date.now() - lastTableCountsFetchTime < NOTIF_CACHE_TTL_MS)) {
+      return cachedTableCounts;
+    }
+    if (!forceRefresh && pendingTableCountsPromise) {
+      return pendingTableCountsPromise;
+    }
+    const run = fetch('/api/dashboard/counts')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((json) => {
+        if (json?.counts) {
+          cachedTableCounts = {
+            rawMaterialsCount: Number(json.counts.rawMaterialsCount || 0),
+            packagingCount: Number(json.counts.packagingCount || 0),
+            productsCount: Number(json.counts.productsCount || 0),
+            formulasCount: Number(json.counts.formulasCount || 0),
+            grnCount: Number(json.counts.grnCount || 0),
+            qcCount: Number(json.counts.qcCount || 0),
+            stockMovementsCount: Number(json.counts.stockMovementsCount || 0),
+          };
+          lastTableCountsFetchTime = Date.now();
+          return cachedTableCounts;
+        }
+        return cachedTableCounts;
+      })
+      .catch(() => cachedTableCounts)
+      .finally(() => {
+        if (pendingTableCountsPromise === run) pendingTableCountsPromise = null;
+      });
+    if (!forceRefresh) pendingTableCountsPromise = run;
+    return run;
   },
 
   /**
@@ -250,6 +317,9 @@ export const departmentNotificationService = {
         const grnCounts = summaryRes?.grnCounts || {};
         const passedShelvingCount = Number(grnCounts.shelvingNeeded || 0);
         const quarantineCount = Number(grnCounts.quarantine || 0);
+        const underTestingGrnCount = Number(grnCounts.underTesting ?? testingItems.length);
+        const awaitingAuthGrnCount = Number(grnCounts.awaitingAuth ?? approvalItems.length);
+        const revertedGrnCount = Number(grnCounts.reverted || 0);
         const rejectedCount = Number(grnCounts.rejected || 0);
         const releasedCount = Number(grnCounts.released || 0);
 
@@ -301,14 +371,25 @@ export const departmentNotificationService = {
         const draftFormulasCount = Number(formulaCounts.draft || 0);
 
         cachedSummaryStats = {
+          ...cachedSummaryStats,
           qcPendingLabCount: queueItems.length + testingItems.length,
           qcPendingQmCount: approvalItems.length,
           whQuarantineCount: quarantineCount,
+          whUnderTestingCount: underTestingGrnCount,
+          whAwaitingAuthCount: awaitingAuthGrnCount,
+          whRevertedCount: revertedGrnCount,
           whReleasedCount: releasedCount,
           whRejectedCount: rejectedCount,
           whShelvingCount: passedShelvingCount,
           formulaActiveCount: activeFormulasCount,
           formulaDraftCount: draftFormulasCount,
+          activeComplaintCount: 0,
+          criticalComplaintCount: 0,
+          activeCapaCount: 0,
+          overdueCapaCount: 0,
+          waitingQaCapaCount: 0,
+          activeDeviationCount: 0,
+          overdueDeviationCount: 0,
         };
 
         if (draftFormulasCount > 0) {
@@ -668,6 +749,26 @@ export const departmentNotificationService = {
             });
           });
         }
+
+        const criticalComplaintsCount = activeComplaints.filter(
+          (c) => c.severity === 'CRITICAL' || c.sourceType === 'ADVERSE_EVENT' || isComplaintOverdue(c)
+        ).length;
+        const overdueCapasCount = activeCapas.filter((c) => getCapaOverdueDays(c) > 0).length;
+        const waitingQaCapasCount = activeCapas.filter((c) => c.status === 'COMPLETED').length;
+        const overdueOrCriticalDevsCount = activeDeviations.filter(
+          (d) => d.severity === 'CRITICAL' || getDeviationSlaOverdueDays(d as any) > 0
+        ).length;
+
+        cachedSummaryStats = {
+          ...cachedSummaryStats,
+          activeComplaintCount: activeComplaints.length,
+          criticalComplaintCount: criticalComplaintsCount,
+          activeCapaCount: activeCapas.length,
+          overdueCapaCount: overdueCapasCount,
+          waitingQaCapaCount: waitingQaCapasCount,
+          activeDeviationCount: activeDeviations.length,
+          overdueDeviationCount: overdueOrCriticalDevsCount,
+        };
       } catch (err) {
         console.error('Error computing departmental notifications:', err);
       }

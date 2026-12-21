@@ -30,6 +30,7 @@ interface GrnStatsAggregateResponse {
   counts: {
     rawCount: number;
     packagingCount: number;
+    revertedCount?: number;
     raw: { unreleasedCount: number; releasedCount: number };
     packaging: { unreleasedCount: number; releasedCount: number };
   };
@@ -282,6 +283,7 @@ function mapDbRowToGrnRecord(d: any): GrnRecord {
 
   const rawDbStatus = String(d.qc_status || d.qcStatus || '').toUpperCase();
   const payloadStatus = qcPayload?.status ? String(qcPayload.status).toUpperCase() : '';
+  const serverQcReportStatus = String(d.qc_report_status || d.qcReportStatus || '').toUpperCase();
 
   // Check matching QC report in localStorage if available
   let localQcReportStatus = '';
@@ -311,6 +313,25 @@ function mapDbRowToGrnRecord(d: any): GrnRecord {
   if (isOpnameGrn) {
     resolvedQcStatus = 'RELEASED';
   } else if (
+    serverQcReportStatus === 'REVERTED_TO_WAREHOUSE' ||
+    payloadStatus === 'REVERTED_TO_WAREHOUSE' ||
+    rawDbStatus === 'REVERTED_TO_WAREHOUSE' ||
+    rawDbStatus === 'DIKEMBALIKAN KE GUDANG' ||
+    localQcReportStatus === 'REVERTED_TO_WAREHOUSE' ||
+    (Boolean(cleanedRevertReason) &&
+      ![
+        'QUARANTINE',
+        'QUALITY_CONTROL_PROCESS',
+        'AWAITING_QM_AUTHORIZATION',
+        'PASSED',
+        'PASSED_WITH_DEVIATION',
+        'RELEASED',
+        'RELEASE_DEVIATION',
+        'REJECTED',
+      ].includes(rawDbStatus))
+  ) {
+    resolvedQcStatus = 'REVERTED_TO_WAREHOUSE';
+  } else if (
     rawDbStatus === 'PASSED' ||
     rawDbStatus === 'RELEASED' ||
     rawDbStatus === 'PASSED_WITH_DEVIATION' ||
@@ -335,24 +356,6 @@ function mapDbRowToGrnRecord(d: any): GrnRecord {
       : 'RELEASED';
   } else if (rawDbStatus === 'REJECTED' || payloadStatus === 'REJECTED' || localQcReportStatus === 'REJECTED') {
     resolvedQcStatus = 'REJECTED';
-  } else if (
-    payloadStatus === 'REVERTED_TO_WAREHOUSE' || 
-    rawDbStatus === 'REVERTED_TO_WAREHOUSE' ||
-    rawDbStatus === 'DIKEMBALIKAN KE GUDANG' ||
-    localQcReportStatus === 'REVERTED_TO_WAREHOUSE' ||
-    (Boolean(cleanedRevertReason) &&
-      ![
-        'QUARANTINE',
-        'QUALITY_CONTROL_PROCESS',
-        'AWAITING_QM_AUTHORIZATION',
-        'PASSED',
-        'PASSED_WITH_DEVIATION',
-        'RELEASED',
-        'RELEASE_DEVIATION',
-        'REJECTED',
-      ].includes(rawDbStatus))
-  ) {
-    resolvedQcStatus = 'REVERTED_TO_WAREHOUSE';
   } else if (payloadStatus === 'QUALITY_CONTROL_PROCESS' || rawDbStatus === 'QUALITY_CONTROL_PROCESS' || localQcReportStatus === 'QUALITY_CONTROL_PROCESS') {
     resolvedQcStatus = 'QUALITY_CONTROL_PROCESS';
   } else if (payloadStatus === 'AWAITING_QM_AUTHORIZATION' || rawDbStatus === 'AWAITING_QM_AUTHORIZATION' || localQcReportStatus === 'AWAITING_QM_AUTHORIZATION') {
@@ -384,11 +387,23 @@ function mapDbRowToGrnRecord(d: any): GrnRecord {
     }
   }
 
+  const rawMatTypeStr = String(d.material_type || d.materialType || 'raw').trim().toLowerCase();
+  const normalizedMaterialType: 'raw' | 'packaging' =
+    rawMatTypeStr === 'packaging' ||
+    rawMatTypeStr === 'pm' ||
+    rawMatTypeStr === 'bk' ||
+    rawMatTypeStr === 'bahan kemas' ||
+    rawMatTypeStr === 'packaging_material' ||
+    rawMatTypeStr.includes('kemas') ||
+    rawMatTypeStr.includes('pack')
+      ? 'packaging'
+      : 'raw';
+
   return {
     id: d.id,
     grnNumber: d.grn_number || d.grnNumber,
     internalLotNumber: normalizedLot,
-    materialType: d.material_type || d.materialType || 'raw',
+    materialType: normalizedMaterialType,
     materialId: d.material_id || d.materialId || '',
     materialCode: d.material_code || d.materialCode,
     materialName: d.material_name || d.materialName,
@@ -750,6 +765,7 @@ export const warehouseService = {
           counts: {
             rawCount: rawList.length,
             packagingCount: pkgList.length,
+            revertedCount: allRecords.filter((r) => r.qcStatus === 'REVERTED_TO_WAREHOUSE').length,
             raw: {
               unreleasedCount: rawList.filter((r) => UNRELEASED_QC_STATUSES.includes(r.qcStatus)).length,
               releasedCount: rawList.filter((r) => RELEASED_QC_STATUSES.includes(r.qcStatus)).length,
@@ -777,11 +793,12 @@ export const warehouseService = {
     return agg?.stats || null;
   },
 
-  getGrnCategoryCounts: async (forceRefresh = false): Promise<{ rawCount: number; packagingCount: number }> => {
+  getGrnCategoryCounts: async (forceRefresh = false): Promise<{ rawCount: number; packagingCount: number; revertedCount: number }> => {
     const agg = await warehouseService.getGrnStatsAggregate(forceRefresh);
     return {
       rawCount: agg?.counts?.rawCount ?? 0,
       packagingCount: agg?.counts?.packagingCount ?? 0,
+      revertedCount: agg?.counts?.revertedCount ?? agg?.stats?.revertedToWarehouse ?? 0,
     };
   },
 
@@ -1219,6 +1236,7 @@ export const warehouseService = {
     }
     lastGrnFetchTime = Date.now();
     paginatedGrnCache.clear();
+    cachedGrnStatsAgg = null;
 
     // Persist to local storage across browser refreshes
     if (typeof window !== 'undefined' && window.localStorage) {
@@ -1227,9 +1245,9 @@ export const warehouseService = {
       } catch {}
     }
 
-    // Direct background sync to Cloudflare D1 Local SQLite Engine
+    // Direct sync to Cloudflare D1 Local SQLite Engine (GRN + linked QC status)
     try {
-      fetch('/api/grn', {
+      await fetch('/api/grn', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1274,6 +1292,27 @@ export const warehouseService = {
           coa_drive_view_link: updatedRecord.coaDriveViewLink || null,
         }),
       }).catch(() => {});
+
+      if (updatedData.qcStatus) {
+        await fetch('/api/qc/status', {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            id: updatedRecord.id,
+            grnId: updatedRecord.id,
+            grnNumber: updatedRecord.grnNumber,
+            status: updatedData.qcStatus,
+            batchNumber: updatedRecord.batchNumber,
+            manufacturer: updatedRecord.manufacturer,
+            distributor: updatedRecord.distributor,
+            quantityReceived: updatedRecord.quantityReceived,
+            unit: updatedRecord.unit,
+            containerCount: updatedRecord.containerCount,
+            containerType: updatedRecord.containerType,
+            expiryDate: updatedRecord.expiryDate,
+          }),
+        }).catch(() => {});
+      }
     } catch {}
 
     return updatedRecord;
@@ -1390,6 +1429,7 @@ export const warehouseService = {
       awaitingAuth: records.filter((r) => r.qcStatus === 'AWAITING_QM_AUTHORIZATION').length,
       passedQC: records.filter((r) => RELEASED_QC_STATUSES.includes(r.qcStatus) || r.qcStatus === 'PASSED' || r.qcStatus === 'RELEASED' || r.qcStatus === 'PASSED_WITH_DEVIATION' || r.qcStatus === 'RELEASE_DEVIATION').length,
       rejectedQC: records.filter((r) => REJECTED_QC_STATUSES.includes(r.qcStatus) || r.qcStatus === 'REJECTED').length,
+      revertedToWarehouse: records.filter((r) => r.qcStatus === 'REVERTED_TO_WAREHOUSE').length,
       rawMaterialsCount: records.filter((r) => r.materialType === 'raw').length,
       packagingCount: records.filter((r) => r.materialType === 'packaging').length,
     };

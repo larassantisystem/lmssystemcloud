@@ -1050,12 +1050,31 @@ export const qualityService = {
           if (!matchedD1 || matchedD1.sampled_containers !== grn.sampledContainers) needsD1Sync = true;
         }
         
-        // If warehouse updated the status back to QUARANTINE from REVERTED_TO_WAREHOUSE:
-        if (grn.qcStatus === 'QUARANTINE' && existingReport.status === 'REVERTED_TO_WAREHOUSE') {
+        // Only transition REVERTED_TO_WAREHOUSE back to QUARANTINE if QC DB already reflects QUARANTINE or Warehouse explicitly logged repair
+        const wasRepairedByWarehouse =
+          typeof grn.notes === 'string' &&
+          grn.notes.includes('Diperbaiki oleh Gudang') &&
+          matchedD1?.status !== 'REVERTED_TO_WAREHOUSE';
+
+        if (grn.qcStatus === 'QUARANTINE' && existingReport.status === 'REVERTED_TO_WAREHOUSE' && wasRepairedByWarehouse) {
           existingReport.status = 'QUARANTINE';
           existingReport.updatedAt = new Date().toISOString();
           needsUpdate = true;
           needsD1Sync = true;
+        } else if (existingReport.status === 'REVERTED_TO_WAREHOUSE' && grn.qcStatus !== 'REVERTED_TO_WAREHOUSE') {
+          // Follow QC authoritative status and auto-heal stale warehouse_grn row
+          fetch('/api/grn', {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              id: grn.id,
+              grnNumber: grn.grnNumber,
+              qcStatus: 'REVERTED_TO_WAREHOUSE',
+              revertReason: sanitizeRevertReason(existingReport.revertReason) || null,
+              revertedBy: existingReport.revertedBy || null,
+              revertedAt: existingReport.revertedAt || null,
+            }),
+          }).catch(() => {});
         }
 
         if (
@@ -1857,8 +1876,11 @@ export const qualityService = {
     await qualityService.syncGrnStatus(report.grnId, finalStatus);
     await syncQcReportToSupabase(report);
 
+    qualityService.invalidateCache();
+
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('qc_reports_updated', { detail: { id: report.id, report } }));
+      window.dispatchEvent(new CustomEvent('warehouse_grn_updated', { detail: { grnId: report.grnId } }));
     }
 
     // Multi-Broadcast Notification (SPV, Staf QC, and Warehouse)
@@ -2144,7 +2166,15 @@ export const qualityService = {
    * Delete QC inspection report when corresponding GRN is deleted in warehouse
    */
   deleteReportByGrnId: async (grnId: string): Promise<void> => {
-    // No-op since reports are derived dynamically from GRNs in Supabase
+    memoryReports = memoryReports.filter((r) => r.grnId !== grnId && r.id !== grnId && r.id !== `qc-rep-${grnId}`);
+    if (typeof window !== 'undefined' && window.localStorage) {
+      try {
+        localStorage.setItem(QC_REPORTS_STORAGE_KEY, JSON.stringify(memoryReports));
+      } catch {}
+    }
+    try {
+      await fetch(`/api/qc?id=${encodeURIComponent(grnId)}`, { method: 'DELETE' }).catch(() => {});
+    } catch {}
   },
 
   /**

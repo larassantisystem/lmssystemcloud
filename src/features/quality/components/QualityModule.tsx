@@ -106,7 +106,7 @@ export const QualityModule: React.FC<QualityModuleProps> = ({
     'ipc-bulk' | 'ipc-finished' | 'ipc-rework' | 
     'retained' | 'stability' | 
     'sop' | 'capa' | 'complaints' | 'deviations'
-  >('queue');
+  >((subTab as any) || 'queue');
   
   // Specific material type separation tab for active view (BB vs BK)
   const [activeMaterialType, setActiveMaterialType] = useState<'all' | 'raw' | 'packaging'>('all');
@@ -296,17 +296,33 @@ export const QualityModule: React.FC<QualityModuleProps> = ({
     return subscribeBatchSyncState(setBatchSyncState);
   }, []);
 
+  const handleSelectTab = (
+    tab:
+      | 'queue'
+      | 'testing'
+      | 'approval'
+      | 'archive'
+      | 'ipc-bulk'
+      | 'ipc-finished'
+      | 'ipc-rework'
+      | 'retained'
+      | 'stability'
+      | 'sop'
+      | 'capa'
+      | 'complaints'
+      | 'deviations'
+  ) => {
+    setCurrentTab(tab);
+    if (onSelectSubTab && tab !== subTab) {
+      onSelectSubTab(tab);
+    }
+  };
+
   useEffect(() => {
-    if (subTab) {
+    if (subTab && subTab !== currentTab) {
       setCurrentTab(subTab as any);
     }
   }, [subTab]);
-
-  useEffect(() => {
-    if (currentTab && onSelectSubTab && currentTab !== subTab) {
-      onSelectSubTab(currentTab);
-    }
-  }, [currentTab, onSelectSubTab, subTab]);
 
   // Check URL query parameter for direct CoA access from QR scan
   useEffect(() => {
@@ -442,7 +458,7 @@ export const QualityModule: React.FC<QualityModuleProps> = ({
       samplingDateTime
     );
     setReports((prev) => prev.map((r) => (r.id === updated.id || r.grnNumber === updated.grnNumber ? updated : r)));
-    setCurrentTab('approval');
+    handleSelectTab('approval');
   };
 
   const handleAuthorizeManager = async (
@@ -476,7 +492,7 @@ export const QualityModule: React.FC<QualityModuleProps> = ({
     const updated = await qualityService.cancelRelease(reportId, destination, reason, user, passwordInput);
     setReports((prev) => prev.map((r) => (r.id === updated.id || r.grnNumber === updated.grnNumber ? updated : r)));
     if (destination === 'analyst') {
-      setCurrentTab('testing');
+      handleSelectTab('testing');
     }
   };
 
@@ -484,7 +500,7 @@ export const QualityModule: React.FC<QualityModuleProps> = ({
     if (!user) return;
     const updated = await qualityService.revertToLabProcess(reportId, revisionInstruction, user, passwordInput);
     setReports((prev) => prev.map((r) => (r.id === updated.id || r.grnNumber === updated.grnNumber ? updated : r)));
-    setCurrentTab('testing');
+    handleSelectTab('testing');
   };
 
   const stats = {
@@ -1176,7 +1192,7 @@ export const QualityModule: React.FC<QualityModuleProps> = ({
       {/* KPI Stats Bar */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-4">
         <div
-          onClick={() => setCurrentTab('queue')}
+          onClick={() => handleSelectTab('queue')}
           className={`p-4 rounded-xl border transition-all cursor-pointer ${
             currentTab === 'queue'
               ? 'bg-amber-500/10 border-amber-500 shadow-sm ring-2 ring-amber-500/20'
@@ -1196,7 +1212,7 @@ export const QualityModule: React.FC<QualityModuleProps> = ({
         </div>
 
         <div
-          onClick={() => setCurrentTab('testing')}
+          onClick={() => handleSelectTab('testing')}
           className={`p-4 rounded-xl border transition-all cursor-pointer ${
             currentTab === 'testing'
               ? 'bg-teal-500/10 border-teal-500 shadow-sm ring-2 ring-teal-500/20'
@@ -1216,7 +1232,7 @@ export const QualityModule: React.FC<QualityModuleProps> = ({
         </div>
 
         <div
-          onClick={() => setCurrentTab('approval')}
+          onClick={() => handleSelectTab('approval')}
           className={`p-4 rounded-xl border transition-all cursor-pointer ${
             currentTab === 'approval'
               ? 'bg-indigo-500/10 border-indigo-500 shadow-sm ring-2 ring-indigo-500/20'
@@ -1236,7 +1252,7 @@ export const QualityModule: React.FC<QualityModuleProps> = ({
         </div>
 
         <div
-          onClick={() => setCurrentTab('archive')}
+          onClick={() => handleSelectTab('archive')}
           className={`p-4 rounded-xl border transition-all cursor-pointer ${
             currentTab === 'archive'
               ? 'bg-emerald-500/10 border-emerald-500 shadow-sm ring-2 ring-emerald-500/20'
@@ -1318,56 +1334,6 @@ export const QualityModule: React.FC<QualityModuleProps> = ({
         {/* TAB 1: Antrean Karantina */}
         {currentTab === 'queue' && (
           <div className="p-4 space-y-4">
-            {/* Banner Item Direvert ke Gudang */}
-            {revertedReports.length > 0 && (
-              <div className="p-4 rounded-xl bg-amber-50/90 border border-amber-300 text-amber-950 space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2 font-bold text-xs text-amber-900">
-                    <ArrowLeftCircle className="w-4 h-4 text-amber-600 shrink-0" />
-                    <span>{revertedReports.length} Penerimaan Sedang Direvert ke Gudang Logistik</span>
-                  </div>
-                  <span className="text-[10px] font-bold bg-amber-200/80 text-amber-900 px-2.5 py-0.5 rounded-full">
-                    Menunggu Koreksi Gudang
-                  </span>
-                </div>
-                <div className="space-y-1.5 text-xs">
-                  {revertedReports.map((rev) => {
-                    const displayRevertReason = sanitizeRevertReason(rev.revertReason);
-                    return (
-                      <div
-                        key={rev.id}
-                        className="bg-white/90 border border-amber-200 p-2.5 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-2 shadow-2xs"
-                      >
-                        <div className="space-y-0.5">
-                          <div className="flex items-center gap-2">
-                            <span className="font-bold text-slate-900">{rev.materialCode} - {rev.materialName}</span>
-                            <span className="font-mono text-[10.5px] text-slate-500">({rev.grnNumber})</span>
-                          </div>
-                          {displayRevertReason ? (
-                            <p className="text-[11px] text-amber-900">
-                              <strong>Alasan Revert:</strong> "{displayRevertReason}"
-                            </p>
-                          ) : (
-                            <p className="text-[11px] text-amber-800 italic">
-                              <strong>Status Revert:</strong> Dikembalikan ke Gudang untuk verifikasi dan perbaikan data dokumen penerimaan fisik.
-                            </p>
-                          )}
-                          {rev.revertedBy && (
-                            <p className="text-[10px] text-slate-500">
-                              Direvert oleh: {rev.revertedBy} • {rev.revertedAt ? new Date(rev.revertedAt).toLocaleString('id-ID') : '-'}
-                            </p>
-                          )}
-                        </div>
-                        <span className="text-[10.5px] font-semibold text-amber-800 bg-amber-100 px-2 py-1 rounded-md shrink-0 self-start sm:self-center">
-                          Hak Edit Gudang Aktif
-                        </span>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-
             {/* Category Tabs: 2 Tab Terpisah Antrean Karantina (Bahan Baku vs Bahan Kemas) Tanpa Opsi Semua */}
             <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 border-b border-slate-200 pb-3">
               <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full sm:w-auto">
@@ -3168,7 +3134,7 @@ export const QualityModule: React.FC<QualityModuleProps> = ({
                 role: user?.role || 'staff',
                 department: user?.department || 'quality',
               }}
-              onNavigateSource={(src) => setCurrentTab(src === 'DEVIATION' ? 'deviations' : 'complaints')}
+              onNavigateSource={(src) => handleSelectTab(src === 'DEVIATION' ? 'deviations' : 'complaints')}
               focusCapaTarget={focusCapaTarget}
               onFocusCapaHandled={onFocusCapaHandled}
             />

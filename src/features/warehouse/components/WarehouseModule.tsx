@@ -14,6 +14,7 @@ import {
   MinusCircle,
   Scale,
   ShieldAlert,
+  RotateCcw,
 } from 'lucide-react';
 import { RawMaterial, PackagingMaterial } from '../../../types';
 import { materialService } from '../../rnd/materials/materialService';
@@ -69,6 +70,10 @@ export const WarehouseModule: React.FC<WarehouseModuleProps> = ({
   }, [activeSubTab]);
 
   const [grnRefreshKey, setGrnRefreshKey] = useState(0);
+  const [requestedGrnCategory, setRequestedGrnCategory] = useState<{
+    category: 'raw' | 'packaging' | 'reverted';
+    nonce: number;
+  } | null>(null);
 
   const loadData = async (forceStatsRefresh = false) => {
     setIsLoadingGrn(true);
@@ -224,13 +229,13 @@ export const WarehouseModule: React.FC<WarehouseModuleProps> = ({
         </div>
 
         {/* Quick KPI Cards - Real-Time QC Pipeline */}
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 mt-6 pt-6 border-t border-slate-100">
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 mt-6 pt-6 border-t border-slate-100">
           <div className="p-3.5 rounded-2xl bg-slate-50/80 border border-slate-200/70">
             <div className="flex items-center justify-between text-[11px] font-bold text-slate-500">
               <span>Total Kedatangan</span>
               <Truck className="w-3.5 h-3.5 text-slate-400" />
             </div>
-            <div className="text-xl font-black text-slate-900 mt-1">
+            <div className="text-xl font-black text-slate-900 mt-1 tabular-nums">
               {stats.totalIncoming} <span className="text-xs font-semibold text-slate-400">Penerimaan</span>
             </div>
           </div>
@@ -240,7 +245,7 @@ export const WarehouseModule: React.FC<WarehouseModuleProps> = ({
               <span>Karantina (Baru)</span>
               <Clock className="w-3.5 h-3.5 text-amber-600" />
             </div>
-            <div className="text-xl font-black text-amber-900 mt-1">
+            <div className="text-xl font-black text-amber-900 mt-1 tabular-nums">
               {stats.inQuarantine} <span className="text-xs font-semibold text-amber-600">Menunggu QC</span>
             </div>
           </div>
@@ -250,7 +255,7 @@ export const WarehouseModule: React.FC<WarehouseModuleProps> = ({
               <span>Sedang Uji Lab</span>
               <FlaskConical className="w-3.5 h-3.5 text-blue-600" />
             </div>
-            <div className="text-xl font-black text-blue-900 mt-1">
+            <div className="text-xl font-black text-blue-900 mt-1 tabular-nums">
               {stats.underTesting || 0} <span className="text-xs font-semibold text-blue-600">Analisa Staf</span>
             </div>
           </div>
@@ -260,7 +265,7 @@ export const WarehouseModule: React.FC<WarehouseModuleProps> = ({
               <span>Menunggu Otorisasi</span>
               <ShieldCheck className="w-3.5 h-3.5 text-purple-600" />
             </div>
-            <div className="text-xl font-black text-purple-900 mt-1">
+            <div className="text-xl font-black text-purple-900 mt-1 tabular-nums">
               {stats.awaitingAuth || 0} <span className="text-xs font-semibold text-purple-600">Review QM</span>
             </div>
           </div>
@@ -270,10 +275,29 @@ export const WarehouseModule: React.FC<WarehouseModuleProps> = ({
               <span>Lolos QC (Rilis)</span>
               <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
             </div>
-            <div className="text-xl font-black text-emerald-900 mt-1">
+            <div className="text-xl font-black text-emerald-900 mt-1 tabular-nums">
               {stats.passedQC} <span className="text-xs font-semibold text-emerald-600">Siap Pakai</span>
             </div>
           </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              handleTabChange('inbound');
+              setRequestedGrnCategory({ category: 'reverted', nonce: Date.now() });
+            }}
+            className="p-3.5 rounded-2xl bg-orange-50/80 hover:bg-orange-100/80 border border-orange-200/90 text-left transition-colors cursor-pointer"
+            title="Buka tab khusus Dikembalikan QC"
+          >
+            <div className="flex items-center justify-between text-[11px] font-bold text-orange-800">
+              <span>Dikembalikan QC</span>
+              <RotateCcw className="w-3.5 h-3.5 text-orange-600" />
+            </div>
+            <div className="text-xl font-black text-orange-900 mt-1 tabular-nums">
+              {stats.revertedToWarehouse ?? 0}{' '}
+              <span className="text-xs font-semibold text-orange-700">Perlu Koreksi</span>
+            </div>
+          </button>
         </div>
       </div>
 
@@ -282,6 +306,8 @@ export const WarehouseModule: React.FC<WarehouseModuleProps> = ({
         <GrnTable
           records={grnRecords}
           refreshKey={grnRefreshKey}
+          requestedCategory={requestedGrnCategory?.category}
+          categorySelectSignal={requestedGrnCategory?.nonce}
           onDeleteRecord={handleDeleteGrn}
           onUpdateRecord={handleUpdateGrn}
           onPrintLabel={(rec) => setQuarantineRecordToPrint(rec)}

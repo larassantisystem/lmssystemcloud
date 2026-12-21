@@ -71,6 +71,7 @@ export interface GrnStats {
   awaitingAuth: number;
   passedQC: number;
   rejectedQC: number;
+  revertedToWarehouse?: number;
   rawMaterialsCount: number;
   packagingCount: number;
 }

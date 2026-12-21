@@ -1018,7 +1018,7 @@ async function executeD1Query(
   return queryResult;
 }
 
-const SCHEMA_SYNC_VERSION = '2026_12_15_opt3';
+const SCHEMA_SYNC_VERSION = '2026_12_16_opt4';
 
 async function autoMigrateDatabase() {
   try {
@@ -1199,6 +1199,8 @@ async function autoMigrateDatabase() {
     `CREATE INDEX IF NOT EXISTS idx_packaging_type_code ON packaging_materials(type, code);`,
     `CREATE INDEX IF NOT EXISTS idx_grn_created_at ON warehouse_grn(created_at DESC);`,
     `CREATE INDEX IF NOT EXISTS idx_grn_type_status_created ON warehouse_grn(material_type, qc_status, created_at DESC);`,
+    `CREATE INDEX IF NOT EXISTS idx_grn_qc_status ON warehouse_grn(qc_status, created_at DESC);`,
+    `CREATE INDEX IF NOT EXISTS idx_grn_number ON warehouse_grn(grn_number);`,
     `CREATE TABLE IF NOT EXISTS table_row_counts (
       table_name TEXT PRIMARY KEY,
       total_rows INTEGER NOT NULL DEFAULT 0,
@@ -2913,6 +2915,9 @@ app.get('/api/notifications/summary', async (_req: Request, res: Response) => {
       executeD1Query(
         `SELECT
            SUM(CASE WHEN qc_status = 'QUARANTINE' THEN 1 ELSE 0 END) as quarantineCount,
+           SUM(CASE WHEN qc_status = 'QUALITY_CONTROL_PROCESS' THEN 1 ELSE 0 END) as underTestingCount,
+           SUM(CASE WHEN qc_status = 'AWAITING_QM_AUTHORIZATION' THEN 1 ELSE 0 END) as awaitingAuthCount,
+           SUM(CASE WHEN qc_status IN ('REVERTED_TO_WAREHOUSE', 'DIKEMBALIKAN KE GUDANG') THEN 1 ELSE 0 END) as revertedCount,
            SUM(CASE WHEN qc_status = 'REJECTED' THEN 1 ELSE 0 END) as rejectedCount,
            SUM(CASE WHEN qc_status IN ('RELEASED', 'PASSED', 'RELEASE_DEVIATION', 'PASSED_WITH_DEVIATION') THEN 1 ELSE 0 END) as releasedCount
          FROM warehouse_grn
@@ -2959,6 +2964,9 @@ app.get('/api/notifications/summary', async (_req: Request, res: Response) => {
       activeQcReports: activeQcRes.results || [],
       grnCounts: {
         quarantine: Number(grnAgg.quarantineCount || 0),
+        underTesting: Number(grnAgg.underTestingCount || 0),
+        awaitingAuth: Number(grnAgg.awaitingAuthCount || 0),
+        reverted: Number(grnAgg.revertedCount || 0),
         rejected: Number(grnAgg.rejectedCount || 0),
         released: Number(grnAgg.releasedCount || 0),
         shelvingNeeded: Number(shelveRes.results?.[0]?.count || 0),
@@ -3065,14 +3073,178 @@ app.post('/api/materials/qc-specs', async (req: Request, res: Response) => {
   }
 });
 
-// WAREHOUSE GRN AGGREGATE STATS (Zero row payload, single SQL GROUP BY)
+let lastRevertReconcileAt = 0;
+let cachedUnmatchedReverted: any[] = [];
+let hasRunNotesPayloadHeal = false;
+const REVERT_RECONCILE_TTL_MS = 60000;
+
+async function reconcileRevertedQcToGrn(force = false): Promise<any[]> {
+  if (!force && lastRevertReconcileAt > 0 && Date.now() - lastRevertReconcileAt < REVERT_RECONCILE_TTL_MS) {
+    return cachedUnmatchedReverted;
+  }
+
+  try {
+    // Uses idx_qc_reports_status_created — reads only rows with status = REVERTED_TO_WAREHOUSE
+    const { results: qcRevertedRows } = await executeD1Query(
+      `SELECT id, grn_id, grn_number, lot_internal_number, material_code, material_name, material_type,
+              batch_number, quantity_received, unit, container_count, container_type, manufacturer, distributor,
+              received_date, expiry_date, retest_date, storage_conditions, revert_reason, reverted_by, reverted_at,
+              sampled_containers, sampled_by, sampling_date_time, actual_sample_size, actual_sample_unit, created_at
+       FROM qc_inspection_reports
+       WHERE status IN ('REVERTED_TO_WAREHOUSE', 'reverted_to_warehouse')`,
+      []
+    );
+
+    if (!hasRunNotesPayloadHeal || force) {
+      hasRunNotesPayloadHeal = true;
+      await executeD1Query(
+        `UPDATE warehouse_grn
+         SET qc_status = 'REVERTED_TO_WAREHOUSE', updated_at = datetime('now')
+         WHERE qc_status != 'REVERTED_TO_WAREHOUSE'
+           AND notes LIKE '%"status":"REVERTED_TO_WAREHOUSE"%'`,
+        []
+      ).catch(() => {});
+    }
+
+    const reps = qcRevertedRows || [];
+    if (reps.length === 0) {
+      cachedUnmatchedReverted = [];
+      lastRevertReconcileAt = Date.now();
+      return [];
+    }
+
+    // Batch-collect all candidate identifiers to resolve against warehouse_grn in 1 query (avoids N+1 scans)
+    const idCandidates = new Set<string>();
+    const grnCandidates = new Set<string>();
+    const lotCandidates = new Set<string>();
+
+    for (const rep of reps) {
+      const repId = String(rep.id || '').trim();
+      const cleanId = repId.startsWith('qc-rep-') ? repId.replace(/^qc-rep-/, '') : repId;
+      const grnId = String(rep.grn_id || '').trim();
+      const grnNum = String(rep.grn_number || '').trim();
+      const lotNo = String(rep.lot_internal_number || '').trim();
+      if (repId) idCandidates.add(repId);
+      if (cleanId) idCandidates.add(cleanId);
+      if (grnId) idCandidates.add(grnId);
+      if (grnNum) grnCandidates.add(grnNum);
+      if (lotNo) lotCandidates.add(lotNo);
+    }
+
+    const whereParts: string[] = [];
+    const bindParams: any[] = [];
+    if (idCandidates.size > 0) {
+      const arr = Array.from(idCandidates);
+      whereParts.push(`id IN (${arr.map(() => '?').join(',')})`);
+      bindParams.push(...arr);
+    }
+    if (grnCandidates.size > 0) {
+      const arr = Array.from(grnCandidates);
+      whereParts.push(`grn_number IN (${arr.map(() => '?').join(',')})`);
+      bindParams.push(...arr);
+    }
+    if (lotCandidates.size > 0) {
+      const arr = Array.from(lotCandidates);
+      whereParts.push(`internal_lot_number IN (${arr.map(() => '?').join(',')})`);
+      bindParams.push(...arr);
+    }
+
+    let matchedList: any[] = [];
+    if (whereParts.length > 0) {
+      const { results: grnRows } = await executeD1Query(
+        `SELECT id, grn_number, internal_lot_number, qc_status
+         FROM warehouse_grn
+         WHERE ${whereParts.join(' OR ')}`,
+        bindParams
+      );
+      matchedList = grnRows || [];
+    }
+
+    const unmatched: any[] = [];
+    for (const rep of reps) {
+      const repId = String(rep.id || '');
+      const cleanId = repId.startsWith('qc-rep-') ? repId.replace(/^qc-rep-/, '') : repId;
+      const grnId = String(rep.grn_id || cleanId || '');
+      const grnNumber = String(rep.grn_number || '');
+      const lotNo = String(rep.lot_internal_number || '');
+
+      const matchedGrn = matchedList.find(
+        (g) =>
+          (grnId && g.id === grnId) ||
+          (cleanId && g.id === cleanId) ||
+          (repId && g.id === repId) ||
+          (grnNumber && g.grn_number === grnNumber) ||
+          (lotNo && g.internal_lot_number === lotNo)
+      );
+
+      if (!matchedGrn) {
+        unmatched.push({
+          id: rep.grn_id || rep.id,
+          grn_number: rep.grn_number || rep.lot_internal_number || rep.id,
+          material_type: rep.material_type || 'raw',
+          material_code: rep.material_code || '',
+          material_name: rep.material_name || '',
+          manufacturer: rep.manufacturer || '-',
+          distributor: rep.distributor || '-',
+          delivery_note_number: '-',
+          purchase_order_number: '-',
+          supplier_batch_number: rep.batch_number || '-',
+          batch_number: rep.batch_number || '-',
+          internal_lot_number: rep.lot_internal_number || null,
+          received_date: rep.received_date || '',
+          expiration_date: rep.expiry_date || null,
+          quantity_received: Number(rep.quantity_received || 0),
+          unit: rep.unit || 'kg',
+          container_count: Number(rep.container_count || 1),
+          container_type: rep.container_type || 'Drum / Zak',
+          qc_status: 'REVERTED_TO_WAREHOUSE',
+          qc_report_status: 'REVERTED_TO_WAREHOUSE',
+          revert_reason: rep.revert_reason || null,
+          reverted_by: rep.reverted_by || null,
+          reverted_at: rep.reverted_at || null,
+          notes: '',
+          created_at: rep.created_at || rep.reverted_at || new Date().toISOString(),
+        });
+      } else {
+        const grnStatus = String(matchedGrn.qc_status || '').toUpperCase();
+        if (grnStatus !== 'REVERTED_TO_WAREHOUSE' && grnStatus !== 'DIKEMBALIKAN KE GUDANG') {
+          await executeD1Query(
+            `UPDATE warehouse_grn
+             SET qc_status = 'REVERTED_TO_WAREHOUSE',
+                 revert_reason = COALESCE(NULLIF(revert_reason, ''), ?),
+                 reverted_by = COALESCE(NULLIF(reverted_by, ''), ?),
+                 reverted_at = COALESCE(NULLIF(reverted_at, ''), ?),
+                 updated_at = datetime('now')
+             WHERE id = ?`,
+            [rep.revert_reason || null, rep.reverted_by || null, rep.reverted_at || null, matchedGrn.id]
+          ).catch(() => {});
+        }
+      }
+    }
+
+    cachedUnmatchedReverted = unmatched;
+    lastRevertReconcileAt = Date.now();
+    return unmatched;
+  } catch (err) {
+    console.warn('[reconcileRevertedQcToGrn] Warning:', err);
+    return cachedUnmatchedReverted;
+  }
+}
+
+const PKG_MATERIAL_TYPE_SQL =
+  "(LOWER(TRIM(COALESCE(material_type, ''))) IN ('packaging', 'pm', 'bk', 'bahan kemas', 'packaging_material') OR LOWER(COALESCE(material_type, '')) LIKE '%kemas%' OR LOWER(COALESCE(material_type, '')) LIKE '%pack%')";
+
+// WAREHOUSE GRN AGGREGATE STATS (Zero row payload, single SQL GROUP BY + cached QC revert sync)
 app.get('/api/grn/stats', async (_req: Request, res: Response) => {
   try {
+    const unmatchedReverted = await reconcileRevertedQcToGrn(false);
+
     const { results } = await executeD1Query(
       `SELECT material_type, qc_status, COUNT(*) as cnt
        FROM warehouse_grn
        WHERE grn_number != 'SYSTEM-STOCK-LEDGER'
-       GROUP BY material_type, qc_status`
+       GROUP BY material_type, qc_status`,
+      []
     );
 
     const RELEASED_STATUSES = new Set(['PASSED', 'RELEASED', 'PASSED_WITH_DEVIATION', 'RELEASE_DEVIATION']);
@@ -3082,6 +3254,7 @@ app.get('/api/grn/stats', async (_req: Request, res: Response) => {
     let awaitingAuth = 0;
     let passedQC = 0;
     let rejected = 0;
+    let revertedToWarehouse = 0;
     let rawCount = 0;
     let packagingCount = 0;
     let rawUnreleased = 0;
@@ -3092,8 +3265,15 @@ app.get('/api/grn/stats', async (_req: Request, res: Response) => {
     for (const row of results || []) {
       const cnt = Number(row.cnt || 0);
       const normType = String(row.material_type || '').toLowerCase().trim();
-      const isPkg = normType === 'packaging' || normType === 'pm' || normType === 'bk' || normType.includes('kemas');
-      const status = String(row.qc_status || '').trim();
+      const isPkg =
+        normType === 'packaging' ||
+        normType === 'pm' ||
+        normType === 'bk' ||
+        normType === 'bahan kemas' ||
+        normType === 'packaging_material' ||
+        normType.includes('kemas') ||
+        normType.includes('pack');
+      const status = String(row.qc_status || '').trim().toUpperCase();
 
       totalIncoming += cnt;
       if (isPkg) packagingCount += cnt;
@@ -3103,6 +3283,7 @@ app.get('/api/grn/stats', async (_req: Request, res: Response) => {
       else if (status === 'QUALITY_CONTROL_PROCESS') underTesting += cnt;
       else if (status === 'AWAITING_QM_AUTHORIZATION') awaitingAuth += cnt;
       else if (status === 'REJECTED') rejected += cnt;
+      else if (status === 'REVERTED_TO_WAREHOUSE' || status === 'DIKEMBALIKAN KE GUDANG') revertedToWarehouse += cnt;
 
       const isReleased = RELEASED_STATUSES.has(status);
       if (isReleased) {
@@ -3115,6 +3296,10 @@ app.get('/api/grn/stats', async (_req: Request, res: Response) => {
       }
     }
 
+    if (unmatchedReverted.length > 0) {
+      revertedToWarehouse += unmatchedReverted.length;
+    }
+
     res.json({
       success: true,
       stats: {
@@ -3124,10 +3309,15 @@ app.get('/api/grn/stats', async (_req: Request, res: Response) => {
         awaitingAuth,
         passedQC,
         rejected,
+        rejectedQC: rejected,
+        revertedToWarehouse,
+        rawMaterialsCount: rawCount,
+        packagingCount,
       },
       counts: {
         rawCount,
         packagingCount,
+        revertedCount: revertedToWarehouse,
         raw: { unreleasedCount: rawUnreleased, releasedCount: rawReleased },
         packaging: { unreleasedCount: packagingUnreleased, releasedCount: packagingReleased },
       },
@@ -3151,20 +3341,29 @@ app.get('/api/grn', async (req: Request, res: Response) => {
       return res.json({ data: results[0] });
     }
 
+    const unmatchedReverted =
+      status === 'REVERTED_TO_WAREHOUSE' || releaseGroup === 'unreleased' || status === 'ALL' || !status
+        ? await reconcileRevertedQcToGrn(false)
+        : [];
+
     const p = parseInt(page as string, 10);
     const ps = parseInt(pageSize as string, 10);
     const where: string[] = ["grn_number != 'SYSTEM-STOCK-LEDGER'"];
     const params: any[] = [];
 
     if (materialType && materialType !== 'all') {
-      where.push('material_type = ?');
-      params.push(materialType);
+      const normMt = String(materialType).trim().toLowerCase();
+      if (normMt === 'packaging' || normMt === 'pm' || normMt === 'bk' || normMt.includes('kemas') || normMt.includes('pack')) {
+        where.push(PKG_MATERIAL_TYPE_SQL);
+      } else {
+        where.push(`NOT ${PKG_MATERIAL_TYPE_SQL}`);
+      }
     }
     if (status && status !== 'ALL') {
       if (status === 'PASSED' || status === 'RELEASED') {
-        where.push("qc_status IN ('PASSED', 'RELEASED', 'PASSED_WITH_DEVIATION', 'RELEASE_DEVIATION') AND qc_status != 'REVERTED_TO_WAREHOUSE' AND qc_status != 'DIKEMBALIKAN KE GUDANG'");
+        where.push("qc_status IN ('PASSED', 'RELEASED', 'PASSED_WITH_DEVIATION', 'RELEASE_DEVIATION')");
       } else if (status === 'REVERTED_TO_WAREHOUSE') {
-        where.push("(qc_status = 'REVERTED_TO_WAREHOUSE' OR qc_status = 'DIKEMBALIKAN KE GUDANG')");
+        where.push("qc_status IN ('REVERTED_TO_WAREHOUSE', 'DIKEMBALIKAN KE GUDANG')");
       } else if (status === 'QUARANTINE') {
         where.push("qc_status = 'QUARANTINE'");
       } else {
@@ -3173,9 +3372,9 @@ app.get('/api/grn', async (req: Request, res: Response) => {
       }
     } else if (releaseGroup && releaseGroup !== 'all') {
       if (releaseGroup === 'unreleased') {
-        where.push("(qc_status NOT IN ('PASSED', 'RELEASED', 'PASSED_WITH_DEVIATION', 'RELEASE_DEVIATION') OR qc_status = 'REVERTED_TO_WAREHOUSE' OR qc_status = 'DIKEMBALIKAN KE GUDANG')");
+        where.push("qc_status NOT IN ('PASSED', 'RELEASED', 'PASSED_WITH_DEVIATION', 'RELEASE_DEVIATION')");
       } else if (releaseGroup === 'released') {
-        where.push("qc_status IN ('PASSED', 'RELEASED', 'PASSED_WITH_DEVIATION', 'RELEASE_DEVIATION') AND qc_status != 'REVERTED_TO_WAREHOUSE' AND qc_status != 'DIKEMBALIKAN KE GUDANG'");
+        where.push("qc_status IN ('PASSED', 'RELEASED', 'PASSED_WITH_DEVIATION', 'RELEASE_DEVIATION')");
       }
     }
     if (search) {
@@ -3186,8 +3385,7 @@ app.get('/api/grn', async (req: Request, res: Response) => {
 
     const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
     const countRes = await executeD1Query(`SELECT COUNT(*) as count FROM warehouse_grn ${whereSql}`, params);
-    const totalItems = countRes.results[0]?.count || 0;
-    const totalPages = Math.ceil(totalItems / ps) || 1;
+    let totalItems = Number(countRes.results[0]?.count || 0);
     const offset = (p - 1) * ps;
     const summaryColumns = [
       'id',
@@ -3224,8 +3422,40 @@ app.get('/api/grn', async (req: Request, res: Response) => {
       [...params, ps, offset]
     );
 
+    let records = dataRes.results || [];
+
+    // Include any standalone REVERTED_TO_WAREHOUSE reports from qc_inspection_reports that lack a warehouse_grn row
+    if (status === 'REVERTED_TO_WAREHOUSE' && unmatchedReverted.length > 0) {
+      const sQuery = search ? String(search).trim().toLowerCase() : '';
+      const filteredUnmatched = unmatchedReverted.filter((u) => {
+        if (materialType && materialType !== 'all') {
+          const mt = String(u.material_type || '').toLowerCase();
+          const uIsPkg = mt === 'packaging' || mt === 'pm' || mt === 'bk' || mt.includes('kemas') || mt.includes('pack');
+          const reqIsPkg = String(materialType).toLowerCase() === 'packaging';
+          if (reqIsPkg !== uIsPkg) return false;
+        }
+        if (sQuery) {
+          return (
+            String(u.grn_number || '').toLowerCase().includes(sQuery) ||
+            String(u.material_code || '').toLowerCase().includes(sQuery) ||
+            String(u.material_name || '').toLowerCase().includes(sQuery) ||
+            String(u.batch_number || '').toLowerCase().includes(sQuery)
+          );
+        }
+        return true;
+      });
+      totalItems += filteredUnmatched.length;
+      if (records.length < ps) {
+        const remainingSlots = ps - records.length;
+        const extraOffset = Math.max(0, offset - (totalItems - filteredUnmatched.length));
+        records = [...records, ...filteredUnmatched.slice(extraOffset, extraOffset + remainingSlots)];
+      }
+    }
+
+    const totalPages = Math.ceil(totalItems / ps) || 1;
+
     res.json({
-      records: dataRes.results,
+      records,
       totalItems,
       totalPages,
       page: p,
@@ -3350,6 +3580,7 @@ app.patch('/api/grn', async (req: Request, res: Response) => {
       `UPDATE warehouse_grn SET ${updates.join(', ')} WHERE id = ? OR grn_number = ?`,
       params
     );
+    lastRevertReconcileAt = 0;
     res.json({ success: true, id: targetId });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -3362,6 +3593,7 @@ app.delete(['/api/grn', '/api/grn/:id'], async (req: Request, res: Response) => 
     if (!targetId) return res.status(400).json({ error: 'Missing GRN identifier for deletion' });
 
     await executeD1Query('DELETE FROM warehouse_grn WHERE id = ? OR grn_number = ?', [targetId, targetId]);
+    lastRevertReconcileAt = 0;
     res.json({ success: true, message: `GRN ${targetId} successfully removed.` });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -3478,7 +3710,86 @@ app.post('/api/qc', async (req: Request, res: Response) => {
       b.qmDeviationNumber || b.qm_deviation_number || null, qmSigJson,
       aiJson, sanitizedRevertReason, b.revertedBy || b.reverted_by || null, b.revertedAt || b.reverted_at || null
     ]);
+    lastRevertReconcileAt = 0;
     res.status(201).json({ success: true, id: newId });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Sync QC report status and metadata from Warehouse edits (e.g., REVERTED_TO_WAREHOUSE -> QUARANTINE)
+app.patch('/api/qc/status', async (req: Request, res: Response) => {
+  try {
+    const b = req.body || {};
+    const targetId = String(b.id || b.grnId || '');
+    const prefixedId = targetId && !targetId.startsWith('qc-rep-') ? `qc-rep-${targetId}` : targetId;
+    const grnNumber = String(b.grnNumber || b.grn_number || '');
+    const status = String(b.status || '').trim();
+    if (!status || (!targetId && !grnNumber)) {
+      return res.status(400).json({ error: 'Missing QC status or identifier' });
+    }
+
+    const updates: string[] = ['status = ?', "updated_at = datetime('now')"];
+    const params: any[] = [status];
+
+    if (b.batchNumber !== undefined) {
+      updates.push('batch_number = ?');
+      params.push(b.batchNumber);
+    }
+    if (b.manufacturer !== undefined) {
+      updates.push('manufacturer = ?');
+      params.push(b.manufacturer);
+    }
+    if (b.distributor !== undefined) {
+      updates.push('distributor = ?');
+      params.push(b.distributor);
+    }
+    if (b.quantityReceived !== undefined) {
+      updates.push('quantity_received = ?');
+      params.push(Number(b.quantityReceived));
+    }
+    if (b.unit !== undefined) {
+      updates.push('unit = ?');
+      params.push(b.unit);
+    }
+    if (b.containerCount !== undefined) {
+      updates.push('container_count = ?');
+      params.push(Number(b.containerCount));
+    }
+    if (b.containerType !== undefined) {
+      updates.push('container_type = ?');
+      params.push(b.containerType);
+    }
+    if (b.expiryDate !== undefined) {
+      updates.push('expiry_date = ?');
+      params.push(b.expiryDate);
+    }
+
+    params.push(targetId, prefixedId, targetId, grnNumber);
+    await executeD1Query(
+      `UPDATE qc_inspection_reports
+       SET ${updates.join(', ')}
+       WHERE id = ? OR id = ? OR grn_id = ? OR (grn_number != '' AND grn_number = ?)`,
+      params
+    );
+    lastRevertReconcileAt = 0;
+    res.json({ success: true });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete(['/api/qc', '/api/qc/:id'], async (req: Request, res: Response) => {
+  try {
+    const targetId = String(req.params.id || req.query.id || req.body?.id || '');
+    if (!targetId) return res.status(400).json({ error: 'Missing QC report identifier' });
+    const prefixedId = targetId.startsWith('qc-rep-') ? targetId : `qc-rep-${targetId}`;
+    await executeD1Query(
+      'DELETE FROM qc_inspection_reports WHERE id = ? OR id = ? OR grn_id = ? OR grn_number = ?',
+      [targetId, prefixedId, targetId, targetId]
+    );
+    lastRevertReconcileAt = 0;
+    res.json({ success: true, deleted: targetId });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }

@@ -187,7 +187,7 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({
       if (typeof document !== 'undefined' && !document.hidden) {
         refreshNotificationCounts();
       }
-    }, 120000); // 2 menit untuk penghematan egress & query log
+    }, 600000); // 10 menit untuk penghematan maksimal D1 row reads
 
     const handleVisibilityChange = () => {
       if (typeof document !== 'undefined' && !document.hidden) {
@@ -195,7 +195,7 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({
       }
     };
 
-    const handleQueueUpdated = () => {
+    const handleDataMutated = () => {
       departmentNotificationService.invalidateCache();
       void refreshNotificationCounts();
     };
@@ -204,7 +204,11 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({
       document.addEventListener('visibilitychange', handleVisibilityChange);
     }
     if (typeof window !== 'undefined') {
-      window.addEventListener('drive-archive-queue-updated', handleQueueUpdated);
+      window.addEventListener('drive-archive-queue-updated', handleDataMutated);
+      window.addEventListener('qc_reports_updated', handleDataMutated);
+      window.addEventListener('warehouse_grn_updated', handleDataMutated);
+      window.addEventListener('capa_actions_updated', handleDataMutated);
+      window.addEventListener('deviations_updated', handleDataMutated);
     }
 
     return () => {
@@ -213,7 +217,11 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({
         document.removeEventListener('visibilitychange', handleVisibilityChange);
       }
       if (typeof window !== 'undefined') {
-        window.removeEventListener('drive-archive-queue-updated', handleQueueUpdated);
+        window.removeEventListener('drive-archive-queue-updated', handleDataMutated);
+        window.removeEventListener('qc_reports_updated', handleDataMutated);
+        window.removeEventListener('warehouse_grn_updated', handleDataMutated);
+        window.removeEventListener('capa_actions_updated', handleDataMutated);
+        window.removeEventListener('deviations_updated', handleDataMutated);
       }
     };
   }, [user]);

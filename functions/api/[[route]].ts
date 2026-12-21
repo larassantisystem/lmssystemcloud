@@ -125,20 +125,27 @@ export const onRequest = async (context: EventContext) => {
         let whereClauses: string[] = ["grn_number != 'SYSTEM-STOCK-LEDGER'"];
         let bindParams: any[] = [];
 
+        const PKG_TYPE_SQL =
+          "(LOWER(TRIM(COALESCE(material_type, ''))) IN ('packaging', 'pm', 'bk', 'bahan kemas', 'packaging_material') OR LOWER(COALESCE(material_type, '')) LIKE '%kemas%' OR LOWER(COALESCE(material_type, '')) LIKE '%pack%')";
+
         if (materialType && materialType !== 'all') {
-          whereClauses.push('material_type = ?');
-          bindParams.push(materialType);
+          const normMt = String(materialType).trim().toLowerCase();
+          if (normMt === 'packaging' || normMt === 'pm' || normMt === 'bk' || normMt.includes('kemas') || normMt.includes('pack')) {
+            whereClauses.push(PKG_TYPE_SQL);
+          } else {
+            whereClauses.push(`NOT ${PKG_TYPE_SQL}`);
+          }
         }
 
         if (status && status !== 'ALL') {
           if (status === 'PASSED' || status === 'RELEASED') {
-            whereClauses.push("qc_status IN ('PASSED', 'RELEASED', 'PASSED_WITH_DEVIATION')");
+            whereClauses.push("UPPER(COALESCE(qc_status, '')) IN ('PASSED', 'RELEASED', 'PASSED_WITH_DEVIATION', 'RELEASE_DEVIATION')");
           } else if (status === 'REVERTED_TO_WAREHOUSE') {
-            whereClauses.push("(qc_status = 'REVERTED_TO_WAREHOUSE' OR notes LIKE '%REVERTED_TO_WAREHOUSE%')");
+            whereClauses.push("(UPPER(COALESCE(qc_status, '')) IN ('REVERTED_TO_WAREHOUSE', 'DIKEMBALIKAN KE GUDANG') OR notes LIKE '%REVERTED_TO_WAREHOUSE%')");
           } else if (status === 'QUARANTINE') {
-            whereClauses.push("qc_status = 'QUARANTINE' AND notes NOT LIKE '%REVERTED_TO_WAREHOUSE%'");
+            whereClauses.push("UPPER(COALESCE(qc_status, '')) = 'QUARANTINE' AND COALESCE(notes, '') NOT LIKE '%REVERTED_TO_WAREHOUSE%'");
           } else {
-            whereClauses.push('qc_status = ?');
+            whereClauses.push('UPPER(COALESCE(qc_status, \'\')) = UPPER(?)');
             bindParams.push(status);
           }
         }

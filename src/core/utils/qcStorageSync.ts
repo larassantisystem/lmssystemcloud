@@ -197,14 +197,20 @@ export async function syncQcReportToSupabase(
     const { userNotes } = unpackGrnNotes(currentNotes);
     const packedNotes = packGrnNotes(userNotes, report);
 
-    // Map application QC status to valid database qc_status enum values (QUARANTINE, RELEASED, REJECTED)
+    // Map application QC status to database qc_status while preserving REVERTED_TO_WAREHOUSE
     const mapDbQcStatus = (appStatus: string): string => {
       const upper = (appStatus || '').toUpperCase();
+      if (upper === 'PASSED_WITH_DEVIATION' || upper === 'RELEASE_DEVIATION') {
+        return 'PASSED_WITH_DEVIATION';
+      }
       if (upper === 'RELEASED' || upper === 'RELEASE' || upper === 'PASSED' || upper === 'APPROVED') {
         return 'RELEASED';
       }
       if (upper === 'REJECTED' || upper === 'REJECT' || upper === 'FAILED' || upper === 'REJECTED_BY_QM') {
         return 'REJECTED';
+      }
+      if (upper === 'REVERTED_TO_WAREHOUSE' || upper === 'DIKEMBALIKAN KE GUDANG') {
+        return 'REVERTED_TO_WAREHOUSE';
       }
       return 'QUARANTINE';
     };
@@ -215,6 +221,16 @@ export async function syncQcReportToSupabase(
       notes: packedNotes,
       updated_at: new Date().toISOString(),
     };
+
+    if (report.revertReason) {
+      updatePayload.revert_reason = sanitizeRevertReason(report.revertReason) || null;
+    }
+    if (report.revertedBy) {
+      updatePayload.reverted_by = report.revertedBy;
+    }
+    if (report.revertedAt) {
+      updatePayload.reverted_at = report.revertedAt;
+    }
 
     if (report.actualSampleSize !== undefined && report.actualSampleSize !== null) {
       updatePayload.actual_sample_size = Number(report.actualSampleSize);
@@ -250,11 +266,14 @@ export async function syncQcReportToSupabase(
 
     let { error: updateErr } = await runUpdate(updatePayload);
 
-    // If there is any column mismatch error, fallback to the minimal guaranteed fields
-    if (updateErr && (updateErr.code === 'PGRST204' || updateErr.code === '42703')) {
-      console.warn('[syncQcReportToSupabase] Retrying with minimal core fields due to schema mismatch:', updateErr.message);
+    // If there is any column or enum constraint mismatch error, fallback to minimal core fields
+    if (updateErr && (updateErr.code === 'PGRST204' || updateErr.code === '42703' || updateErr.code === '23514')) {
+      console.warn('[syncQcReportToSupabase] Retrying with minimal core fields due to schema/constraint mismatch:', updateErr.message);
+      const fallbackStatus = updateErr.code === '23514' && updatePayload.qc_status === 'REVERTED_TO_WAREHOUSE'
+        ? 'QUARANTINE'
+        : updatePayload.qc_status;
       const fallbackPayload: Record<string, any> = {
-        qc_status: mapDbQcStatus(report.status),
+        qc_status: fallbackStatus,
         notes: packedNotes,
         updated_at: new Date().toISOString(),
       };
