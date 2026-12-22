@@ -50,6 +50,7 @@ import { IpcStatusLabelModal } from './IpcStatusLabelModal';
 import { DeviationModule } from './deviations/DeviationModule';
 import { CapaControlModule, CapaFocusTarget } from './capa/CapaControlModule';
 import { ComplaintModule } from './complaints/ComplaintModule';
+import { RetainedSampleModule } from '../../retained/components/RetainedSampleModule';
 import { ipcBulkService, IpcAuditResult } from '../services/ipcBulkService';
 import { warehouseService } from '../../warehouse/warehouseService';
 import { GrnDetailModal } from '../../warehouse/components/GrnDetailModal';
@@ -69,7 +70,6 @@ import {
   IpcBulkTest,
   IpcFinishedTest,
   IpcReworkTest,
-  RetainedSample,
   StabilityStudy,
   SopDocument,
   CapaRecord,
@@ -77,7 +77,6 @@ import {
   initialIpcBulkTests,
   initialIpcFinishedTests,
   initialIpcReworkTests,
-  initialRetainedSamples,
   initialStabilityStudies,
   initialSopDocuments,
   initialCapaRecords,
@@ -104,7 +103,7 @@ export const QualityModule: React.FC<QualityModuleProps> = ({
   const [currentTab, setCurrentTab] = useState<
     'queue' | 'testing' | 'approval' | 'archive' | 
     'ipc-bulk' | 'ipc-finished' | 'ipc-rework' | 
-    'retained' | 'stability' | 
+    'retained-finished' | 'retained-raw' | 'retained' | 'stability' | 
     'sop' | 'capa' | 'complaints' | 'deviations'
   >((subTab as any) || 'queue');
   
@@ -135,7 +134,6 @@ export const QualityModule: React.FC<QualityModuleProps> = ({
   const [batchSyncState, setBatchSyncState] = useState<BatchArchiveSyncState | null>(null);
   const [ipcFinishedTests, setIpcFinishedTests] = useState<IpcFinishedTest[]>(initialIpcFinishedTests);
   const [ipcReworkTests, setIpcReworkTests] = useState<IpcReworkTest[]>(initialIpcReworkTests);
-  const [retainedSamples, setRetainedSamples] = useState<RetainedSample[]>(initialRetainedSamples);
   const [stabilityStudies, setStabilityStudies] = useState<StabilityStudy[]>(initialStabilityStudies);
   const [sopDocuments, setSopDocuments] = useState<SopDocument[]>(initialSopDocuments);
   const [capaRecords, setCapaRecords] = useState<CapaRecord[]>(initialCapaRecords);
@@ -161,11 +159,6 @@ export const QualityModule: React.FC<QualityModuleProps> = ({
   const [showReworkForm, setShowReworkForm] = useState(false);
   const [newRework, setNewRework] = useState<Partial<IpcReworkTest>>({
     originalBatchNo: '', productName: '', reworkReason: '', pHTest: 6.0, viscosityTest: 4000, microbiology: 'PENDING', status: 'TESTING', authorizedBy: 'Diana Putri (QM)'
-  });
-
-  const [showRetainedForm, setShowRetainedForm] = useState(false);
-  const [newRetained, setNewRetained] = useState<Partial<RetainedSample>>({
-    batchNo: '', productName: '', type: 'Produk Jadi', expiryDate: '2029-09-03', rackNo: '', qty: '3 pcs', status: 'Simpan'
   });
 
   const [showStabilityForm, setShowStabilityForm] = useState(false);
@@ -305,6 +298,8 @@ export const QualityModule: React.FC<QualityModuleProps> = ({
       | 'ipc-bulk'
       | 'ipc-finished'
       | 'ipc-rework'
+      | 'retained-finished'
+      | 'retained-raw'
       | 'retained'
       | 'stability'
       | 'sop'
@@ -1290,8 +1285,9 @@ export const QualityModule: React.FC<QualityModuleProps> = ({
               {currentTab === 'ipc-bulk' && <><Sliders className="w-3.5 h-3.5 text-blue-600" /> 2.1 Sediaan Ruahan (Bulk)</>}
               {currentTab === 'ipc-finished' && <><Package className="w-3.5 h-3.5 text-indigo-600" /> 2.2 Produk Jadi</>}
               {currentTab === 'ipc-rework' && <><FlaskConical className="w-3.5 h-3.5 text-orange-500" /> 2.3 Rework / Reprocess</>}
-              {currentTab === 'retained' && <><Package className="w-3.5 h-3.5 text-teal-700" /> 3.1 Retained Sample</>}
-              {currentTab === 'stability' && <><CalendarDays className="w-3.5 h-3.5 text-purple-700" /> 3.2 Stability Study</>}
+              {(currentTab === 'retained-finished' || currentTab === 'retained') && <><Package className="w-3.5 h-3.5 text-purple-700" /> 3.1 Retained Produk Jadi</>}
+              {currentTab === 'retained-raw' && <><FlaskConical className="w-3.5 h-3.5 text-teal-700" /> 3.2 Retained Bahan Baku</>}
+              {currentTab === 'stability' && <><CalendarDays className="w-3.5 h-3.5 text-indigo-700" /> 3.3 Stability Study</>}
               {currentTab === 'sop' && <><FileText className="w-3.5 h-3.5 text-slate-700" /> 4.1 Daftar SOP Aktif</>}
               {currentTab === 'deviations' && <><ShieldAlert className="w-3.5 h-3.5 text-orange-600" /> 4.2 Pelaporan Deviasi</>}
               {currentTab === 'capa' && <><ClipboardList className="w-3.5 h-3.5 text-blue-600" /> 4.3 Kontrol CAPA</>}
@@ -1305,7 +1301,8 @@ export const QualityModule: React.FC<QualityModuleProps> = ({
               {currentTab === 'ipc-bulk' && 'Pemeriksaan kualitas sediaan setengah jadi adonan cream, gel, pasta, liquid sebelum pengemasan.'}
               {currentTab === 'ipc-finished' && 'Pengujian fisik, organoleptik, penimbangan netto, dan uji kebocoran kemasan produk jadi.'}
               {currentTab === 'ipc-rework' && 'Pengendalian pengerjaan ulang sediaan bets yang tidak sesuai parameter.'}
-              {currentTab === 'retained' && 'Penyimpanan contoh pertinggal bahan baku, bahan kemas, produk jadi untuk jaminan mutu CPKB.'}
+              {(currentTab === 'retained-finished' || currentTab === 'retained') && 'Penyimpanan sampel pertinggal produk jadi (Master Produk Jadi, kedaluwarsa bulan/tahun, retensi +1 tahun).'}
+              {currentTab === 'retained-raw' && 'Penyimpanan sampel pertinggal bahan baku dan bahan kemas beserta no. lot internal dan jadwal stabilitas.'}
               {currentTab === 'stability' && 'Monitoring stabilitas organoleptik, pH, viskositas produk jadi di climate chamber.'}
               {currentTab === 'sop' && 'Daftar dokumen standar prosedur operasional pengujian aktif laboratorium QC.'}
               {currentTab === 'deviations' && 'Form pelaporan penyimpangan mutu lintas departemen, kajian dampak, dan analisis root cause.'}
@@ -1316,7 +1313,7 @@ export const QualityModule: React.FC<QualityModuleProps> = ({
 
           <div className="flex items-center gap-2 w-full sm:w-auto justify-end">
             {/* Contextual Search */}
-            {['queue', 'testing', 'approval', 'archive', 'retained', 'sop', 'complaints'].includes(currentTab) && (
+            {['queue', 'testing', 'approval', 'archive', 'sop', 'complaints'].includes(currentTab) && (
               <div className="relative w-full sm:w-auto">
                 <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
                 <input
@@ -2574,216 +2571,17 @@ export const QualityModule: React.FC<QualityModuleProps> = ({
           </div>
         )}
 
-        {/* TAB 3.1: Retained Sample */}
-        {currentTab === 'retained' && (
-          <div className="p-4 space-y-4">
-            <div className="flex items-center justify-between">
-              <div>
-                <h4 className="font-bold text-slate-800 text-sm">Gudang Contoh Pertinggal (Retained Sample)</h4>
-                <p className="text-[10px] text-slate-500">Penyimpanan contoh pertinggal bets rilis selama masa kadaluwarsa + 1 tahun sesuai CPKB.</p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowRetainedForm(!showRetainedForm)}
-                className="bg-teal-700 hover:bg-teal-800 text-white text-[11px] font-bold px-3 py-1.5 rounded-xl transition-all flex items-center gap-1.5 cursor-pointer shadow-xs"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Simpan Sampel Baru</span>
-              </button>
-            </div>
+        {/* TAB 3.1: Retained Sample Produk Jadi */}
+        {(currentTab === 'retained-finished' || currentTab === 'retained') && (
+          <div className="p-4">
+            <RetainedSampleModule scopeMode="finished_goods" />
+          </div>
+        )}
 
-            {/* Form Retained */}
-            {showRetainedForm && (
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  const added: RetainedSample = {
-                    id: `RET-${Date.now().toString().slice(-5)}`,
-                    batchNo: newRetained.batchNo || 'B260905D',
-                    productName: newRetained.productName || 'New Lotion Sample',
-                    type: newRetained.type as any,
-                    expiryDate: newRetained.expiryDate || '2029-09-03',
-                    rackNo: newRetained.rackNo || 'RAK-PJ-10',
-                    qty: newRetained.qty || '3 pcs',
-                    status: 'Simpan',
-                    receivedDate: new Date().toISOString().split('T')[0],
-                  };
-                  setRetainedSamples([added, ...retainedSamples]);
-                  setShowRetainedForm(false);
-                  setNewRetained({ batchNo: '', productName: '', type: 'Produk Jadi', expiryDate: '2029-09-03', rackNo: '', qty: '3 pcs', status: 'Simpan' });
-                }}
-                className="bg-slate-50 p-4 rounded-xl border border-slate-200 grid grid-cols-1 sm:grid-cols-3 gap-3 animate-in fade-in duration-150"
-              >
-                <div className="space-y-1">
-                  <label className="text-[10px] font-bold text-slate-600 block">No Bets / Lot</label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="Contoh: LOT-N-2609A"
-                    value={newRetained.batchNo}
-                    onChange={(e) => setNewRetained({ ...newRetained, batchNo: e.target.value })}
-                    className="w-full bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs text-slate-800 focus:ring-1 focus:ring-teal-500"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-[10px] font-bold text-slate-600 block">Nama Produk / Material</label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="Contoh: Vitamin C Active"
-                    value={newRetained.productName}
-                    onChange={(e) => setNewRetained({ ...newRetained, productName: e.target.value })}
-                    className="w-full bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs text-slate-800 focus:ring-1 focus:ring-teal-500"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-[10px] font-bold text-slate-600 block">Kategori Sampel</label>
-                  <select
-                    value={newRetained.type}
-                    onChange={(e) => setNewRetained({ ...newRetained, type: e.target.value as any })}
-                    className="w-full bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs text-slate-800 focus:ring-1 focus:ring-teal-500"
-                  >
-                    <option value="Bahan Baku">Bahan Baku (BB)</option>
-                    <option value="Bahan Kemas">Bahan Kemas (BK)</option>
-                    <option value="Produk Jadi">Produk Jadi (PJ)</option>
-                  </select>
-                </div>
-                <div className="space-y-1">
-                  <label className="text-[10px] font-bold text-slate-600 block">Lokasi Rak Penyimpanan</label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="Contoh: RAK-BB-09B"
-                    value={newRetained.rackNo}
-                    onChange={(e) => setNewRetained({ ...newRetained, rackNo: e.target.value })}
-                    className="w-full bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs text-slate-800 focus:ring-1 focus:ring-teal-500"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-[10px] font-bold text-slate-600 block">Jumlah Simpan (Qty)</label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="Contoh: 100 g atau 3 pcs"
-                    value={newRetained.qty}
-                    onChange={(e) => setNewRetained({ ...newRetained, qty: e.target.value })}
-                    className="w-full bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs text-slate-800 focus:ring-1 focus:ring-teal-500"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-[10px] font-bold text-slate-600 block">Tanggal Expired (ED)</label>
-                  <input
-                    type="date"
-                    required
-                    value={newRetained.expiryDate}
-                    onChange={(e) => setNewRetained({ ...newRetained, expiryDate: e.target.value })}
-                    className="w-full bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs text-slate-800 focus:ring-1 focus:ring-teal-500"
-                  />
-                </div>
-                <div className="sm:col-span-3 flex justify-end gap-2 pt-2">
-                  <button
-                    type="button"
-                    onClick={() => setShowRetainedForm(false)}
-                    className="border border-slate-200 text-slate-600 hover:bg-slate-100 text-xs font-bold px-3 py-1.5 rounded-lg"
-                  >
-                    Batal
-                  </button>
-                  <button
-                    type="submit"
-                    className="bg-teal-700 hover:bg-teal-800 text-white text-xs font-bold px-4 py-1.5 rounded-lg"
-                  >
-                    Arsipkan Sampel
-                  </button>
-                </div>
-              </form>
-            )}
-
-            {/* List Retained Samples */}
-            <div className="border border-slate-200 rounded-xl overflow-hidden shadow-xs">
-              <table className="w-full text-left border-collapse bg-white">
-                <thead>
-                  <tr className="bg-slate-50 border-b border-slate-200 text-[10px] font-black text-slate-500 uppercase tracking-wider">
-                    <th className="p-3">ID Arsip</th>
-                    <th className="p-3">No. Bets / Lot</th>
-                    <th className="p-3">Nama Item</th>
-                    <th className="p-3">Kategori</th>
-                    <th className="p-3">Lokasi Rak</th>
-                    <th className="p-3">Jumlah Arsip</th>
-                    <th className="p-3 text-center">Tgl Masuk</th>
-                    <th className="p-3 text-center">Exp Date</th>
-                    <th className="p-3 text-center">Status</th>
-                    <th className="p-3 text-center">Aksi</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 text-[11px] text-slate-700">
-                  {retainedSamples
-                    .filter(s => searchQuery === '' || s.productName.toLowerCase().includes(searchQuery.toLowerCase()) || s.batchNo.toLowerCase().includes(searchQuery.toLowerCase()))
-                    .map((s) => (
-                      <tr key={s.id} className="hover:bg-slate-50/50">
-                        <td className="p-3 font-bold text-slate-900">{s.id}</td>
-                        <td className="p-3"><span className="bg-teal-50 text-teal-800 px-2 py-0.5 rounded-md font-bold">{s.batchNo}</span></td>
-                        <td className="p-3 font-semibold text-slate-800">{s.productName}</td>
-                        <td className="p-3">
-                          <span
-                            className={`px-2 py-0.5 rounded-md text-[9px] font-extrabold ${
-                              s.type === 'Bahan Baku'
-                                ? 'bg-amber-100 text-amber-800'
-                                : s.type === 'Bahan Kemas'
-                                ? 'bg-purple-100 text-purple-800'
-                                : 'bg-blue-100 text-blue-800'
-                            }`}
-                          >
-                            {s.type}
-                          </span>
-                        </td>
-                        <td className="p-3 font-semibold text-slate-700"><span className="border border-slate-200 px-1.5 py-0.5 rounded-md bg-slate-50">{s.rackNo}</span></td>
-                        <td className="p-3 font-medium text-slate-600">{s.qty}</td>
-                        <td className="p-3 text-center text-slate-500">{formatDateDDMMMYYYY(s.receivedDate)}</td>
-                        <td className="p-3 text-center text-rose-600 font-semibold">{formatDateDDMMMYYYY(s.expiryDate)}</td>
-                        <td className="p-3 text-center">
-                          <span
-                            className={`px-2 py-0.5 rounded-full text-[9px] font-extrabold ${
-                              s.status === 'Simpan'
-                                ? 'bg-emerald-100 text-emerald-800'
-                                : s.status === 'Diambil untuk Re-test'
-                                ? 'bg-amber-100 text-amber-800 border border-amber-200 animate-pulse'
-                                : 'bg-slate-100 text-slate-500 line-through'
-                            }`}
-                          >
-                            {s.status}
-                          </span>
-                        </td>
-                        <td className="p-3 text-center">
-                          <div className="flex items-center justify-center gap-1.5">
-                            {s.status === 'Simpan' && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setRetainedSamples(prev => prev.map(item => item.id === s.id ? { ...item, status: 'Diambil untuk Re-test' } : item));
-                                }}
-                                className="bg-slate-100 hover:bg-amber-500 hover:text-white text-slate-700 text-[10px] font-bold px-2 py-1 rounded-md transition-all cursor-pointer"
-                              >
-                                Re-Test
-                              </button>
-                            )}
-                            {s.status !== 'Dimusnahkan' && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setRetainedSamples(prev => prev.map(item => item.id === s.id ? { ...item, status: 'Dimusnahkan' } : item));
-                                }}
-                                className="bg-slate-50 hover:bg-rose-500 hover:text-white text-rose-600 text-[10px] font-bold px-2 py-1 rounded-md transition-all cursor-pointer"
-                              >
-                                Musnahkan
-                              </button>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
-                </tbody>
-              </table>
-            </div>
+        {/* TAB 3.2: Retained Sample Bahan Baku */}
+        {currentTab === 'retained-raw' && (
+          <div className="p-4">
+            <RetainedSampleModule scopeMode="raw_material" />
           </div>
         )}
 

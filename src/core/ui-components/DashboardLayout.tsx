@@ -256,7 +256,7 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({
         setExpandedSubItems((prev) => ({ ...prev, 'quality-incoming': true }));
       } else if (['ipc-bulk', 'ipc-finished', 'ipc-rework'].includes(activeSubTab)) {
         setExpandedSubItems((prev) => ({ ...prev, 'quality-ipc': true }));
-      } else if (['retained', 'stability'].includes(activeSubTab)) {
+      } else if (['retained-finished', 'retained-raw', 'retained', 'stability'].includes(activeSubTab)) {
         setExpandedSubItems((prev) => ({ ...prev, 'quality-retained-stability': true }));
       } else if (['sop', 'capa', 'complaints', 'deviations'].includes(activeSubTab)) {
         setExpandedSubItems((prev) => ({ ...prev, 'quality-doc-control': true }));
@@ -330,8 +330,9 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({
           id: 'retained-stability',
           label: '🧪 3. Retained & Stability',
           subItems: [
-            { id: 'retained', label: '3.1 Retained Sample', icon: <Package className="w-3.5 h-3.5 text-teal-700" /> },
-            { id: 'stability', label: '3.2 Stability Study', icon: <CalendarDays className="w-3.5 h-3.5 text-purple-700" /> },
+            { id: 'retained-finished', label: '3.1 Retained Produk Jadi', icon: <Package className="w-3.5 h-3.5 text-purple-700" /> },
+            { id: 'retained-raw', label: '3.2 Retained Bahan Baku', icon: <FlaskConical className="w-3.5 h-3.5 text-teal-700" /> },
+            { id: 'stability', label: '3.3 Stability Study', icon: <CalendarDays className="w-3.5 h-3.5 text-indigo-700" /> },
           ]
         },
         {

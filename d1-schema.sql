@@ -499,3 +499,55 @@ CREATE TABLE IF NOT EXISTS drive_archive_queue (
 CREATE INDEX IF NOT EXISTS idx_drive_queue_status ON drive_archive_queue(status, created_at ASC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_drive_queue_doc ON drive_archive_queue(doc_type, source_id, file_name);
 
+-- 17. SAMPEL PERTINGGAL (RETAINED SAMPLE CPKB) & RIWAYAT PEMBERSIHAN OTOMATIS
+CREATE TABLE IF NOT EXISTS retained_samples (
+  id TEXT PRIMARY KEY,
+  sample_code TEXT NOT NULL,
+  sample_name TEXT NOT NULL,
+  category TEXT NOT NULL DEFAULT 'finished_goods',
+  master_product_id TEXT,
+  master_variant_id TEXT,
+  master_packaging_id TEXT,
+  packaging_code TEXT,
+  packaging_name TEXT,
+  batch_number TEXT NOT NULL,
+  internal_lot_number TEXT,
+  quantity REAL NOT NULL DEFAULT 0,
+  unit TEXT NOT NULL DEFAULT 'pcs',
+  rack_location TEXT NOT NULL,
+  storage_condition TEXT NOT NULL DEFAULT 'Suhu Ruang (25°C)',
+  sampling_date TEXT,
+  expiration_date TEXT NOT NULL,
+  expiration_month TEXT,
+  retention_period_months INTEGER NOT NULL DEFAULT 12,
+  retention_deadline_date TEXT,
+  status TEXT NOT NULL DEFAULT 'ACTIVE',
+  stability_milestones_json TEXT DEFAULT '[]',
+  sampled_by TEXT NOT NULL,
+  sampled_by_nik TEXT,
+  notes TEXT,
+  disposal_date TEXT,
+  disposal_reason TEXT,
+  disposed_by TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_retained_category ON retained_samples(category);
+CREATE INDEX IF NOT EXISTS idx_retained_status ON retained_samples(status);
+CREATE INDEX IF NOT EXISTS idx_retained_batch ON retained_samples(batch_number);
+CREATE INDEX IF NOT EXISTS idx_retained_deadline ON retained_samples(retention_deadline_date);
+CREATE INDEX IF NOT EXISTS idx_retained_created ON retained_samples(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS retained_cleanup_logs (
+  id TEXT PRIMARY KEY,
+  sample_code TEXT NOT NULL,
+  sample_name TEXT NOT NULL,
+  batch_number TEXT NOT NULL,
+  rack_location TEXT,
+  retention_deadline_date TEXT,
+  cleaned_at TEXT NOT NULL,
+  reason TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_retained_cleanup_at ON retained_cleanup_logs(cleaned_at DESC);
